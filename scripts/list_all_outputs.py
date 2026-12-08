@@ -6,7 +6,6 @@ ID it belongs to, which must match the current run manifest (results/run_manifes
 written by build_pillar_matrix.py):
   scope matrix   the manifest's matrix_run_id
   scope static / formal / dynamic   the manifest's input_runs[...] (the pillar run the matrix read)
-  scope probe    LLM review probe: its rows record no run ID yet, so these fail as NO_RUN_ID
   scope none     built from human ratings or the corpus tables, not from a tool run: existence
                  only, reported as NOT RUN-SCOPED
 Run IDs are read from a JSON "run_id" key, a CSV "Run_ID" / "run_id" column (one value), a PNG
@@ -27,7 +26,8 @@ FIXED_OUTPUTS = [
     ("per_model_summary.json", "matrix", "Per attributed tool metrics"),
     ("per_model_table.csv", "matrix", "Per attributed tool table"),
     ("pillar_matrix.csv", "matrix", "Pillar matrix"),
-    ("overconfidence_by_model.csv", "matrix", "LLM review probe by pillar cell"),
+    ("llm_review_summary.json", "matrix", "LLM security review summary (ground truth from the matrix run)"),
+    ("llm_review_results.csv", "matrix", "LLM security review table"),
     ("coverage_violin.png", "matrix", "Coverage distribution"),
     ("FINAL_RESULT.TXT", "matrix", "Results report"),
     ("static_summary.json", "static", "Static pillar summary"),
@@ -38,8 +38,6 @@ FIXED_OUTPUTS = [
     ("dynamic_summary.json", "dynamic", "Dynamic pillar summary"),
     ("dynamic_summary.csv", "dynamic", "Dynamic pillar by language and attributed tool"),
     ("dynamic_cwe_breakdown.csv", "dynamic", "Dynamic CWE distribution"),
-    ("overconfidence_summary.json", "probe", "LLM review probe summary"),
-    ("overconfidence_results.csv", "probe", "LLM review probe table"),
     ("corpus_table.csv", "none", "Corpus table"),
     ("kappa_report.csv", "none", "Inter-rater agreement"),
     ("taint_review_kappa.json", "none", "Taint review agreement"),

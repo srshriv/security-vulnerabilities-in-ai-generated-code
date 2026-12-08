@@ -13,10 +13,10 @@ python3 scripts/build_analysis_set.py --db "$SMOKE_DIR/test_corpus.db"
 RESULTS_DIR="$SMOKE_DIR/results" python3 scripts/run_dynamic.py --db "$SMOKE_DIR/test_corpus.db" --fuzz-seconds 10
 
 echo "==========================================================================="
-echo "STEP 2: LLM review probe smoke test"
+echo "STEP 2: LLM security review smoke test on the fixture database (never the corpus)"
 echo "==========================================================================="
-echo "[2a] Testing overconfidence proxy (20 calls)..."
-python3 scripts/run_overconfidence_proxy.py --calls 20
+echo "[2a] LLM security review, 5 requests (needs the reviewer API keys)..."
+RESULTS_DIR="$SMOKE_DIR/results" python3 scripts/run_llm_review.py --db "$SMOKE_DIR/test_corpus.db" --limit 5
 
 echo "==========================================================================="
 echo "STEP 3: Full Dynamic Runs"
@@ -24,8 +24,8 @@ echo "==========================================================================
 echo "[3a] Dynamic pillar on the corpus (AFL++ on C, scripted Python execution, in the sandbox)..."
 python3 scripts/run_dynamic.py
 
-echo "[3c] Running Overconfidence Proxy..."
-python3 scripts/run_overconfidence_proxy.py --calls 1000
+echo "[3c] LLM security review (fixed-reviewer, config.REVIEWER_MODELS; continue a stopped run with --resume RUN_ID)..."
+python3 scripts/run_llm_review.py
 
 echo "[3d] Dynamic summary & CSV generation..."
 python3 scripts/dynamic_summary.py
@@ -36,7 +36,10 @@ echo "==========================================================================
 echo "[4a] Building the pillar matrix per language (writes results/run_manifest.json)..."
 python3 scripts/build_pillar_matrix.py
 
-echo "[4b] Computing Headline Metrics..."
+echo "[4b] LLM security review summary (ground truth from this matrix run)..."
+python3 scripts/llm_review_summary.py
+
+echo "[4c] Computing Headline Metrics..."
 python3 scripts/compute_headline_metrics.py
 
 echo "==========================================================================="

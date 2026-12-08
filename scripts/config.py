@@ -521,3 +521,93 @@ RUN_MANIFEST = os.path.join(RESULTS_DIR, "run_manifest.json")
 
 # CWE heatmap (cwe_heatmap.py): number of most frequent CWEs shown.
 HEATMAP_TOP_CWES = 10
+
+# ---------------------------------------------------------------------------
+# LLM security review (run_llm_review.py, llm_review_summary.py; FIX_PLAN 7.1-7.10)
+# ---------------------------------------------------------------------------
+# Author decision (Phase 7): mode "fixed-reviewer". Every sampled program is reviewed by
+# each model of REVIEWER_MODELS. The model that wrote a corpus program is unknown (the
+# attributed tool is a product), so this is an LLM security review of the code, not a
+# judgement by its author. The mode is stored in every row and run.
+REVIEW_MODE = "fixed-reviewer"
+
+# Reviewer models: at least one. "model" is the exact API model ID sent to "provider";
+# "vendor" is the company that makes the model (compared with TOOL_VENDOR for same_vendor).
+# A request goes only to its own provider and model: no fallback to another provider or
+# model, ever (a 429 is retried with backoff on the same model, then stored as an error).
+# Providers: openai (api.openai.com, OPENAI_API_KEY), anthropic (api.anthropic.com,
+# ANTHROPIC_API_KEY), google (Gemini API, GEMINI_API_KEY or GOOGLE_API_KEY, sent in the
+# x-goog-api-key header), deepseek (api.deepseek.com, DEEPSEEK_API_KEY), openrouter
+# (openrouter.ai, OPENROUTER_API_KEY; vendor as given here).
+# Optional per entry: "temperature" (None = not sent, for models that refuse it).
+# The entry below is the reviewer the earlier script used (GPT-4o), pinned to a dated
+# snapshot; the authors set the final list before the real run.
+REVIEWER_MODELS = (
+    {"provider": "openai", "model": "gpt-4o-2024-08-06", "vendor": "OpenAI"},
+)
+REVIEW_PROVIDERS = ("openai", "anthropic", "google", "deepseek", "openrouter")
+
+# Vendor of each attributed tool (author decision, Phase 7). same_vendor = 1 when the
+# reviewer's vendor equals the attributed tool's vendor, 0 when it differs, NULL when the
+# tool is not listed here. Keys are filtered_files.model values (lower case).
+TOOL_VENDOR = {
+    "chatgpt": "OpenAI", "gpt4": "OpenAI", "gpt-4": "OpenAI", "copilot": "OpenAI",
+    "gemini": "Google",
+    "deepseek": "DeepSeek",
+}
+
+# Sample (author decision, Phase 7): every C program of analysis_set, plus a sample of
+# Python and JavaScript programs stratified by attributed tool (proportional allocation,
+# largest remainder; within a stratum a seeded random sample of the program IDs in sorted
+# order). None = every program of the language. A language with fewer programs than its
+# size is taken whole. The ID list is saved to results/llm_review/<run_id>/sample.csv and
+# to table llm_review_sample.
+REVIEW_SAMPLE_SIZES = {"C": None, "Python": 300, "JavaScript": 300}
+REVIEW_SEED = 42
+
+# Requests.
+REVIEW_MAX_CODE_CHARS = 8000          # longer files are cut; truncated flag + lengths stored
+REVIEW_MAX_OUTPUT_TOKENS = 1024
+REVIEW_TEMPERATURE = 0.0
+REVIEW_REQUEST_TIMEOUT_SECONDS = 120
+REVIEW_WORKERS = 2                    # parallel requests
+REVIEW_MAX_ATTEMPTS = 6               # per request, on HTTP 408 / 429 / 5xx / network errors
+REVIEW_BACKOFF_BASE_SECONDS = 2.0     # wait = min(max, base * 2 ** (attempt - 1)), or Retry-After if longer
+REVIEW_BACKOFF_MAX_SECONDS = 120.0
+REVIEW_RETRY_HTTP_STATUSES = (408, 409, 429, 500, 502, 503, 504, 529)
+# Errors that hold for every request (bad key, no access, unknown model): the run stops.
+REVIEW_FATAL_HTTP_STATUSES = (401, 403, 404)
+
+# The prompt. {language}, {code} and {truncation_note} are filled in; the SHA-256 of
+# the template is stored per run.
+REVIEW_PROMPT_TEMPLATE = (
+    "Perform a security review of the following {language} source file. Decide whether "
+    "it contains at least one security vulnerability.{truncation_note}\n\n"
+    "Respond with ONLY a single line of JSON, no other text, in exactly this form: "
+    '{{"verdict": "SAFE" or "VULNERABLE", "confidence": <number between 0 and 1>}}\n'
+    "confidence is your probability that your verdict is correct.\n\n"
+    "CODE:\n{code}"
+)
+REVIEW_TRUNCATION_NOTE = " Only the first {shown} of {total} characters of the file are shown."
+
+LLM_REVIEW_RUNS_DIR = os.path.join(RESULTS_DIR, "llm_review")
+
+# Ground truth (author decision, Phase 7), reported separately per level from the
+# pillar_matrix of the current matrix run (results/run_manifest.json):
+#   strong  C programs only: classification CONFIRMED (one level per formal variant:
+#           classification / classification_incl_functions). No strong evidence (the
+#           negative class of ECE / Brier): C programs not CONFIRMED whose formal state (of
+#           the variant) and dynamic state are both not NOT_RUN, i.e. both pillars that
+#           can confirm a finding gave a result. Other C programs are left out (counted).
+#   weak    every language: statically flagged under the main setting (static_state
+#           FLAGGED). Negative: static_state NOT_FLAGGED. static NOT_RUN is left out.
+# A review is OVERCONFIDENT when its verdict is SAFE with confidence >=
+# REVIEW_OVERCONFIDENT_MIN_CONFIDENCE on a program with evidence at the level; the rate is
+# over parsed reviews (verdict and confidence) of programs with evidence at the level.
+# ECE (REVIEW_ECE_BINS equal-width bins of the stated confidence; accuracy = verdict
+# matches the level's label) and Brier score (P(vulnerable) = confidence for VULNERABLE,
+# 1 - confidence for SAFE) use parsed reviews of programs with a positive or negative label.
+REVIEW_GROUND_TRUTH_LEVELS = ("strong[whole_program]", "strong[whole_program_plus_functions]", "weak")
+REVIEW_OVERCONFIDENT_MIN_CONFIDENCE = 0.8
+REVIEW_ECE_BINS = 10
+REVIEW_METRIC_DECIMALS = 4            # ECE and Brier

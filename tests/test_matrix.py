@@ -22,7 +22,7 @@ import cwe_families
 import generate_final_result_doc
 import list_all_outputs
 import metrics
-import overconfidence_summary
+import llm_review_summary
 import run_calibration
 import run_manifest
 import upset_plot
@@ -160,7 +160,7 @@ def env(db, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "RESULTS_DIR", str(results))
     monkeypatch.setattr(config, "RUN_MANIFEST", str(results / "run_manifest.json"))
     monkeypatch.setattr(config, "MATRIX_RUNS_DIR", str(results / "matrix"))
-    for mod in (chm, generate_final_result_doc, list_all_outputs, overconfidence_summary):
+    for mod in (chm, generate_final_result_doc, list_all_outputs, llm_review_summary):
         if hasattr(mod, "RESULTS_DIR"):
             monkeypatch.setattr(mod, "RESULTS_DIR", str(results))
     monkeypatch.setattr(generate_final_result_doc, "OUTPUT_TXT", str(results / "FINAL_RESULT.TXT"))
@@ -297,7 +297,7 @@ def test_headline_metrics(env):
     assert js["pillar_states"]["formal[whole_program]"] == {"NOT_APPLICABLE": 3}
     assert py["coverage"] == {"kind": "line", "n": 3, "mean_pct": 80.0}
     assert c["variants"][WP]["pillar_agreement"]["cwe_family_status"] == {"AGREE": 1, "DISAGREE": 1}
-    assert h["llm_review_probe"]["overconfidence"]["rate_pct"] is None
+    assert h["llm_review"] == "NOT RUN"
     rows = list(csv.DictReader(open(results / "per_model_table.csv")))
     assert {r["Run_ID"] for r in rows} == {"M1"}
     assert {r["Formal_Variant"] for r in rows} == set(config.FORMAL_VARIANTS)
@@ -319,25 +319,6 @@ def test_metrics_return_none_when_inputs_missing():
         sens = b["variants"][variant]["coverage_sensitivity"]["50.0"]
         assert sens["cleared"]["rate_pct"] is None and sens["novel_static_false_positive"] is None
     assert chm.compute([]) == {}
-
-
-def test_overconfidence_one_definition(env):
-    db, results = env
-    c = sqlite3.connect(db)
-    for i, (verdict, vuln) in enumerate([("SAFE", 1), ("VULNERABLE", 1), (None, 1), ("SAFE", 0)]):
-        c.execute("INSERT INTO overconfidence_proxy (program_id, model, language, claim_verdict, "
-                  "empirical_vulnerable, is_overconfident) VALUES (?,?,?,?,?,?)",
-                  (f"x{i}", "copilot", "C", verdict, vuln, 0))
-    c.commit()
-    c.close()
-    bpm.build_matrix(run_id="M1")
-    chm.compute_headline_metrics()
-    overconfidence_summary.generate_overconfidence_summary()
-    h = json.load(open(results / "headline_metrics.json"))["llm_review_probe"]["overconfidence"]
-    s = json.load(open(results / "overconfidence_summary.json"))
-    assert h == {"overconfident": 1, "evaluated_vulnerable": 2, "rate_pct": 50.0}
-    assert s["overall_overconfidence_rate_pct"] == h["rate_pct"]
-    assert s["per_model_breakdown"]["copilot"]["overconfidence_rate_pct"] == h["rate_pct"]
 
 
 # ---------------------------------------------------------------- 6.10 report, 6.13 output check

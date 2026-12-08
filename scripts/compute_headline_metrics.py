@@ -30,8 +30,10 @@ Per language:
     pillar_agreement       programs with two or more flagged pillars, and how many of them
                            agree on a CWE family (cwe_families.json)
   by_attributed_tool       the same per attributed tool
-LLM review probe: overconfidence (metrics.overconfidence, the same function as
-overconfidence_summary.py). Probe rows record no run ID yet.
+LLM security review (llm_review): newest complete review run, per reviewer model: asked /
+answered / parsed, and per ground-truth level overconfidence, ECE and Brier, overall and by
+vendor relation (metrics.review_by_reviewer, the same definitions as llm_review_summary.py).
+"NOT RUN" when there is no complete review run.
 
 Outputs (each records the matrix run ID): results/headline_metrics.json,
 results/per_model_summary.json, results/per_model_table.csv.
@@ -210,7 +212,10 @@ def compute_headline_metrics():
         conn.close()
         raise SystemExit("ERROR: pillar_matrix is empty. Run build_pillar_matrix.py first.")
     languages = compute(rows)
-    overconf = metrics.overconfidence(conn)
+    review_run = metrics.select_review_run(conn)
+    review = ({"review_run_id": review_run, "mode": config.REVIEW_MODE,
+               "by_reviewer": metrics.review_by_reviewer(metrics.load_review_rows(conn, review_run))}
+              if review_run else "NOT RUN")
     conn.close()
 
     headline = {
@@ -220,8 +225,7 @@ def compute_headline_metrics():
         "formal_variants": list(config.FORMAL_VARIANTS),
         "pillars_by_language": config.PILLARS_BY_LANGUAGE,
         "languages": languages,
-        "llm_review_probe": {"overconfidence": overconf,
-                             "note": "overconfidence_proxy rows record no run ID"},
+        "llm_review": review,
     }
     per_model = {"run_id": run_id,
                  "by_language": {lang: b["by_attributed_tool"] for lang, b in languages.items()}}

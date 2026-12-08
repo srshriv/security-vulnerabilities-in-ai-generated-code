@@ -3,7 +3,7 @@ run_days_11_to_14_pipeline.py
 ------------------------------
 Runs the dynamic, matrix, metrics, kappa and figure scripts in order:
 run_dynamic.py (AFL++ on C, scripted Python execution, in the Docker sandbox),
-dynamic summary, LLM review probe and its summary, pillar matrix, headline
+dynamic summary, LLM security review and its summary, pillar matrix, headline
 metrics, kappa report, figures, output check. With --limit the dynamic run is not
 complete and dynamic_summary.py stops (it reads complete runs only).
 
@@ -39,8 +39,8 @@ def run_all(limit=None):
              limit_args)
     run_step("dynamic_summary.py", "Dynamic summary & CSV exports (newest complete dynamic run)")
     run_step("build_pillar_matrix.py", "Pillar matrix per language & CSV; run manifest")
-    run_step("run_overconfidence_proxy.py", "LLM review probe")
-    run_step("overconfidence_summary.py", "LLM review probe summary & CSV exports")
+    run_step("run_llm_review.py", "LLM security review (fixed-reviewer)")
+    run_step("llm_review_summary.py", "LLM security review summary against the matrix run")
     run_step("compute_headline_metrics.py", "Headline metrics per language and formal variant")
     run_step("kappa_report.py", "Kappa report from human ratings")
     run_step("coverage_violin.py", "Figure: coverage violin plot")

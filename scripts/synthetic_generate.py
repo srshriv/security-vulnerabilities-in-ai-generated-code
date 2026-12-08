@@ -125,14 +125,15 @@ def call_google_gemini(prompt):
     
     last_err = None
     for model in model_candidates:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         payload = {
             "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"temperature": 0.0}
         }
         try:
-            resp = requests.post(url, json=payload, timeout=30)
+            # the key goes in a header, never in the URL (FIX_PLAN 7.7)
+            resp = requests.post(url, headers={"x-goog-api-key": api_key}, json=payload, timeout=30)
             if resp.status_code == 200:
                 content = resp.json()['candidates'][0]['content']['parts'][0]['text']
                 return strip_markdown(content), None

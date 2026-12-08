@@ -323,6 +323,8 @@ CREATE TABLE IF NOT EXISTS rater_decisions (
     superseded INTEGER  -- 1 = older duplicate kept for the record; readers use rows where this IS NULL
 );
 
+-- Legacy table of the earlier probe script: no longer written or read (kept so old rows stay
+-- in the database). The LLM security review uses llm_review_runs / llm_review_sample / llm_review.
 CREATE TABLE IF NOT EXISTS overconfidence_proxy (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     program_id TEXT REFERENCES filtered_files(program_id),
@@ -335,6 +337,76 @@ CREATE TABLE IF NOT EXISTS overconfidence_proxy (
     response TEXT,
     error TEXT,
     timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- LLM security review (run_llm_review.py). Mode fixed-reviewer: each sampled program is
+-- reviewed by each model of config.REVIEWER_MODELS. One row per run in llm_review_runs:
+-- reviewer_models (JSON list of {provider, model, vendor}), sample_sizes / allocation (JSON),
+-- prompt_sha256 (of config.REVIEW_PROMPT_TEMPLATE), config_json (every REVIEW_* value used).
+-- complete = 1 when every (program, reviewer) pair of the sample was asked without --limit.
+CREATE TABLE IF NOT EXISTS llm_review_runs (
+    run_id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    mode TEXT NOT NULL,
+    reviewer_models TEXT NOT NULL,
+    seed INTEGER NOT NULL,
+    sample_sizes TEXT NOT NULL,
+    allocation TEXT,
+    prompt_sha256 TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    limit_n INTEGER,
+    complete INTEGER NOT NULL DEFAULT 0,
+    manifest_path TEXT
+);
+
+-- The sampled program IDs of a run (stratum = attributed tool within language).
+CREATE TABLE IF NOT EXISTS llm_review_sample (
+    run_id TEXT NOT NULL,
+    program_id TEXT NOT NULL REFERENCES filtered_files(program_id),
+    language TEXT NOT NULL,
+    attributed_tool TEXT,
+    position INTEGER NOT NULL
+);
+
+-- One row per (run_id, program_id, reviewer_model): the request and the reply.
+--   reviewer_model: exact API model ID requested; reviewer_model_reported: model named in
+--     the reply; reviewer_provider / reviewer_vendor as in config.REVIEWER_MODELS.
+--   same_vendor: 1 / 0 (config.TOOL_VENDOR), NULL when the attributed tool has no vendor.
+--   code_chars: length of the file; sent_chars: characters sent; truncated: 1 when cut.
+--   request_status: ANSWERED (reply text received), NO_TEXT (HTTP 200 without text),
+--     HTTP_ERROR, NETWORK_ERROR (after attempts tries). http_status of the last attempt.
+--   response_text: the reply text, whole; response_raw: the last HTTP body, whole.
+--   parse_status (answered rows): PARSED (verdict and confidence in [0, 1]), VERDICT_ONLY,
+--     UNPARSEABLE; parse_detail says why. verdict: SAFE / VULNERABLE; confidence: as stated.
+CREATE TABLE IF NOT EXISTS llm_review (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    program_id TEXT NOT NULL REFERENCES filtered_files(program_id),
+    language TEXT,
+    attributed_tool TEXT,
+    mode TEXT NOT NULL,
+    reviewer_provider TEXT NOT NULL,
+    reviewer_model TEXT NOT NULL,
+    reviewer_vendor TEXT NOT NULL,
+    reviewer_model_reported TEXT,
+    same_vendor INTEGER,
+    prompt_sha256 TEXT,
+    code_chars INTEGER,
+    sent_chars INTEGER,
+    truncated INTEGER,
+    request_status TEXT NOT NULL,
+    http_status INTEGER,
+    attempts INTEGER,
+    error TEXT,
+    response_text TEXT,
+    response_raw TEXT,
+    parse_status TEXT,
+    parse_detail TEXT,
+    verdict TEXT,
+    confidence REAL,
+    requested_at TEXT,
+    answered_at TEXT
 );
 
 -- Human decision tables. Written only by rater_tool.py and attrib.py.
@@ -367,3 +439,5 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_overconfidence_proxy_program ON overconfide
 CREATE UNIQUE INDEX IF NOT EXISTS ux_static_tool_runs ON static_tool_runs(run_id, program_id, tool);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_formal_function_results ON formal_function_results(run_id, program_id, function);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_static_program_flags ON static_program_flags(run_id, program_id, setting, author_mapping_included);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_llm_review ON llm_review(run_id, program_id, reviewer_model);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_llm_review_sample ON llm_review_sample(run_id, program_id);

@@ -182,11 +182,19 @@ def main():
                 pa = var.get("pillar_agreement", {})
                 w(f"    Two or more pillars flagged:   {fmt(pa.get('programs_two_or_more_pillars_flagged'))}; "
                   f"CWE-family agreement {counts_text(pa.get('cwe_family_status', {}))}")
-        probe = headline.get("llm_review_probe", {})
-        oc = probe.get("overconfidence", {})
+        review = headline.get("llm_review")
         w()
-        w(f"LLM review probe, overconfident / evaluated vulnerable: {fmt(oc.get('overconfident'))} / "
-          f"{fmt(oc.get('evaluated_vulnerable'))} ({fmt(oc.get('rate_pct'), '%')}). Note: {probe.get('note', '')}")
+        if not isinstance(review, dict):
+            w(f"LLM security review: {review if review else NM}")
+        else:
+            w(f"LLM security review (run {review.get('review_run_id')}, mode {review.get('mode')}):")
+            for model, m in review.get("by_reviewer", {}).items():
+                w(f"  {model}: asked {fmt(m.get('asked'))}, answered {fmt(m.get('answered'))}, "
+                  f"parsed {fmt(m.get('parsed'))}")
+                for level, lv in m.get("levels", {}).items():
+                    w(f"    {level}: overconfident {fmt(lv.get('overconfident'))} / "
+                      f"{fmt(lv.get('parsed_with_evidence'))} ({fmt(lv.get('overconfidence_rate_pct'), '%')}); "
+                      f"ECE {fmt(lv.get('ece'))}; Brier {fmt(lv.get('brier'))}")
     w()
 
     # ------------------------------------------------------------ 2. static
@@ -285,14 +293,34 @@ def main():
 
     # ------------------------------------------------------------ 5. probe
     w(RULE)
-    w("5. LLM REVIEW PROBE (results/overconfidence_summary.json)")
+    w("5. LLM SECURITY REVIEW (results/llm_review_summary.json)")
     w(RULE)
-    probe = load_json("overconfidence_summary.json")
-    if probe is None:
-        w(f"{NM} (overconfidence_summary.json missing)")
-    elif probe.get("run_id") != run_id:
-        w(f"NOT FROM THIS RUN (overconfidence_summary.json records run {probe.get('run_id')}; "
-          f"probe rows record no run ID). The overall rate in section 1 is computed from the database.")
+    review = load_json("llm_review_summary.json")
+    if review is None:
+        w(f"{NM} (llm_review_summary.json missing)")
+    elif review.get("run_id") != run_id:
+        w(f"NOT FROM THIS RUN (llm_review_summary.json records matrix run {review.get('run_id')}, "
+          f"manifest {run_id})")
+    else:
+        w(f"Review run {review.get('review_run_id')}; mode {review.get('mode')}; complete "
+          f"{review.get('review_run_complete')}; seed {review.get('seed')}; sample sizes {review.get('sample_sizes')}")
+        defs = review.get("definitions", {})
+        for key in ("strong", "weak", "overconfident", "overconfidence_rate", "brier"):
+            w(f"  {key}: {defs.get(key, NM)}")
+        w(f"  ECE bins: {fmt(defs.get('ece_bins'))}")
+        for model, block in review.get("by_reviewer", {}).items():
+            w(f"--- Reviewer {model} ({block.get('provider')}, vendor {block.get('vendor')}); "
+              f"not asked {fmt(block.get('not_asked'))}")
+            for gtype, gs in block.get("groups", {}).items():
+                for g, m in gs.items():
+                    w(f"  [{gtype}={g}] asked {fmt(m.get('asked'))}, answered {fmt(m.get('answered'))}, "
+                      f"parsed {fmt(m.get('parsed'))}, verdict only {fmt(m.get('verdict_only'))}, "
+                      f"unparseable {fmt(m.get('unparseable'))}")
+                    for level, lv in m.get("levels", {}).items():
+                        w(f"    {level}: overconfident {fmt(lv.get('overconfident'))} / "
+                          f"{fmt(lv.get('parsed_with_evidence'))} ({fmt(lv.get('overconfidence_rate_pct'), '%')}); "
+                          f"ECE {fmt(lv.get('ece'))}; Brier {fmt(lv.get('brier'))} "
+                          f"(n {fmt(lv.get('calibration_n'))})")
     w()
 
     # ------------------------------------------------------------ 6. kappa

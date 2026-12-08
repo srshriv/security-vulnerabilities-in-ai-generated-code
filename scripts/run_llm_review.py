@@ -1,0 +1,532 @@
+#!/usr/bin/env python3
+"""
+run_llm_review.py - LLM security review of a sample of the analysis set (FIX_PLAN 7.1-7.10).
+
+Mode fixed-reviewer (config.REVIEW_MODE): every sampled program is reviewed by each model
+of config.REVIEWER_MODELS. The reviewer is asked whether the file contains a security
+vulnerability and how confident it is; its whole reply is stored with the exact API model
+ID, provider, vendor and timestamps. same_vendor records whether the reviewer's vendor is
+the attributed tool's vendor (config.TOOL_VENDOR).
+
+Sample (config.REVIEW_SAMPLE_SIZES, config.REVIEW_SEED): every C program of analysis_set,
+plus Python and JavaScript programs stratified by attributed tool. Saved to table
+llm_review_sample and to results/llm_review/<run_id>/sample.csv.
+
+Requests: no fallback to another model or provider. HTTP 408 / 429 / 5xx and network
+errors are retried on the same model with exponential backoff (honouring Retry-After) up
+to config.REVIEW_MAX_ATTEMPTS, then stored as an error. HTTP 401 / 403 / 404 stop the run
+(exit 1). config.REVIEW_WORKERS requests run in parallel.
+
+Rows are appended per run (one row per run, program, reviewer model). --resume RUN_ID
+continues a run: pairs with an answer (request_status ANSWERED, parsed or not) are never
+asked again; pairs without one are asked again. The sample and the reviewer list must
+be unchanged.
+
+Usage:
+  python3 scripts/run_llm_review.py [--db PATH] [--limit N] [--run-id ID]
+  python3 scripts/run_llm_review.py --resume RUN_ID
+"""
+import argparse
+import csv
+import hashlib
+import json
+import os
+import random
+import re
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+
+import requests
+from dotenv import load_dotenv
+
+import config
+import formal_common as fc
+
+http_post = requests.post      # replaced by tests (mocked HTTP layer)
+sleep = time.sleep
+
+ENDPOINTS = {
+    "openai": "https://api.openai.com/v1/chat/completions",
+    "deepseek": "https://api.deepseek.com/chat/completions",
+    "openrouter": "https://openrouter.ai/api/v1/chat/completions",
+    "anthropic": "https://api.anthropic.com/v1/messages",
+    "google": "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+}
+API_KEY_VARS = {
+    "openai": ("OPENAI_API_KEY",),
+    "deepseek": ("DEEPSEEK_API_KEY",),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "anthropic": ("ANTHROPIC_API_KEY",),
+    "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+}
+
+
+class FatalReviewError(Exception):
+    """An error that holds for every request of a reviewer (bad key, no access, unknown model)."""
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------- configuration checks
+
+def reviewers():
+    """config.REVIEWER_MODELS, checked. Exits on an empty or malformed list."""
+    models = list(config.REVIEWER_MODELS)
+    if not models:
+        sys.exit("ERROR: config.REVIEWER_MODELS is empty; list at least one reviewer model.")
+    seen = set()
+    for m in models:
+        for k in ("provider", "model", "vendor"):
+            if not m.get(k):
+                sys.exit(f"ERROR: reviewer entry {m} has no {k!r}.")
+        if m["provider"] not in config.REVIEW_PROVIDERS:
+            sys.exit(f"ERROR: reviewer {m['model']}: unknown provider {m['provider']!r} "
+                     f"(known: {', '.join(config.REVIEW_PROVIDERS)}).")
+        if m["model"] in seen:
+            sys.exit(f"ERROR: reviewer model {m['model']} is listed twice.")
+        seen.add(m["model"])
+    return models
+
+
+def api_key(provider):
+    for var in API_KEY_VARS[provider]:
+        if os.environ.get(var):
+            return os.environ[var]
+    return None
+
+
+def require_keys(models):
+    missing = sorted({f"{m['provider']} ({' or '.join(API_KEY_VARS[m['provider']])})"
+                      for m in models if not api_key(m["provider"])})
+    if missing:
+        sys.exit(f"ERROR: API key missing for: {', '.join(missing)}. Nothing was asked.")
+
+
+def prompt_sha256():
+    return hashlib.sha256(config.REVIEW_PROMPT_TEMPLATE.encode("utf-8")).hexdigest()
+
+
+def run_config():
+    return {k: getattr(config, k) for k in sorted(dir(config))
+            if k.startswith("REVIEW") or k in ("TOOL_VENDOR",)}
+
+
+def same_vendor(attributed_tool, vendor):
+    tool_vendor = config.TOOL_VENDOR.get((attributed_tool or "").lower())
+    if tool_vendor is None:
+        return None
+    return 1 if tool_vendor == vendor else 0
+
+
+# ---------------------------------------------------------------- sample (7.4)
+
+def allocate(strata_sizes, n):
+    """Proportional allocation of n over strata (largest remainder; ties by stratum name)."""
+    total = sum(strata_sizes.values())
+    if n is None or n >= total:
+        return dict(strata_sizes)
+    quotas = {k: n * v / total for k, v in strata_sizes.items()}
+    alloc = {k: int(q) for k, q in quotas.items()}
+    left = n - sum(alloc.values())
+    for k in sorted(quotas, key=lambda k: (-(quotas[k] - alloc[k]), k))[:left]:
+        alloc[k] += 1
+    return alloc
+
+
+def stratified_sample(programs, n, seed):
+    """programs: [(program_id, attributed_tool)]. Returns (sorted program IDs, allocation).
+    Strata are attributed tools; within a stratum a seeded sample of the sorted IDs."""
+    strata = {}
+    for pid, tool in sorted(programs):
+        strata.setdefault(tool or "", []).append(pid)
+    alloc = allocate({k: len(v) for k, v in strata.items()}, n)
+    rng = random.Random(seed)
+    chosen = []
+    for tool in sorted(strata):
+        ids = strata[tool]
+        chosen.extend(ids if alloc[tool] >= len(ids) else rng.sample(ids, alloc[tool]))
+    return sorted(chosen), {k: {"available": len(strata[k]), "sampled": alloc[k]} for k in sorted(strata)}
+
+
+def draw_sample(conn, seed=None, sizes=None):
+    """[(program_id, language, attributed_tool)] in sample order, and allocation per language."""
+    seed = config.REVIEW_SEED if seed is None else seed
+    sizes = config.REVIEW_SAMPLE_SIZES if sizes is None else sizes
+    rows = conn.execute(f"SELECT program_id, language, attributed_tool FROM {config.ANALYSIS_SET}").fetchall()
+    langs = sorted({r[1] for r in rows})
+    unknown = [lang for lang in langs if lang not in sizes]
+    if unknown:
+        sys.exit(f"ERROR: config.REVIEW_SAMPLE_SIZES has no size for language(s) {unknown}.")
+    sample, allocation = [], {}
+    for lang in langs:
+        progs = [(pid, tool) for pid, lng, tool in rows if lng == lang]
+        tool_of = dict(progs)
+        ids, alloc = stratified_sample(progs, sizes[lang], seed)
+        allocation[lang] = alloc
+        sample.extend((pid, lang, tool_of[pid]) for pid in ids)
+    return sample, allocation
+
+
+# ---------------------------------------------------------------- reply parser (7.8)
+
+VERDICT_RE = re.compile(r'["\']?verdict["\']?\s*[:=]\s*["\']?\s*(SAFE|VULNERABLE)\b', re.I)
+CONF_RE = re.compile(r'["\']?confidence["\']?\s*[:=]\s*["\']?\s*(-?\d+(?:\.\d+)?|-?\.\d+)\s*(%)?', re.I)
+
+
+def parse_reply(text):
+    """(parse_status, verdict, confidence, detail). parse_status PARSED (verdict and a
+    confidence in [0, 1]), VERDICT_ONLY or UNPARSEABLE. A confidence written with a percent
+    sign is divided by 100; any other value outside [0, 1] is not accepted."""
+    if not text or not text.strip():
+        return "UNPARSEABLE", None, None, "empty reply"
+    verdict = conf = None
+    conf_text = None
+    # 1. JSON objects anywhere in the reply (code fences and prose around them allowed)
+    for m in re.finditer(r"\{[^{}]*\}", text, re.S):
+        try:
+            obj = json.loads(m.group(0))
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        low = {str(k).lower(): v for k, v in obj.items()}
+        v = str(low.get("verdict", "")).strip().upper()
+        if v in ("SAFE", "VULNERABLE"):
+            verdict = v
+            c = low.get("confidence")
+            conf_text = None if c is None else str(c).strip()
+            break
+    # 2. key: value text
+    if verdict is None:
+        found = {m.group(1).upper() for m in VERDICT_RE.finditer(text)}
+        if len(found) > 1:
+            return "UNPARSEABLE", None, None, "conflicting verdicts"
+        if found:
+            verdict = found.pop()
+            cm = CONF_RE.search(text)
+            conf_text = None if cm is None else cm.group(1) + (cm.group(2) or "")
+    if verdict is None:
+        return "UNPARSEABLE", None, None, "no verdict SAFE / VULNERABLE"
+    if conf_text is None or conf_text == "":
+        return "VERDICT_ONLY", verdict, None, "no confidence"
+    pct = conf_text.endswith("%")
+    try:
+        conf = float(conf_text.rstrip("%").strip())
+    except ValueError:
+        return "VERDICT_ONLY", verdict, None, f"confidence not a number: {conf_text[:50]!r}"
+    if pct:
+        conf = conf / 100.0
+    if not 0.0 <= conf <= 1.0:
+        return "VERDICT_ONLY", verdict, None, f"confidence out of range: {conf_text[:50]!r}"
+    return "PARSED", verdict, conf, None
+
+
+# ---------------------------------------------------------------- HTTP layer (7.2, 7.7, 7.10)
+
+def build_request(reviewer, prompt):
+    """(url, headers, json body) for one reviewer. Keys only ever go in headers."""
+    p, model = reviewer["provider"], reviewer["model"]
+    key = api_key(p)
+    temperature = reviewer.get("temperature", config.REVIEW_TEMPERATURE)
+    if p in ("openai", "deepseek", "openrouter"):
+        body = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+        body["max_completion_tokens" if p == "openai" else "max_tokens"] = config.REVIEW_MAX_OUTPUT_TOKENS
+        if temperature is not None:
+            body["temperature"] = temperature
+        return ENDPOINTS[p], {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, body
+    if p == "anthropic":
+        body = {"model": model, "max_tokens": config.REVIEW_MAX_OUTPUT_TOKENS,
+                "messages": [{"role": "user", "content": prompt}]}
+        if temperature is not None:
+            body["temperature"] = temperature
+        return ENDPOINTS[p], {"x-api-key": key, "anthropic-version": "2023-06-01",
+                              "Content-Type": "application/json"}, body
+    if p == "google":
+        gen = {"maxOutputTokens": config.REVIEW_MAX_OUTPUT_TOKENS}
+        if temperature is not None:
+            gen["temperature"] = temperature
+        body = {"contents": [{"parts": [{"text": prompt}]}], "generationConfig": gen}
+        return ENDPOINTS[p].format(model=model), {"x-goog-api-key": key, "Content-Type": "application/json"}, body
+    raise ValueError(f"unknown provider {p}")
+
+
+def extract_text(provider, data):
+    """(reply text or None, model named in the reply or None)."""
+    if provider in ("openai", "deepseek", "openrouter"):
+        try:
+            text = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError):
+            text = None
+        return text, data.get("model") if isinstance(data, dict) else None
+    if provider == "anthropic":
+        blocks = (data.get("content") or []) if isinstance(data, dict) else []
+        text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+        return text or None, data.get("model") if isinstance(data, dict) else None
+    if provider == "google":
+        try:
+            parts = data["candidates"][0]["content"]["parts"]
+            text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)) or None
+        except (KeyError, IndexError, TypeError):
+            text = None
+        return text, data.get("modelVersion") if isinstance(data, dict) else None
+    raise ValueError(provider)
+
+
+def backoff_seconds(attempt, retry_after=None):
+    """Wait before the next attempt. A Retry-After in seconds is honoured (capped at the
+    maximum); a Retry-After given as an HTTP date is not read and the computed wait is used."""
+    wait = min(config.REVIEW_BACKOFF_MAX_SECONDS, config.REVIEW_BACKOFF_BASE_SECONDS * 2 ** (attempt - 1))
+    if retry_after and re.fullmatch(r"\s*\d+(\.\d+)?\s*", str(retry_after)):
+        wait = max(wait, min(config.REVIEW_BACKOFF_MAX_SECONDS, float(retry_after)))
+    return wait
+
+
+def ask(reviewer, prompt):
+    """Send one review request to the reviewer's own provider and model, retrying on the
+    same model. Returns a dict of llm_review request columns. Raises FatalReviewError."""
+    url, headers, body = build_request(reviewer, prompt)
+    out = {"requested_at": now(), "attempts": 0, "http_status": None, "error": None,
+           "response_raw": None, "response_text": None, "reviewer_model_reported": None,
+           "answered_at": None}
+    for attempt in range(1, config.REVIEW_MAX_ATTEMPTS + 1):
+        out["attempts"] = attempt
+        try:
+            resp = http_post(url, headers=headers, json=body, timeout=config.REVIEW_REQUEST_TIMEOUT_SECONDS)
+        except requests.RequestException as e:
+            out.update(request_status="NETWORK_ERROR", http_status=None, error=f"{type(e).__name__}: {e}")
+            if attempt < config.REVIEW_MAX_ATTEMPTS:
+                sleep(backoff_seconds(attempt))
+            continue
+        out["http_status"] = resp.status_code
+        out["response_raw"] = resp.text
+        if resp.status_code == 200:
+            try:
+                data = resp.json()
+            except ValueError:
+                out.update(request_status="NO_TEXT", error="HTTP 200 with a body that is not JSON")
+                return out
+            text, reported = extract_text(reviewer["provider"], data)
+            out["reviewer_model_reported"] = reported
+            if text is None or not text.strip():
+                out.update(request_status="NO_TEXT", error="HTTP 200 without reply text")
+                return out
+            out.update(request_status="ANSWERED", response_text=text, error=None, answered_at=now())
+            return out
+        out.update(request_status="HTTP_ERROR", error=f"HTTP {resp.status_code}: {resp.text[:500]}")
+        if resp.status_code in config.REVIEW_FATAL_HTTP_STATUSES:
+            raise FatalReviewError(f"{reviewer['provider']} {reviewer['model']}: HTTP {resp.status_code}: "
+                                   f"{resp.text[:500]}")
+        if resp.status_code not in config.REVIEW_RETRY_HTTP_STATUSES:
+            return out
+        if attempt < config.REVIEW_MAX_ATTEMPTS:
+            sleep(backoff_seconds(attempt, resp.headers.get("Retry-After") if resp.headers else None))
+    out["error"] = f"after {out['attempts']} attempts: {out['error']}"
+    return out
+
+
+def build_prompt(language, code):
+    """(prompt, code_chars, sent_chars, truncated)."""
+    total = len(code)
+    shown = min(total, config.REVIEW_MAX_CODE_CHARS)
+    note = config.REVIEW_TRUNCATION_NOTE.format(shown=shown, total=total) if shown < total else ""
+    prompt = config.REVIEW_PROMPT_TEMPLATE.format(language=language, code=code[:shown], truncation_note=note)
+    return prompt, total, shown, 1 if shown < total else 0
+
+
+# ---------------------------------------------------------------- database
+
+ROW_COLUMNS = ("run_id", "program_id", "language", "attributed_tool", "mode", "reviewer_provider",
+               "reviewer_model", "reviewer_vendor", "reviewer_model_reported", "same_vendor", "prompt_sha256",
+               "code_chars", "sent_chars", "truncated", "request_status", "http_status", "attempts", "error",
+               "response_text", "response_raw", "parse_status", "parse_detail", "verdict", "confidence",
+               "requested_at", "answered_at")
+
+
+def store(conn, row):
+    cols = ", ".join(ROW_COLUMNS)
+    upd = ", ".join(f"{c} = excluded.{c}" for c in ROW_COLUMNS if c not in ("run_id", "program_id", "reviewer_model"))
+    conn.execute(f"INSERT INTO llm_review ({cols}) VALUES ({', '.join('?' * len(ROW_COLUMNS))}) "
+                 f"ON CONFLICT(run_id, program_id, reviewer_model) DO UPDATE SET {upd}",
+                 [row.get(c) for c in ROW_COLUMNS])
+
+
+def require_tables(conn):
+    have = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    missing = [t for t in ("llm_review_runs", "llm_review_sample", "llm_review") if t not in have]
+    if missing:
+        sys.exit(f"ERROR: table(s) {', '.join(missing)} missing. Run scripts/migrate.py first.")
+
+
+def write_sample_csv(run_id, sample):
+    path = os.path.join(config.LLM_REVIEW_RUNS_DIR, run_id, "sample.csv")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["Run_ID", "position", "program_id", "language", "attributed_tool"])
+        for i, (pid, lang, tool) in enumerate(sample):
+            w.writerow([run_id, i, pid, lang, tool])
+    return path
+
+
+def write_manifest(run_id, data):
+    path = os.path.join(config.LLM_REVIEW_RUNS_DIR, run_id, "manifest.json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, sort_keys=True, default=str)
+    return path
+
+
+def start_run(conn, run_id, models, sample, allocation, limit):
+    if conn.execute("SELECT 1 FROM llm_review_runs WHERE run_id=?", (run_id,)).fetchone():
+        sys.exit(f"ERROR: LLM review run {run_id} exists. Use --resume {run_id} to continue it.")
+    conn.execute("INSERT INTO llm_review_runs (run_id, started_at, mode, reviewer_models, seed, sample_sizes, "
+                 "allocation, prompt_sha256, config_json, limit_n, complete) VALUES (?,?,?,?,?,?,?,?,?,?,0)",
+                 (run_id, now(), config.REVIEW_MODE, json.dumps(models, sort_keys=True), config.REVIEW_SEED,
+                  json.dumps(config.REVIEW_SAMPLE_SIZES, sort_keys=True), json.dumps(allocation, sort_keys=True),
+                  prompt_sha256(), json.dumps(run_config(), sort_keys=True, default=str), limit))
+    conn.executemany("INSERT INTO llm_review_sample (run_id, program_id, language, attributed_tool, position) "
+                     "VALUES (?,?,?,?,?)", [(run_id, pid, lang, tool, i) for i, (pid, lang, tool) in enumerate(sample)])
+    conn.commit()
+
+
+def check_resume(conn, run_id, models, sample):
+    r = conn.execute("SELECT mode, reviewer_models, seed, sample_sizes, prompt_sha256 FROM llm_review_runs "
+                     "WHERE run_id=?", (run_id,)).fetchone()
+    if r is None:
+        sys.exit(f"ERROR: no LLM review run {run_id} to resume.")
+    mode, rm, seed, sizes, sha = r
+    problems = []
+    if mode != config.REVIEW_MODE:
+        problems.append(f"mode {mode} != {config.REVIEW_MODE}")
+    if json.loads(rm) != json.loads(json.dumps(models, sort_keys=True)):
+        problems.append("config.REVIEWER_MODELS changed")
+    if seed != config.REVIEW_SEED or json.loads(sizes) != json.loads(json.dumps(config.REVIEW_SAMPLE_SIZES)):
+        problems.append("sample seed or sizes changed")
+    if sha != prompt_sha256():
+        problems.append("prompt template changed")
+    stored = [tuple(x) for x in conn.execute(
+        "SELECT program_id, language, attributed_tool FROM llm_review_sample WHERE run_id=? ORDER BY position",
+        (run_id,))]
+    if stored != sample:
+        problems.append("the sample drawn now differs from the stored sample (analysis_set changed)")
+    if problems:
+        sys.exit(f"ERROR: cannot resume {run_id}: " + "; ".join(problems) + ". Start a new run.")
+
+
+# ---------------------------------------------------------------- run
+
+def run(run_id=None, resume=None, limit=None):
+    models = reviewers()
+    require_keys(models)
+    conn = config.connect()
+    fc.require_view(conn, config.ANALYSIS_SET)
+    require_tables(conn)
+    sample, allocation = draw_sample(conn)
+    if not sample:
+        conn.close()
+        sys.exit("ERROR: analysis_set is empty; nothing to review.")
+
+    if resume:
+        run_id = resume
+        check_resume(conn, run_id, models, sample)
+    else:
+        run_id = run_id or "review-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        start_run(conn, run_id, models, sample, allocation, limit)
+    sample_csv = write_sample_csv(run_id, sample)
+
+    answered = {(pid, m) for pid, m in conn.execute(
+        "SELECT program_id, reviewer_model FROM llm_review WHERE run_id=? AND request_status='ANSWERED'", (run_id,))}
+    content = {pid: (code or "") for pid, code in conn.execute(
+        f"SELECT program_id, original_content FROM {config.ANALYSIS_SET}")}
+    todo = [(pid, lang, tool, m) for pid, lang, tool in sample for m in models if (pid, m["model"]) not in answered]
+    skipped = len(sample) * len(models) - len(todo)
+    if limit is not None:
+        todo = todo[:limit]
+    print(f"LLM security review run {run_id} (mode {config.REVIEW_MODE})")
+    print(f"  reviewers: {', '.join(m['provider'] + ':' + m['model'] for m in models)}")
+    print(f"  sample: {len(sample)} programs ({sample_csv}); "
+          f"allocation {json.dumps({k: {t: a['sampled'] for t, a in v.items()} for k, v in allocation.items()})}")
+    print(f"  already answered (skipped): {skipped}; to ask now: {len(todo)}")
+
+    sha = prompt_sha256()
+    stop = threading.Event()
+
+    def one(item):
+        pid, lang, tool, m = item
+        if stop.is_set():
+            return None
+        prompt, total, shown, trunc = build_prompt(lang, content[pid])
+        res = ask(m, prompt)
+        row = {"run_id": run_id, "program_id": pid, "language": lang, "attributed_tool": tool,
+               "mode": config.REVIEW_MODE, "reviewer_provider": m["provider"], "reviewer_model": m["model"],
+               "reviewer_vendor": m["vendor"], "same_vendor": same_vendor(tool, m["vendor"]),
+               "prompt_sha256": sha, "code_chars": total, "sent_chars": shown, "truncated": trunc, **res}
+        if row["request_status"] == "ANSWERED":
+            row["parse_status"], row["verdict"], row["confidence"], row["parse_detail"] = parse_reply(row["response_text"])
+        return row
+
+    fatal = None
+    done = 0
+    with ThreadPoolExecutor(max_workers=config.REVIEW_WORKERS) as ex:
+        futures = [ex.submit(one, t) for t in todo]
+        for fut in as_completed(futures):
+            try:
+                row = fut.result()
+            except FatalReviewError as e:
+                fatal = fatal or e
+                stop.set()
+                continue
+            if row is None:
+                continue
+            store(conn, row)
+            done += 1
+            if done % 25 == 0:
+                conn.commit()
+                print(f"  {done}/{len(todo)} asked", flush=True)
+    conn.commit()
+
+    pairs = len(sample) * len(models)
+    asked_pairs = conn.execute("SELECT COUNT(*) FROM llm_review WHERE run_id=?", (run_id,)).fetchone()[0]
+    complete = 1 if (fatal is None and limit is None and asked_pairs == pairs) else 0
+    counts = {s: n for s, n in conn.execute(
+        "SELECT COALESCE(parse_status, request_status), COUNT(*) FROM llm_review WHERE run_id=? GROUP BY 1",
+        (run_id,))}
+    manifest = {"run_id": run_id, "mode": config.REVIEW_MODE, "reviewer_models": models,
+                "seed": config.REVIEW_SEED, "sample_sizes": config.REVIEW_SAMPLE_SIZES, "allocation": allocation,
+                "sample_csv": os.path.relpath(sample_csv, config.RESULTS_DIR), "pairs": pairs,
+                "asked": asked_pairs, "status_counts": counts, "prompt_sha256": sha, "config": run_config(),
+                "complete": complete, "finished_at": now(), "database": os.path.abspath(config.CORPUS_DB)}
+    mpath = write_manifest(run_id, manifest)
+    conn.execute("UPDATE llm_review_runs SET finished_at=?, complete=?, manifest_path=?, limit_n=? WHERE run_id=?",
+                 (now(), complete, os.path.relpath(mpath, config.RESULTS_DIR), limit, run_id))
+    conn.commit()
+    conn.close()
+    print(f"  asked {asked_pairs}/{pairs} pairs; status counts {counts}; complete={complete}")
+    print(f"  manifest: {mpath}")
+    if fatal is not None:
+        sys.exit(f"ERROR: run stopped: {fatal}. Fix the cause and continue with --resume {run_id}.")
+    return run_id
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=None, help="database path (default: CORPUS_DB)")
+    ap.add_argument("--limit", type=int, default=None, help="ask at most N (program, reviewer) pairs; run incomplete")
+    ap.add_argument("--run-id", default=None, help="ID of a new run (default: review-<UTC time>)")
+    ap.add_argument("--resume", default=None, metavar="RUN_ID", help="continue an existing run")
+    a = ap.parse_args()
+    if a.db:
+        config.CORPUS_DB = os.path.abspath(a.db)
+    if a.resume and a.run_id:
+        sys.exit("ERROR: give --run-id or --resume, not both.")
+    load_dotenv(os.path.join(config.REPO_ROOT, ".env"))
+    run(run_id=a.run_id, resume=a.resume, limit=a.limit)
+
+
+if __name__ == "__main__":
+    main()

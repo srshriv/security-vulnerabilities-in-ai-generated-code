@@ -194,8 +194,44 @@ python3 scripts/list_all_outputs.py           # existence + run IDs against the 
 - A Python `ENV_ERROR` program did not really run: its dynamic pillar is `NOT_RUN` (cell
   `INCOMPLETE`), it is left out of every "executed" denominator and counted separately.
 - `build_pillar_matrix.py` starts a matrix run; every later output records its run ID (JSON
-  `run_id`, CSV `Run_ID`, PNG text chunk). LLM probe rows record no run ID yet, so their
-  outputs fail `list_all_outputs.py`.
+  `run_id`, CSV `Run_ID`, PNG text chunk). The LLM security review summary records the
+  matrix run it took its ground truth from (`run_id`) and its review run (`review_run_id`).
+
+## 5c. LLM security review
+
+An LLM security review of a sample of the analysis set, mode **fixed-reviewer**: every
+sampled program is reviewed by each model in `config.REVIEWER_MODELS` (exact API model IDs,
+at least one; provider, model and vendor per entry). The model that wrote a corpus program
+is unknown, so this measures how an LLM reviewer judges the code, not a model judging its
+own output. `same_vendor` = 1 when the reviewer's vendor is the attributed tool's vendor
+(`config.TOOL_VENDOR`: chatgpt, gpt4 and copilot OpenAI; gemini Google; deepseek DeepSeek),
+so same-vendor and cross-vendor results can be compared.
+
+```bash
+# API keys in the environment or .env: OPENAI_API_KEY, ANTHROPIC_API_KEY,
+# GEMINI_API_KEY (or GOOGLE_API_KEY), DEEPSEEK_API_KEY, OPENROUTER_API_KEY (per provider used)
+python3 scripts/migrate.py                     # creates llm_review_runs / llm_review_sample / llm_review
+python3 scripts/run_llm_review.py              # new run: sample, then every (program, reviewer) pair
+python3 scripts/run_llm_review.py --resume RUN_ID   # continue: answered pairs are never asked again
+python3 scripts/llm_review_summary.py          # after build_pillar_matrix.py: results/llm_review_*
+```
+
+- Sample (`REVIEW_SAMPLE_SIZES`, `REVIEW_SEED` = 42): every C program of `analysis_set`,
+  plus 300 Python and 300 JavaScript programs stratified by attributed tool (proportional
+  allocation). Saved to `llm_review_sample` and `results/llm_review/<run_id>/sample.csv`.
+- Requests never fall back to another model or provider. 408 / 429 / 5xx and network errors
+  are retried with backoff on the same model, then stored as errors; 401 / 403 / 404 stop
+  the run. `REVIEW_WORKERS` (default 2) requests in parallel. API keys go in headers only.
+- Every row stores the exact model ID requested and the one the reply names, provider,
+  vendor, timestamps, the whole reply, the parse status, and whether the code was cut
+  (`REVIEW_MAX_CODE_CHARS`; `truncated`, `code_chars`, `sent_chars`).
+- Ground truth, reported separately: **strong** = C programs `CONFIRMED` in the matrix (per
+  formal variant); **weak** = statically flagged under the main setting. Overconfident =
+  verdict SAFE with confidence >= 0.8 on a program with evidence at the level. ECE and Brier
+  from the stated confidence. Asked / answered / parsed counts per reviewer. Definitions in
+  `scripts/config.py` and `scripts/metrics.py`.
+
+---
 
 ## 6. Database Path
 
@@ -230,4 +266,5 @@ The database is at: `security-vulnerabilities-in-ai-generated-code/corpus.db`
 - [ ] `run_dynamic.py` on the real database (Linux)
 - [ ] Static tool smoke test on 20-program sample (Linux)
 - [ ] `synthetic_generate.py` API run (needs LLM API keys)
+- [ ] Reviewer list fixed in `config.REVIEWER_MODELS`, then `run_llm_review.py` on the real database (needs LLM API keys)
 - [ ] Stage 2 rating sessions (rater_A + rater_B)
