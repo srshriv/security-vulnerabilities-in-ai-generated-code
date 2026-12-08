@@ -1,4 +1,3 @@
-import os
 from config import CORPUS_DB, connect
 
 DB_PATH = CORPUS_DB
@@ -104,7 +103,7 @@ def run_stratification_check():
         print("  Action: top up with synthetic programs for these tools")
     else:
         if model_counts or py_counts:
-            print(f"\n  All attributed tools have sufficient programs.")
+            print("\n  All attributed tools have sufficient programs.")
 
     conn.close()
 

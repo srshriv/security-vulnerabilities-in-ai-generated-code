@@ -46,7 +46,8 @@ def cmd_export(a):
         progs.setdefault((pid, lang), []).append({"line": line, "rule": rule, "cwe": cwe, "message": msg})
     rows = [(pid, lang, json.dumps(flows)) for (pid, lang), flows in sorted(progs.items())]
     n = min(a.n, len(rows))
-    sample = sorted(random.Random(a.seed).sample(rows, n))
+    seed = a.seed
+    sample = sorted(random.Random(seed).sample(rows, n))
     with open(a.out, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(FIELDS)

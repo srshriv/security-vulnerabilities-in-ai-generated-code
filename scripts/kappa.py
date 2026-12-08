@@ -1,4 +1,3 @@
-import sys
 from collections import defaultdict
 from config import CORPUS_DB, connect
 
@@ -51,7 +50,6 @@ def get_decisions(conn, rater_id):
     ).fetchall()
     return {row[0]: row[1] for row in rows}
 
-import os
 
 DB_PATH = CORPUS_DB
 def run_kappa():
@@ -84,20 +82,20 @@ def run_kappa():
         conn.close()
         return
 
-    print(f"\n--- OVERALL KAPPA ---")
+    print("\n--- OVERALL KAPPA ---")
     print(f"Kappa : {kappa:.4f}  (n={n})")
 
     if kappa >= 0.80:
-        print(f"Result: PASS (>= 0.80 threshold)")
+        print("Result: PASS (>= 0.80 threshold)")
     elif kappa >= 0.60:
-        print(f"Result: WARNING (0.60-0.79, below threshold)")
-        print(f"Action: Review disagreements and re-rate before proceeding")
+        print("Result: WARNING (0.60-0.79, below threshold)")
+        print("Action: Review disagreements and re-rate before proceeding")
     else:
-        print(f"Result: FAIL (< 0.60)")
-        print(f"Action: Calibration required - see disagreements below")
+        print("Result: FAIL (< 0.60)")
+        print("Action: Calibration required - see disagreements below")
 
     # Per AI tool breakdown
-    print(f"\n--- PER AI TOOL BREAKDOWN ---")
+    print("\n--- PER AI TOOL BREAKDOWN ---")
     tools = c.execute(
         'SELECT DISTINCT ai_tool FROM raw_files'
     ).fetchall()
@@ -119,7 +117,7 @@ def run_kappa():
             print(f"  {tool:<12} : {status}")
 
     # Show disagreements
-    print(f"\n--- DISAGREEMENTS ---")
+    print("\n--- DISAGREEMENTS ---")
     disagreements = [
         fid for fid in common
         if decisions_a[fid] != decisions_b[fid]
@@ -140,7 +138,7 @@ def run_kappa():
             print(f"  ... and {len(disagreements) - 20} more")
 
     # Assert threshold
-    print(f"\n--- THRESHOLD CHECK ---")
+    print("\n--- THRESHOLD CHECK ---")
     try:
         assert kappa >= 0.80, \
             f"Kappa {kappa:.4f} is below the required 0.80 threshold. Calibration needed."

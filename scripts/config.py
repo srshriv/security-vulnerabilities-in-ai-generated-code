@@ -540,11 +540,20 @@ REVIEW_MODE = "fixed-reviewer"
 # x-goog-api-key header), deepseek (api.deepseek.com, DEEPSEEK_API_KEY), openrouter
 # (openrouter.ai, OPENROUTER_API_KEY; vendor as given here).
 # Optional per entry: "temperature" (None = not sent, for models that refuse it).
-# The entry below is the reviewer the earlier script used (GPT-4o), pinned to a dated
-# snapshot; the authors set the final list before the real run.
+#
+# PLACEHOLDER. The entry below is the reviewer the earlier script used (GPT-4o), pinned to a
+# dated snapshot, and is marked "placeholder": True. While any entry carries that key,
+# scripts/run_pipeline.py and scripts/run_llm_review.py refuse to start. Before the real
+# run the authors replace this list with the final reviewer models, without the
+# "placeholder" key.
 REVIEWER_MODELS = (
-    {"provider": "openai", "model": "gpt-4o-2024-08-06", "vendor": "OpenAI"},
+    {"provider": "openai", "model": "gpt-4o-2024-08-06", "vendor": "OpenAI", "placeholder": True},
 )
+
+
+def reviewer_models_placeholder():
+    """Models of REVIEWER_MODELS still marked as the placeholder (empty when the list is final)."""
+    return [m.get("model") for m in REVIEWER_MODELS if m.get("placeholder")]
 REVIEW_PROVIDERS = ("openai", "anthropic", "google", "deepseek", "openrouter")
 
 # Vendor of each attributed tool (author decision, Phase 7). same_vendor = 1 when the

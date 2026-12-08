@@ -22,7 +22,6 @@ Bugs fixed vs original verify_comment_location.py:
 """
 
 import re
-import os
 from collections import defaultdict
 from config import CORPUS_DB, connect
 

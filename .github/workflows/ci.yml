@@ -1,0 +1,32 @@
+# pyflakes and the test suite (FIX_PLAN 8.8). Tests that need CBMC, KLEE, AFL++, Docker
+# sandbox images, CodeQL or LLM API access skip with their reason (listed by -rs).
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install Python packages
+        run: pip install -r requirements.txt
+      - name: Install ESLint and eslint-plugin-security
+        run: npm ci
+      - name: pyflakes
+        run: python -m pyflakes scripts/ tests/
+      - name: pytest
+        run: python -m pytest -q -rs

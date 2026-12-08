@@ -1,0 +1,316 @@
+# Security vulnerabilities in AI-generated code
+
+Code for a study of security weaknesses in source files from public GitHub repositories
+whose comments say an AI tool (ChatGPT, Copilot, Gemini, DeepSeek, ...) wrote them. The
+corpus (C, Python, JavaScript) is collected and filtered, two people rate whether each file
+is really AI-generated, and the files labelled "Y" are analysed by three pillars:
+
+| Pillar  | C | Python | JavaScript |
+|---------|---|--------|------------|
+| static  | Flawfinder, Semgrep | Bandit, Semgrep, CodeQL, TaintTracker (candidates only) | ESLint + eslint-plugin-security, Semgrep, CodeQL |
+| formal  | CBMC (bounded), KLEE, ASan/UBSan replay of CBMC counterexamples | - | - |
+| dynamic | AFL++ fuzzing with ASan/UBSan | scripted execution (5 fixed stdin inputs) | - |
+
+The results are combined per program in a pillar matrix, compared with an LLM security
+review of a sample of the programs, and written to `results/`.
+
+**No result in this repository is final.** Every number is produced by one clean run of
+`scripts/run_pipeline.py` on the real database (see [Running on the real database](#running-on-the-real-database)).
+
+---
+
+## Data-safety rules
+
+1. **The database is never in git.** `corpus.db` lives outside version control (`*.db` is
+   ignored). Every script takes its path from `scripts/config.py`: the `CORPUS_DB`
+   environment variable, else `<repo>/corpus.db`. Results go to `RESULTS_DIR`
+   (default `<repo>/results`).
+2. **Human data is read-only for the pipeline.** Only `scripts/rater_tool.py` and
+   `scripts/attrib.py` write to `rater_decisions`, `recheck_log`, `final_labels` and
+   `corpus_exclusions`. `scripts/migrate.py` never changes a rating (it checks this and
+   rolls back otherwise); `scripts/reset_results.py` refuses to touch these tables.
+3. **Nothing is invented.** A value that was not measured is stored as NULL with a status
+   that says why (`NOT_RUN`, `TIMEOUT`, `UNMAPPED`, ...) and is reported as "NOT RUN" /
+   "NOT DONE", never as a number.
+4. **Failures are loud.** A missing tool, a missing image or a failed step exits non-zero.
+5. **Corpus code is untrusted.** It is compiled and executed only inside the Docker sandbox
+   (`scripts/sandbox.py`: no network, read-only root, tmpfs work directory, non-root user,
+   CPU / memory / pids limits, wall-clock timeout). Static tools read it on the host but
+   never run it.
+6. **Smoke tests use the fixture database** (`tests/fixtures/test_corpus.db`), never the
+   corpus: a `--limit` run on the real database would write partial results into it.
+
+---
+
+## Install
+
+The full pipeline needs Linux (x86-64) with Docker. Everything except the formal and
+dynamic stages (and their tests) also works on macOS.
+
+```bash
+# Python 3.12 or newer
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements.txt        # bandit, flawfinder, semgrep, coverage, matplotlib, pytest, ...
+
+# Node.js 18 or newer: ESLint and eslint-plugin-security, versions pinned in package-lock.json
+npm ci
+
+# CodeQL CLI (Python and JavaScript query packs included in the bundle):
+#   https://github.com/github/codeql-action/releases  (codeql-bundle-linux64.tar.gz)
+# put `codeql` on PATH, or set CODEQL=/path/to/codeql
+
+# Docker sandbox images (need Docker and network access; build once)
+docker build -t vuln-study-formal:latest docker/formal      # cbmc, gcc, clang, klee
+docker build -t vuln-study-dynamic:latest docker/dynamic    # AFL++, gcc, python3 + coverage, node
+```
+
+Tool lookup: `PATH`, or the variables `BANDIT`, `FLAWFINDER`, `SEMGREP`, `CODEQL`, `ESLINT`
+(ESLint is also found in `node_modules/.bin`). Image names can be changed with
+`FORMAL_SANDBOX_IMAGE` / `DYNAMIC_SANDBOX_IMAGE`. The Dockerfiles name the CBMC `.deb`
+and the AFL++ base tag; check both exist before the first build (see the comments in the
+Dockerfiles).
+
+LLM security review: API keys in the environment or in `<repo>/.env` (ignored by git), one per
+provider used in `config.REVIEWER_MODELS`: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+`GEMINI_API_KEY` (or `GOOGLE_API_KEY`), `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`.
+
+---
+
+## Tests and the fixture database
+
+```bash
+python3 -m pytest -q
+```
+
+Tests that need a tool that is absent (CBMC, KLEE, AFL++, Docker images, CodeQL, Semgrep,
+ESLint, ...) are skipped with the reason; run `python3 -m pytest -q -rs` to list them. On
+the Linux machine with everything installed (both images built, CodeQL, `npm ci`) no test
+should skip. No test calls an LLM API: the review's HTTP layer is replaced by a fake.
+
+`tests/make_fixture_db.py` builds `tests/fixtures/test_corpus.db` from `scripts/schema.sql`:
+labelled rows for the analysis-set rules plus 13 small hand-written programs with known
+outcomes (C: stack overflow, use-after-free, clean, no `main`, missing header; Python: eval,
+SQL injection, missing import, sleep, clean; JavaScript: eval, innerHTML, clean). The table
+of expected outcomes is in the script's docstring. `tests/test_pipeline_e2e.py` runs every
+stage on it (Linux only; skipped when a tool or image is missing).
+
+Run the pipeline on the fixture database:
+
+```bash
+python3 tests/make_fixture_db.py
+python3 scripts/build_analysis_set.py --db tests/fixtures/test_corpus.db
+RESULTS_DIR=/tmp/fixture_results python3 scripts/run_pipeline.py --db tests/fixtures/test_corpus.db --stage all
+```
+
+The probe stage sends the 18 fixture programs to the reviewer models (a few cents), so
+it needs the final `config.REVIEWER_MODELS` and the API keys. Without them, leave the
+probe stage out: `--stage static,formal,dynamic,matrix`.
+
+---
+
+## The pipeline
+
+```bash
+python3 scripts/run_pipeline.py [--db PATH] [--stage all|STAGE[,STAGE...]] [--limit N] [--run-id ID]
+```
+
+| Stage   | Steps (scripts in `scripts/`) |
+|---------|-------------------------------|
+| static  | `run_static.py`, `static_summary.py` |
+| formal  | `run_cbmc_batch.py`, `klee_runner.py`, `replay_cbmc.py`, `klee_seed_prep.py`, `formal_summary.py`, `run_calibration.py` |
+| dynamic | `run_dynamic.py` (KLEE seeds of the formal run), `dynamic_summary.py` |
+| matrix  | `build_pillar_matrix.py` |
+| probe   | `run_llm_review.py`, `llm_review_summary.py` |
+| report  | `compute_headline_metrics.py`, `kappa_report.py`, `final_corpus_table_pure.py`, `coverage_violin.py`, `upset_plot.py`, `cwe_heatmap.py`, `static_overlap.py`, `generate_final_result_doc.py`, `list_all_outputs.py` |
+
+Stages always run in this order; the first step that fails stops the run (exit 1).
+
+**Refusals.** Before anything runs, the pipeline checks what the selected stages need and
+refuses to start (exit 2, nothing run or written, every problem printed with what to do) when:
+
+- table `final_labels` is missing or empty (every stage), or the `analysis_set` views are missing;
+- `config.REVIEWER_MODELS` still holds the placeholder entry (probe), or an API key is missing;
+- a Docker sandbox image is not built or Docker is not running (formal, dynamic);
+- a program of the analysis set has no `compile_status` (formal, dynamic);
+- a static tool is missing (static); matplotlib / pandas are missing (report).
+
+With `--stage all` every check applies.
+
+**Run record.** Every run has one run ID (default: the UTC start time). The static, formal,
+dynamic, matrix and probe runs carry that ID, and `results/<run_id>/manifest.json`
+records the git commit, the database SHA-256 at start and end, host tool versions and the
+sandbox images with their tool versions, the whole configuration, the seed, start and end
+times, every step with its exit status and duration, and counts per stage. It is rewritten
+after every step, so a failed run is recorded too. Each stage also writes its own manifest
+(`results/static/<run_id>/`, `results/formal/<run_id>/`, `results/dynamic/<run_id>/`,
+`results/matrix/<run_id>/`, `results/llm_review/<run_id>/`).
+
+**Clearing results.** `static`, `formal` and `matrix` replace their tables on every run;
+dynamic and probe runs are kept per run ID. To clear the result tables before a fresh run:
+
+```bash
+python3 scripts/reset_results.py               # prints what would be deleted
+python3 scripts/reset_results.py --yes         # static, formal, dynamic, matrix tables
+python3 scripts/reset_results.py --pillars none --probe-run RUN_ID --yes   # one LLM review run
+```
+
+---
+
+## Running on the real database
+
+**A rater who is mid-way through rating must finish with their existing scripts before
+anyone migrates.** The migration changes `rater_decisions` (it adds the `superseded`
+column and a unique key on current rows and marks older duplicate rows as superseded),
+and the new `rater_tool.py` / `attrib.py` refuse to work on a database that has not been
+migrated. Do not rate with the old scripts on a migrated database, and do not migrate
+while anyone is still rating: finish every rating session, close the scripts, and then
+follow these steps in this exact order, on the Linux machine, after [Install](#install):
+
+```bash
+export CORPUS_DB=/path/to/corpus.db          # every script reads this
+
+# 1. Back up the database (nothing may write to it meanwhile)
+sqlite3 "$CORPUS_DB" ".backup '/path/to/backups/corpus-$(date +%Y%m%d-%H%M%S).sqlite3'"
+
+# 2. Check the migration: prints what it would change, then rolls everything back
+python3 scripts/migrate.py --dry-run
+
+# 3. Migrate: new tables and columns, duplicate result rows removed (saved under
+#    results/migrate/<timestamp>/), unique indexes; stops if any rating would change
+python3 scripts/migrate.py
+
+# 4. Final attribution labels from both raters' decisions (after kappa and the
+#    disagreements file has a final_label in every row; see "Attribution ratings" below)
+python3 scripts/attrib.py finalize --resolved disagreements.csv
+
+# 5. Store the repaired source of C files that compile only with standard headers added
+#    (in the dynamic sandbox). If the pipeline later reports programs without
+#    compile_status, also run: python3 scripts/compile_check.py
+python3 scripts/compile_check.py --backfill-repaired
+
+# 6. Define the analysis set (views analysis_set, analysis_set_c_runnable)
+python3 scripts/build_analysis_set.py
+
+# 7. The pipeline (hours to days: AFL++ runs 60 s per C program, the LLM review asks
+#    every sampled program of each reviewer model)
+python3 scripts/run_pipeline.py --stage all
+```
+
+Before step 7: set the final reviewer models in `scripts/config.py` (`REVIEWER_MODELS`,
+remove the `"placeholder"` key), put the API keys in place, add the calibration files
+(below) if they are to be part of the run, and run the pipeline once on the fixture
+database. If a run fails, fix the cause and start a new run with
+`python3 scripts/run_pipeline.py --stage all`; an interrupted LLM review can be continued
+with `python3 scripts/run_llm_review.py --resume RUN_ID`.
+
+After the run: the numbers for the paper come only from `results/` of that run
+(`results/<run_id>/manifest.json`, `results/FINAL_RESULT.TXT`, `results/*.json|csv|png`).
+`list_all_outputs.py` reports `taint_review_kappa.json` as NOT DONE until two people have
+labelled the taint candidates of the run (`scripts/taint_review.py`); then re-run
+`python3 scripts/run_pipeline.py --stage report`.
+
+### Attribution ratings
+
+```bash
+python3 scripts/attrib.py sample --n 600 --exclude exclude_ids.csv --out sample_ids.txt
+python3 scripts/attrib.py rate --rater rater_A --ids sample_ids.txt
+python3 scripts/attrib.py kappa --ids sample_ids.txt
+python3 scripts/attrib.py disagreements --ids sample_ids.txt --out disagreements.csv
+# fill final_label (Y/N/U) in every row of disagreements.csv, then:
+python3 scripts/attrib.py finalize --resolved disagreements.csv
+```
+
+The codebook is printed by `attrib.py` and kept in its source. `kappa_report.py` reports
+every inter-rater agreement from stored human ratings only.
+
+### Calibration set
+
+`calibration_set/` must hold the 50 known-vulnerable Big-Vul C files and `manifest.csv`
+(see `calibration_set/README.md`). While it is empty, `run_calibration.py` prints
+`NOT RUN: add files` and the formal stage continues.
+
+---
+
+## Pillar reference
+
+All settings named here are in `scripts/config.py`.
+
+### Static (`run_static.py`)
+
+Reads `analysis_set`, checks that every required tool is installed (exit non-zero
+otherwise), saves raw output per program under `results/static/<run_id>/raw/`, and replaces
+`static_results` / `static_tool_runs` with that run in one transaction. Per program and
+tool the status is `OK`, `ERROR` or `TIMEOUT`. CWEs come from the tool's own metadata, from
+`bandit_cwe_corrections.json`, or from the author mapping `eslint_cwe_map.json`; otherwise
+`UNMAPPED` (kept out of CWE tables). The static flag (security rule, CWE, code-quality
+exclusions, native-scale thresholds: `STATIC_FLAG_SETTINGS` main, strict, loose) is stored
+per program in `static_program_flags`; every static number is reported under each setting,
+with and without author-mapped findings. TaintTracker output is a candidate for human
+review, never a finding.
+
+### Formal (`run_cbmc_batch.py`, `klee_runner.py`, `replay_cbmc.py`)
+
+CBMC runs in the formal sandbox as `cbmc prog.c --xml-ui --trace --unwind 10
+--unwinding-assertions --bounds-check --pointer-check --signed-overflow-check
+--div-by-zero-check`; the time limit is enforced by the sandbox. Statuses: `SAT`,
+`ASSERTION_ONLY` (only the program's own `assert` fails; never a formal flag),
+`UNSAT_BOUNDED` (no violation within the bound; not a proof of safety), `PARSE_ERROR`,
+`NO_ENTRY_POINT`, `TIMEOUT`, `TOOL_ERROR`, `NOT_RUN`. Files without `main` are analysed per
+function (`cbmc --function`); that result sets `formal_function_flag`, kept apart from the
+whole-program `formal_flag`, and every formal number is reported twice (whole program;
+plus functions). KLEE uses the POSIX runtime with symbolic arguments and stdin, or a
+per-function harness. SAT counterexamples are replayed with ASan/UBSan
+(`asan_harness_result`: `CONFIRMED`, `NOT_CONFIRMED`, `HARNESS_ERROR`, `TIMEOUT`). KLEE test
+cases become AFL++ seeds (`klee_seed_prep.py`, `seed_type` klee / default).
+
+### Dynamic (`run_dynamic.py`)
+
+C programs of `analysis_set_c_runnable`: `afl-clang-fast` build with ASan + UBSan (a failed
+build is `BUILD_FAILED`; never built without sanitizers), `NO_ENTRY_POINT` without `main`,
+`afl-fuzz -V 60` on stdin, replay of seeds, crash and hang inputs with symbolized sanitizer
+output. Crashes are de-duplicated by the top three program frames; the CWE comes from the
+sanitizer error type (`asan_to_cwe.json`), else `UNMAPPED`. Edge coverage = edges of the
+AFL++ queue over instrumented edges. Python (`SYNTAX_OK`): each of five fixed stdin inputs,
+10 s each, under coverage.py; statuses `CRASH`, `TIMEOUT`, `ENV_ERROR` (caused by the
+sandbox: `OSError` / `ImportError` subclasses, network-library and no-display errors; not
+counted as executed), `INPUT_ERROR`, `EXIT_NONZERO`, `NO_CRASH`; line coverage over all
+inputs. JavaScript has no dynamic step (`NOT_SUPPORTED`). `dynamic_results` holds one row
+per program per run; readers use the newest complete run.
+
+### Matrix, metrics, report
+
+Per language, each pillar is `FLAGGED`, `NOT_FLAGGED`, `NOT_RUN` (exists but gave no
+result) or `NOT_APPLICABLE` (does not exist for the language; never 0). Classifications:
+`CONFIRMED` (C only: a reproduced sanitizer crash or a confirmed CBMC replay), `CLEARED`
+(C: `UNSAT_BOUNDED`, `NO_CRASH` and edge coverage >= 80%, with 50% as a sensitivity
+result), `FLAGGED`, `RUNTIME_FAILURE` (a Python crash: robustness, not a confirmed
+vulnerability), `NOT_FLAGGED`, `INCOMPLETE`. Pillar agreement is also reported per CWE
+family (`cwe_families.json`, built by `make_cwe_families.py` from MITRE's view 1000).
+Every output records the matrix run ID; `list_all_outputs.py` checks them against
+`results/run_manifest.json`.
+
+### LLM security review (`run_llm_review.py`)
+
+Mode **fixed-reviewer**: each sampled program is reviewed by every model in
+`REVIEWER_MODELS`. The model that wrote a corpus program is unknown (the attributed tool is
+a product), so this measures how an LLM reviewer judges the code. Sample: every C program
+plus 300 Python and 300 JavaScript programs stratified by attributed tool (proportional,
+floor 30 per tool, seed 42), saved per run. No fallback to another model or provider;
+retries with backoff on the same model; every row stores the exact model ID, provider,
+vendor, timestamps, the whole reply, parse status and truncation. Ground truth, reported
+separately: strong = C programs `CONFIRMED`; weak = statically flagged (main setting). The
+negative groups are labelled "no evidence found", never "secure". Overconfident = SAFE with
+confidence >= 0.8 on a program with evidence; ECE and Brier from the stated confidence.
+
+---
+
+## Repository layout
+
+```
+scripts/            pipeline scripts; config.py holds every path, setting and author decision
+scripts/schema.sql  the one database schema (migrate.py applies it)
+docker/             Dockerfiles of the formal and dynamic sandbox images
+tests/              pytest suite, fixture programs, make_fixture_db.py
+calibration_set/    known-vulnerable C files for the CBMC calibration (to be added)
+FIX_PLAN.md         the audit and its fix list, with the status of every item
+```

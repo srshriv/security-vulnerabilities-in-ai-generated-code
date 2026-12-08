@@ -17,7 +17,7 @@ Inputs (each from one run; the run IDs go into the manifest):
            formal_function_flag (incl. functions); NOT_FLAGGED = cbmc_status UNSAT_BOUNDED or
            ASSERTION_ONLY (whole-program variant: whole-program runs only); NOT_RUN
            otherwise. formal_cwes = cbmc_cwes of a flagged program.
-  dynamic  dynamic_results of the newest complete dynamic run (C, Python): FLAGGED =
+  dynamic  dynamic_results of the newest complete dynamic run, or of --dynamic-run (C, Python): FLAGGED =
            exec_status CRASH; NOT_FLAGGED = another status of config.DYNAMIC_EXECUTED;
            NOT_RUN otherwise (including Python ENV_ERROR: the program did not really run). dynamic_cwe = JSON list of every mapped CWE of the crash
            stacks (C). sanitizer_crash (C) = a crash stack carries a sanitizer error type.
@@ -41,6 +41,7 @@ Writes pillar_matrix (rows of this run only), results/pillar_matrix.csv (Run_ID 
 the run manifest (results/run_manifest.json, results/matrix/<run_id>/manifest.json).
 """
 
+import argparse
 import csv
 import json
 import sys
@@ -276,7 +277,7 @@ MATRIX_COLUMNS = (
 )
 
 
-def build_matrix(run_id=None):
+def build_matrix(run_id=None, dynamic_run=None):
     print("=" * 70)
     print("BUILDING PILLAR MATRIX (per language)")
     print("=" * 70)
@@ -287,7 +288,7 @@ def build_matrix(run_id=None):
 
     s_run = static_run(conn)
     f_run = formal_run(conn)
-    d_run = dynamic_common.select_run(conn, required=False)
+    d_run = dynamic_common.select_run(conn, dynamic_run, required=False)
     for name, rid in (("static", s_run), ("formal", f_run), ("dynamic", d_run)):
         print(f"{name:<8} run: {rid if rid else 'none (pillar NOT_RUN for every program)'}")
 
@@ -364,4 +365,9 @@ def _count(values):
 
 
 if __name__ == "__main__":
-    build_matrix()
+    ap = argparse.ArgumentParser(description="Build the pillar matrix and the run manifest.")
+    ap.add_argument("--run-id", default=None, help="matrix run ID (default: matrix-<UTC time>)")
+    ap.add_argument("--dynamic-run", default=None,
+                    help="dynamic run to read (default: the newest complete dynamic run)")
+    a = ap.parse_args()
+    build_matrix(run_id=a.run_id, dynamic_run=a.dynamic_run)

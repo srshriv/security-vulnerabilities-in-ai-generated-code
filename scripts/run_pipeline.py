@@ -1,0 +1,456 @@
+#!/usr/bin/env python3
+"""
+run_pipeline.py - the one runner of the analysis pipeline (FIX_PLAN 8.1, 8.2).
+
+Stages, always run in this order (each step is a script of scripts/, run as a separate
+process; the first step that exits non-zero stops the pipeline with exit status 1):
+
+  static   run_static.py, static_summary.py
+  formal   run_cbmc_batch.py, klee_runner.py, replay_cbmc.py, klee_seed_prep.py,
+           formal_summary.py, run_calibration.py
+  dynamic  run_dynamic.py (KLEE seeds of the formal run when present), dynamic_summary.py
+  matrix   build_pillar_matrix.py (writes results/run_manifest.json)
+  probe    run_llm_review.py, llm_review_summary.py (LLM security review, mode fixed-reviewer)
+  report   compute_headline_metrics.py, kappa_report.py, final_corpus_table_pure.py,
+           coverage_violin.py, upset_plot.py, cwe_heatmap.py, static_overlap.py,
+           generate_final_result_doc.py, list_all_outputs.py
+
+Every run gets one run ID (--run-id, default the UTC start time). The static, formal,
+dynamic, matrix and probe runs it starts all carry that ID, and the pipeline writes
+results/<run_id>/manifest.json: git commit, database SHA-256 (at start and at end), tool
+versions, configuration, seed, start / end time, every step with its exit status, and
+counts per stage. The manifest is rewritten after every step, so a failed run is recorded
+too.
+
+Before anything runs, the pipeline refuses to start (exit status 2, nothing run, each
+problem printed with what to do) when:
+  - the database is missing, or table final_labels is missing or empty
+    (every stage needs the human attribution labels)
+  - the analysis_set views are missing (scripts/build_analysis_set.py)
+  - formal / dynamic: a program of analysis_set has no compile_status
+    (scripts/compile_check.py), or the Docker sandbox image of the stage is not built
+  - static: a required static tool is missing (run_static.py preflight)
+  - probe: config.REVIEWER_MODELS still holds the placeholder, or an API key is missing
+  - report: matplotlib / pandas are not installed
+With --stage all every check applies.
+
+--limit N is passed to every step that takes it (a smoke test): the dynamic and probe runs
+are then incomplete, the matrix reads this run's dynamic run (--dynamic-run) when the
+dynamic stage ran in the same invocation, and the
+headline metrics report the LLM review as NOT RUN (they read complete review runs only).
+
+Usage:
+  python3 scripts/run_pipeline.py [--db PATH] [--stage all|STAGE[,STAGE...]] [--limit N]
+                                  [--run-id ID]
+"""
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import platform
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+
+import config
+import sandbox
+
+STAGES = ("static", "formal", "dynamic", "matrix", "probe", "report")
+README = "README.md"
+
+
+# ---------------------------------------------------------------- steps
+
+def steps_for(stage, run_id, limit, seed_run=None, dynamic_run=None):
+    """[(script, [args])] of one stage. dynamic_run: the dynamic run the matrix must read
+    instead of the newest complete one (an incomplete --limit run of this pipeline)."""
+    lim = ["--limit", str(limit)] if limit else []
+    rid = ["--run-id", run_id]
+    if stage == "static":
+        return [("run_static.py", rid + lim), ("static_summary.py", [])]
+    if stage == "formal":
+        return [("run_cbmc_batch.py", rid + lim), ("klee_runner.py", lim), ("replay_cbmc.py", lim),
+                ("klee_seed_prep.py", lim), ("formal_summary.py", []), ("run_calibration.py", rid)]
+    if stage == "dynamic":
+        seeds = ["--seed-run", seed_run] if seed_run else []
+        return [("run_dynamic.py", rid + lim + seeds), ("dynamic_summary.py", rid)]
+    if stage == "matrix":
+        return [("build_pillar_matrix.py", rid + (["--dynamic-run", dynamic_run] if dynamic_run else []))]
+    if stage == "probe":
+        return [("run_llm_review.py", rid + lim), ("llm_review_summary.py", rid)]
+    if stage == "report":
+        return [(s, []) for s in ("compute_headline_metrics.py", "kappa_report.py", "final_corpus_table_pure.py",
+                                  "coverage_violin.py", "upset_plot.py", "cwe_heatmap.py", "static_overlap.py",
+                                  "generate_final_result_doc.py", "list_all_outputs.py")]
+    raise ValueError(stage)
+
+
+def parse_stages(text):
+    if text.strip() == "all":
+        return list(STAGES)
+    asked = [s.strip() for s in text.split(",") if s.strip()]
+    unknown = [s for s in asked if s not in STAGES]
+    if unknown or not asked:
+        sys.exit(f"ERROR: unknown stage(s) {unknown or text!r}; choose 'all' or from {', '.join(STAGES)}.")
+    return [s for s in STAGES if s in asked]
+
+
+# ---------------------------------------------------------------- preflight (refusals)
+
+def _tables(conn):
+    return {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')")}
+
+
+def preflight(db_path, stages):
+    """[problem text] (empty when the pipeline may start). Each text says what to do."""
+    problems = []
+    if not os.path.isfile(db_path):
+        return [f"Database not found: {db_path}. Give --db PATH or set CORPUS_DB."]
+    conn = config.connect(db_path, read_only=True)
+    try:
+        have = _tables(conn)
+        n_labels = conn.execute("SELECT COUNT(*) FROM final_labels").fetchone()[0] if "final_labels" in have else 0
+        if not n_labels:
+            problems.append(
+                "Table final_labels is " + ("empty" if "final_labels" in have else "missing")
+                + ": the human attribution labels are required by every stage. Finish the ratings, then run "
+                  "'python3 scripts/migrate.py' (if not done) and 'python3 scripts/attrib.py finalize "
+                  "--resolved disagreements.csv', then 'python3 scripts/build_analysis_set.py'. "
+                  f"See '{README}' (Running on the real database).")
+        elif config.ANALYSIS_SET not in have or config.ANALYSIS_SET_C_RUNNABLE not in have:
+            problems.append("The analysis_set views are missing: run 'python3 scripts/build_analysis_set.py'.")
+        else:
+            languages = sorted(r[0] for r in conn.execute(f"SELECT DISTINCT language FROM {config.ANALYSIS_SET}"))
+            if not languages:
+                problems.append("analysis_set is empty: check final_labels and corpus_exclusions, then re-run "
+                                "'python3 scripts/build_analysis_set.py'.")
+            if {"formal", "dynamic"} & set(stages):
+                n = conn.execute(f"SELECT COUNT(*) FROM {config.ANALYSIS_SET} "
+                                 f"WHERE compile_status IS NULL").fetchone()[0]
+                if n:
+                    problems.append(f"{n} program(s) of analysis_set have no compile_status: run "
+                                    f"'python3 scripts/compile_check.py' (in the dynamic sandbox), then "
+                                    f"'python3 scripts/build_analysis_set.py'.")
+            if "static" in stages and languages:
+                problems += _static_tools_problems(languages)
+    finally:
+        conn.close()
+
+    for stage, image, directory in (("formal", config.FORMAL_SANDBOX_IMAGE, "docker/formal"),
+                                    ("dynamic", config.DYNAMIC_SANDBOX_IMAGE, "docker/dynamic")):
+        if stage in stages:
+            ok, reason = sandbox.check(image)
+            if not ok:
+                hint = "" if "docker build" in reason else f"; build the image with 'docker build -t {image} {directory}'"
+                problems.append(f"The {stage} stage needs the Docker sandbox: {reason}{hint}. Docker must be running.")
+    if "probe" in stages:
+        problems += _probe_problems()
+    if "report" in stages:
+        missing = [m for m in ("matplotlib", "pandas") if importlib.util.find_spec(m) is None]
+        if missing:
+            problems.append(f"Python package(s) {', '.join(missing)} not installed (report stage): "
+                            f"'pip install -r requirements.txt'.")
+    return problems
+
+
+def _static_tools_problems(languages):
+    import run_static
+    try:
+        run_static.preflight(languages)
+    except SystemExit as e:
+        detail = str(e.code).split("\n", 1)[-1].strip()
+        return [f"Static tool(s) missing or broken: {detail}. Install them (see '{README}', Install); "
+                f"for ESLint run 'npm ci'."]
+    return []
+
+
+def _probe_problems():
+    out = []
+    placeholder = config.reviewer_models_placeholder()
+    if placeholder:
+        out.append(f"config.REVIEWER_MODELS still holds the placeholder ({', '.join(placeholder)}). Edit "
+                   f"scripts/config.py: replace the list with the final reviewer models (exact API model IDs) and "
+                   f"delete the \"placeholder\" key.")
+    if importlib.util.find_spec("requests") is None or importlib.util.find_spec("dotenv") is None:
+        return out + ["Python packages requests / python-dotenv not installed (probe stage): "
+                      "'pip install -r requirements.txt'."]
+    from dotenv import load_dotenv
+    import run_llm_review
+    load_dotenv(os.path.join(config.REPO_ROOT, ".env"))
+    missing = sorted({f"{m.get('provider')} ({' or '.join(run_llm_review.API_KEY_VARS[m['provider']])})"
+                      for m in config.REVIEWER_MODELS
+                      if m.get("provider") in run_llm_review.API_KEY_VARS
+                      and not run_llm_review.api_key(m["provider"])})
+    if missing:
+        out.append(f"API key missing for: {', '.join(missing)}. Put it in the environment or in <repo>/.env.")
+    return out
+
+
+# ---------------------------------------------------------------- manifest (8.2)
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def git_state():
+    def git(*args):
+        r = subprocess.run(["git", "-C", config.REPO_ROOT] + list(args), capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise RuntimeError(r.stderr.strip() or f"git {' '.join(args)} failed")
+        return r.stdout.strip()
+    try:
+        return {"commit": git("rev-parse", "HEAD"), "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
+                "dirty": bool(git("status", "--porcelain"))}
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
+        return {"commit": None, "error": str(e)}
+
+
+def _first_line(cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except FileNotFoundError:
+        return "NOT FOUND"
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT"
+    text = (r.stdout.strip() or r.stderr.strip())
+    if r.returncode != 0:
+        return f"ERROR (exit {r.returncode}): {text[:200]}"
+    return text.splitlines()[0] if text else "NO OUTPUT"
+
+
+def host_tool_versions():
+    """Versions of the tools that run on the host. Tools inside the sandbox images are
+    recorded per image below and in each stage's own manifest."""
+    eslint = os.path.join(config.REPO_ROOT, "node_modules", ".bin", "eslint")
+    out = {"python": sys.version.split()[0], "platform": platform.platform(), "sqlite": sqlite3.sqlite_version}
+    for name, cmd in (("bandit", ["bandit", "--version"]), ("flawfinder", ["flawfinder", "--version"]),
+                      ("semgrep", ["semgrep", "--version"]), ("codeql", ["codeql", "version", "--format=terse"]),
+                      ("node", ["node", "--version"]), ("eslint", [eslint, "--version"]),
+                      ("docker", ["docker", "--version"])):
+        out[name] = _first_line(cmd)
+    return out
+
+
+def image_versions(stages):
+    out = {}
+    for stage, image in (("formal", config.FORMAL_SANDBOX_IMAGE), ("dynamic", config.DYNAMIC_SANDBOX_IMAGE)):
+        if stage in stages:
+            out[image] = {"id": _first_line(["docker", "image", "inspect", "--format", "{{.Id}}", image])}
+    if "formal" in stages:
+        import run_cbmc_batch
+        out[config.FORMAL_SANDBOX_IMAGE].update(run_cbmc_batch.preflight())
+    if "dynamic" in stages:
+        import run_dynamic
+        out[config.DYNAMIC_SANDBOX_IMAGE].update(run_dynamic.preflight(["C", "Python"]))
+    return out
+
+
+def _jsonable(v):
+    if isinstance(v, dict):
+        return {str(k): _jsonable(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_jsonable(x) for x in v]
+    if isinstance(v, (set, frozenset)):
+        return sorted(_jsonable(x) for x in v)
+    if isinstance(v, bytes):
+        return v.decode("latin-1")
+    if v is None or isinstance(v, (str, int, float, bool)):
+        return v
+    return repr(v)
+
+
+def config_snapshot():
+    return {k: _jsonable(getattr(config, k)) for k in sorted(dir(config))
+            if k.isupper() and not k.startswith("_")}
+
+
+COUNT_QUERIES = {
+    "static": [
+        ("tool_runs_by_tool_status", "SELECT tool, status, COUNT(*) FROM static_tool_runs WHERE run_id=? GROUP BY 1, 2"),
+        ("findings_by_tool", "SELECT tool, COUNT(*) FROM static_results WHERE run_id=? GROUP BY 1"),
+        ("flagged_programs_by_setting",
+         "SELECT setting || CASE author_mapping_included WHEN 1 THEN '' ELSE '_without_author_mapping' END, "
+         "SUM(flagged) FROM static_program_flags WHERE run_id=? GROUP BY 1"),
+    ],
+    "formal": [
+        ("cbmc_status", "SELECT cbmc_status, COUNT(*) FROM formal_results WHERE run_id=? GROUP BY 1"),
+        ("klee_status", "SELECT COALESCE(klee_status, 'NULL'), COUNT(*) FROM formal_results WHERE run_id=? GROUP BY 1"),
+        ("replay_result", "SELECT COALESCE(asan_harness_result, 'NULL'), COUNT(*) FROM formal_results "
+                          "WHERE run_id=? GROUP BY 1"),
+    ],
+    "dynamic": [
+        ("exec_status_by_language", "SELECT language, exec_status, COUNT(*) FROM dynamic_results WHERE run_id=? "
+                                    "GROUP BY 1, 2"),
+        ("run_complete", "SELECT 'complete', complete FROM dynamic_runs WHERE run_id=?"),
+    ],
+    "matrix": [
+        ("classification_by_language", "SELECT language, COALESCE(classification, 'NULL'), COUNT(*) "
+                                       "FROM pillar_matrix WHERE run_id=? GROUP BY 1, 2"),
+    ],
+    "probe": [
+        ("requests_by_model_status", "SELECT reviewer_model, request_status, COUNT(*) FROM llm_review "
+                                     "WHERE run_id=? GROUP BY 1, 2"),
+        ("parse_by_model_status", "SELECT reviewer_model, COALESCE(parse_status, 'NULL'), COUNT(*) FROM llm_review "
+                                  "WHERE run_id=? GROUP BY 1, 2"),
+        ("sampled_programs", "SELECT 'programs', COUNT(*) FROM llm_review_sample WHERE run_id=?"),
+        ("run_complete", "SELECT 'complete', complete FROM llm_review_runs WHERE run_id=?"),
+    ],
+}
+
+
+def stage_counts(db_path, stage, run_id):
+    """{name: nested counts} of the rows this run wrote in one stage (report: none)."""
+    out = {}
+    conn = config.connect(db_path, read_only=True)
+    try:
+        for name, sql in COUNT_QUERIES.get(stage, []):
+            node = {}
+            for row in conn.execute(sql, (run_id,)):
+                *keys, n = row
+                d = node
+                for k in keys[:-1]:
+                    d = d.setdefault(str(k), {})
+                d[str(keys[-1])] = n
+            out[name] = node
+    finally:
+        conn.close()
+    return out
+
+
+def stage_manifest_paths(stages, run_id):
+    paths = {"static": os.path.join(config.STATIC_RUNS_DIR, run_id, "manifest.json"),
+             "formal": os.path.join(config.formal_run_dir(run_id), "manifest.json"),
+             "dynamic": os.path.join(config.dynamic_run_dir(run_id), "manifest.json"),
+             "matrix": os.path.join(config.MATRIX_RUNS_DIR, run_id, "manifest.json"),
+             "probe": os.path.join(config.LLM_REVIEW_RUNS_DIR, run_id, "manifest.json")}
+    return {s: os.path.relpath(p, config.RESULTS_DIR) for s, p in paths.items() if s in stages and os.path.exists(p)}
+
+
+def write_manifest(path, manifest):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+# ---------------------------------------------------------------- run
+
+def seed_run_for_dynamic(db_path, stages, run_id):
+    """Formal run whose KLEE seeds the dynamic stage uses (None: default seeds)."""
+    if "formal" in stages:
+        return run_id
+    conn = config.connect(db_path, read_only=True)
+    try:
+        if "formal_results" not in _tables(conn):
+            return None
+        runs = [r[0] for r in conn.execute("SELECT DISTINCT run_id FROM formal_results")]
+    finally:
+        conn.close()
+    if len(runs) == 1 and runs[0] and os.path.exists(
+            os.path.join(config.formal_run_dir(runs[0]), "afl_seeds", "index.json")):
+        return runs[0]
+    return None
+
+
+def run(db_path, stages, limit=None, run_id=None):
+    db_path = os.path.abspath(db_path)
+    problems = preflight(db_path, stages)
+    if problems:
+        print("REFUSED: the pipeline did not start; nothing was run or written.", file=sys.stderr)
+        for p in problems:
+            print(f"  - {p}", file=sys.stderr)
+        return 2
+
+    started = datetime.now(timezone.utc)
+    run_id = run_id or started.strftime("%Y%m%dT%H%M%SZ")
+    run_dir = os.path.join(config.RESULTS_DIR, run_id)
+    if os.path.exists(run_dir):
+        print(f"ERROR: {run_dir} already exists; choose another --run-id.", file=sys.stderr)
+        return 2
+    os.makedirs(run_dir)
+    manifest_path = os.path.join(run_dir, "manifest.json")
+    env = dict(os.environ, CORPUS_DB=db_path, RESULTS_DIR=config.RESULTS_DIR, PYTHONUNBUFFERED="1")
+
+    print(f"Pipeline run {run_id}: stages {', '.join(stages)}" + (f", --limit {limit}" if limit else ""))
+    print(f"Database: {db_path}")
+    print("Recording database SHA-256, git state and tool versions ...")
+    manifest = {
+        "run_id": run_id, "status": "RUNNING", "started_at": started.isoformat(timespec="seconds"),
+        "finished_at": None, "stages": stages, "limit": limit, "complete": limit is None,
+        "database": {"path": db_path, "sha256_at_start": file_sha256(db_path), "sha256_at_end": None},
+        "git": git_state(), "seed": {"REVIEW_SEED": config.REVIEW_SEED},
+        "tools": {"host": host_tool_versions(), "images": image_versions(stages)},
+        "config": config_snapshot(), "results_dir": config.RESULTS_DIR,
+        "steps": [], "counts": {}, "stage_manifests": {},
+    }
+    write_manifest(manifest_path, manifest)
+
+    status = "OK"
+    for stage in stages:
+        seed_run = seed_run_for_dynamic(db_path, stages, run_id) if stage == "dynamic" else None
+        if stage == "dynamic":
+            manifest["seed"]["dynamic_seed_run"] = seed_run
+        dynamic_run = run_id if (stage == "matrix" and limit and "dynamic" in stages) else None
+        for script, args in steps_for(stage, run_id, limit, seed_run, dynamic_run):
+            cmd = [sys.executable, os.path.join(config.SCRIPTS_DIR, script)] + args
+            print(f"\n{'=' * 75}\n[{stage}] {script} {' '.join(args)}\n{'=' * 75}", flush=True)
+            step = {"stage": stage, "script": script, "args": args, "started_at": now()}
+            t0 = time.monotonic()
+            code = subprocess.run(cmd, env=env).returncode
+            step.update(finished_at=now(), seconds=round(time.monotonic() - t0, 1), exit_code=code)
+            manifest["steps"].append(step)
+            if code != 0:
+                status = "FAILED"
+                manifest["failed_step"] = f"{stage}: {script} (exit {code})"
+                break
+            write_manifest(manifest_path, manifest)
+        try:
+            manifest["counts"][stage] = stage_counts(db_path, stage, run_id)
+        except sqlite3.Error as e:
+            if status == "OK":
+                raise
+            manifest["counts"][stage] = {"error": f"counts not available after the failed step: {e}"}
+        if status != "OK":
+            break
+
+    manifest["status"] = status
+    manifest["finished_at"] = now()
+    manifest["database"]["sha256_at_end"] = file_sha256(db_path)
+    manifest["stage_manifests"] = stage_manifest_paths(stages, run_id)
+    write_manifest(manifest_path, manifest)
+    print(f"\n{'=' * 75}")
+    if status == "OK":
+        print(f"PIPELINE FINISHED: run {run_id}. Manifest: {manifest_path}")
+        if limit:
+            print(f"Note: --limit {limit} was given; this run is a smoke test and incomplete.")
+        return 0
+    print(f"PIPELINE FAILED at {manifest['failed_step']}. Manifest: {manifest_path}", file=sys.stderr)
+    return 1
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=config.CORPUS_DB, help="database path (default: CORPUS_DB)")
+    ap.add_argument("--stage", default="all", help=f"'all' or a comma-separated subset of {','.join(STAGES)}")
+    ap.add_argument("--limit", type=int, default=None, help="first N programs per step (smoke test)")
+    ap.add_argument("--run-id", default=None, help="default: UTC start time, e.g. 20261208T101500Z")
+    a = ap.parse_args(argv)
+    if a.limit is not None and a.limit < 1:
+        sys.exit("ERROR: --limit must be at least 1.")
+    return run(a.db, parse_stages(a.stage), limit=a.limit, run_id=a.run_id)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

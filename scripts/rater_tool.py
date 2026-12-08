@@ -128,7 +128,7 @@ def run_rater(rater_id="rater_A", limit=100):
     ).fetchone()[0]
 
     conn.close()
-    print(f"\nSession complete.")
+    print("\nSession complete.")
     print(f"Rated this session : {rated}")
     print(f"Skipped            : {skipped}")
     print(f"Total rated so far : {total}")

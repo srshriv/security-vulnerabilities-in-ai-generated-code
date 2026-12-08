@@ -20,7 +20,6 @@ projected 1-vs-0 counts before executing this script.
 """
 
 import re
-import os
 import sys
 from config import CORPUS_DB, connect
 
@@ -132,7 +131,7 @@ def verify_all_files(lang_filter=None):
     conn.close()
 
     print()
-    print(f'=== keyword_in_comment UPDATE complete ===')
+    print('=== keyword_in_comment UPDATE complete ===')
     print(f'  Total processed : {total}')
     print(f'  Set to 1 (pass) : {confirmed}')
     print(f'  Set to 0 (fail) : {rejected}')

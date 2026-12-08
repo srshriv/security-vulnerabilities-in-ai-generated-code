@@ -2,24 +2,28 @@
 """
 attrib.py - attribution rating helper for the AI-code security paper.
 
-Run every command from the folder that holds corpus.db.
+The database is config.CORPUS_DB: the CORPUS_DB environment variable, else
+<repo>/corpus.db (independent of the current directory). The database must have been
+migrated (scripts/migrate.py).
 
-  python3 attrib.py rate --rater rater_B --ids recheck_ids.txt --recheck
-  python3 attrib.py sample --n 600 --exclude exclude_ids.csv --out sample_ids.txt
-  python3 attrib.py rate --rater rater_A --ids sample_ids.txt
-  python3 attrib.py export --rater rater_A --out ratings_rater_A.csv
-  python3 attrib.py import --rater rater_A --csv ratings_rater_A.csv
-  python3 attrib.py kappa --ids sample_ids.txt
-  python3 attrib.py disagreements --ids sample_ids.txt --out disagreements.csv
-  python3 attrib.py finalize --resolved disagreements.csv
-  python3 attrib.py exclude --csv exclude_ids.csv
-  python3 attrib.py summary --partial partial_ids.txt
+  python3 scripts/attrib.py rate --rater rater_B --ids recheck_ids.txt --recheck
+  python3 scripts/attrib.py sample --n 600 --exclude exclude_ids.csv --out sample_ids.txt
+  python3 scripts/attrib.py rate --rater rater_A --ids sample_ids.txt
+  python3 scripts/attrib.py export --rater rater_A --out ratings_rater_A.csv
+  python3 scripts/attrib.py import --rater rater_A --csv ratings_rater_A.csv
+  python3 scripts/attrib.py kappa --ids sample_ids.txt
+  python3 scripts/attrib.py disagreements --ids sample_ids.txt --out disagreements.csv
+  python3 scripts/attrib.py finalize --resolved disagreements.csv
+  python3 scripts/attrib.py exclude --csv exclude_ids.csv
+  python3 scripts/attrib.py summary --partial partial_ids.txt
 """
 import argparse, csv, os, sqlite3, sys
 from datetime import datetime
 from collections import Counter
 
-DB = "corpus.db"
+import config
+
+DB = config.CORPUS_DB
 CODEBOOK = """CODEBOOK
   Y = the comment says the AI wrote program code (whole file, a function,
       tests, a migration, a regex), even if a human edited it afterwards.
@@ -33,7 +37,7 @@ LABELS = ("Y", "N", "U")
 
 def connect():
     if not os.path.exists(DB):
-        sys.exit(f"ERROR: {DB} not found in {os.getcwd()}. cd to the folder that holds it.")
+        sys.exit(f"ERROR: {DB} not found. Set CORPUS_DB to the path of the corpus database.")
     c = sqlite3.connect(DB)
     require_migrated(c)
     return c
@@ -175,7 +179,8 @@ def cmd_sample(a):
     strata = {}
     for fid, tool, lang in rows:
         strata.setdefault((tool, lang), []).append(fid)
-    rnd = random.Random(a.seed)
+    seed = a.seed
+    rnd = random.Random(seed)
     pick = []
     for key in sorted(strata):
         ids = sorted(strata[key])

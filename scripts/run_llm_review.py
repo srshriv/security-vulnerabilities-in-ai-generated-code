@@ -81,6 +81,10 @@ def reviewers():
     models = list(config.REVIEWER_MODELS)
     if not models:
         sys.exit("ERROR: config.REVIEWER_MODELS is empty; list at least one reviewer model.")
+    if config.reviewer_models_placeholder():
+        sys.exit(f"ERROR: config.REVIEWER_MODELS still holds the placeholder "
+                 f"({', '.join(config.reviewer_models_placeholder())}). Replace it in scripts/config.py "
+                 f"with the final reviewer models (no \"placeholder\" key). Nothing was asked.")
     seen = set()
     for m in models:
         for k in ("provider", "model", "vendor"):

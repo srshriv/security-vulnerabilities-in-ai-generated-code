@@ -376,6 +376,19 @@ def test_output_check_compares_run_ids(env):
     assert "calibration_table.csv" not in names
 
 
+def test_output_check_human_output_pending_is_not_done(env):
+    """taint_review_kappa.json exists only after people label this run's taint candidates:
+    absent it is NOT_DONE (does not fail the check), present it is checked like scope none."""
+    db, results = env
+    bpm.build_matrix(run_id="M1")
+    m = run_manifest.load()
+    outputs = [o for o in list_all_outputs.expected_outputs(m) if o[0] == "taint_review_kappa.json"]
+    assert outputs and outputs[0][1] == "human"
+    assert list_all_outputs.check(m, outputs)[0][1] == "NOT_DONE"
+    (results / "taint_review_kappa.json").write_text('{"source": "taint_review.py kappa"}')
+    assert list_all_outputs.check(m, outputs)[0][1] == "NOT_RUN_SCOPED"
+
+
 # ---------------------------------------------------------------- 6.11, 6.12 figures (data)
 
 def test_upset_intersections(env):

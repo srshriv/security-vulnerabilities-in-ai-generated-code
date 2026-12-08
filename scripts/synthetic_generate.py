@@ -16,7 +16,6 @@ import json
 import sqlite3
 import os
 import sys
-import time
 import re
 import argparse
 import requests
@@ -161,13 +160,16 @@ def call_deepseek_coder(prompt):
                 {"role": "user", "content": prompt}
             ]
         }
+        # No fallback: an OpenRouter failure is returned as an error, never retried on
+        # another provider (which would also be another model).
         try:
             resp = requests.post(url, headers=headers, json=payload, timeout=45)
-            if resp.status_code == 200:
-                content = resp.json()['choices'][0]['message']['content']
-                return strip_markdown(content), None
-        except Exception:
-            pass
+        except requests.RequestException as e:
+            return None, f"OpenRouter network error: {e}"
+        if resp.status_code != 200:
+            return None, f"OpenRouter HTTP {resp.status_code}: {resp.text[:200]}"
+        content = resp.json()['choices'][0]['message']['content']
+        return strip_markdown(content), None
 
     api_key = os.getenv('DEEPSEEK_API_KEY')
     if not api_key:
@@ -331,7 +333,7 @@ def run_synthetic_generation(limit=None, selected_models=None):
 
     conn.close()
     print("-" * 60)
-    print(f"Synthetic generation pass completed.")
+    print("Synthetic generation pass completed.")
     print(f"  Total newly stored: {total_inserted}")
     print(f"  Total skipped/failed: {total_failed}")
 

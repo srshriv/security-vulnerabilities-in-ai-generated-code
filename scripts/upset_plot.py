@@ -13,7 +13,6 @@ pillar; dots: which pillars form the intersection.
 Writes results/pillar_upset_<language>[_<variant>].png, each with the matrix run ID in its
 PNG metadata.
 """
-import os
 
 import config
 import run_manifest

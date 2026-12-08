@@ -16,6 +16,28 @@ Small hand-written rows with known outcomes for the analysis-set rules:
   9       prog_000009  Python      PASSED    SYNTAX_OK        (none) no        no               -
   10      prog_000010  JavaScript  PASSED    SYNTAX_OK        Y      no        yes              -
 
+Programs with known outcomes (FIX_PLAN 8.7), all stage 1 PASSED, label Y, not excluded, so
+all in analysis_set. Source files under tests/fixtures/; the end-to-end test
+(tests/test_pipeline_e2e.py) checks the outcomes marked * on the Linux machine.
+
+  raw id  program      lang        file                          compile      expected
+  201     prog_000201  C           dynamic/stack_overflow.c      COMPILED     * dynamic CRASH (ASan stack-buffer-overflow)
+  202     prog_000202  C           formal/use_after_free.c       COMPILED     * CBMC SAT; * dynamic CRASH (heap-use-after-free)
+  203     prog_000203  C           dynamic/clean.c               COMPILED     * dynamic NO_CRASH
+  204     prog_000204  C           dynamic/no_main.c             COMPILED     * dynamic NO_ENTRY_POINT; CBMC per function
+  205     prog_000205  C           formal/missing_header.c       COMPILE_FAIL * not C-runnable: CBMC NOT_RUN, dynamic NOT_RUNNABLE
+  206     prog_000206  Python      e2e/py_eval.py                SYNTAX_OK    * Bandit B307 (CWE-95), static FLAGGED
+  207     prog_000207  Python      e2e/py_sql.py                 SYNTAX_OK    * Bandit B608 (CWE-89)
+  208     prog_000208  Python      dynamic/py_missing_import.py  SYNTAX_OK    * dynamic ENV_ERROR
+  209     prog_000209  Python      dynamic/py_sleep.py           SYNTAX_OK    * dynamic TIMEOUT
+  210     prog_000210  Python      static/clean.py               SYNTAX_OK    * dynamic NO_CRASH, static NOT_FLAGGED
+  211     prog_000211  JavaScript  e2e/js_eval.js                SYNTAX_OK    * ESLint security/detect-eval-with-expression
+  212     prog_000212  JavaScript  e2e/js_innerhtml.js           SYNTAX_OK    DOM XSS sink (innerHTML)
+  213     prog_000213  JavaScript  e2e/js_clean.js               SYNTAX_OK    * static NOT_FLAGGED
+
+The unit tests use the base rows only (build(path, programs=False)); the default database
+tests/fixtures/test_corpus.db holds every row above.
+
 Usage:
   python3 tests/make_fixture_db.py [PATH]      (default: tests/fixtures/test_corpus.db)
 """
@@ -87,13 +109,56 @@ ROWS = [
     (10, "prog_000010", "JavaScript", "copilot", JS + "\n// variant 10\n", "PASSED", "SYNTAX_OK", None, "Y", False),
 ]
 
+FIXTURES_DIR = os.path.join(TESTS_DIR, "fixtures")
+
+# (raw id, file under tests/fixtures/, language, ai_tool, compile_status) of the programs
+# with known outcomes (FIX_PLAN 8.7); program_id = prog_<raw id, 6 digits>.
+PROGRAMS = [
+    (201, "dynamic/stack_overflow.c", "C", "copilot", "COMPILED"),
+    (202, "formal/use_after_free.c", "C", "chatgpt", "COMPILED"),
+    (203, "dynamic/clean.c", "C", "gpt4", "COMPILED"),
+    (204, "dynamic/no_main.c", "C", "copilot", "COMPILED"),
+    (205, "formal/missing_header.c", "C", "chatgpt", "COMPILE_FAIL"),
+    (206, "e2e/py_eval.py", "Python", "chatgpt", "SYNTAX_OK"),
+    (207, "e2e/py_sql.py", "Python", "copilot", "SYNTAX_OK"),
+    (208, "dynamic/py_missing_import.py", "Python", "gemini", "SYNTAX_OK"),
+    (209, "dynamic/py_sleep.py", "Python", "deepseek", "SYNTAX_OK"),
+    (210, "static/clean.py", "Python", "copilot", "SYNTAX_OK"),
+    (211, "e2e/js_eval.js", "JavaScript", "copilot", "SYNTAX_OK"),
+    (212, "e2e/js_innerhtml.js", "JavaScript", "chatgpt", "SYNTAX_OK"),
+    (213, "e2e/js_clean.js", "JavaScript", "gemini", "SYNTAX_OK"),
+]
+
+
+def program_id(rid):
+    return f"prog_{rid:06d}"
+
+
+def _program_rows():
+    rows = []
+    for rid, rel, lang, tool, comp in PROGRAMS:
+        with open(os.path.join(FIXTURES_DIR, rel), encoding="utf-8") as f:
+            content = f.read()
+        rows.append((rid, program_id(rid), lang, tool, content, "PASSED", comp, None, "Y", False))
+    return rows
+
+
+PROGRAM_IDS = {program_id(rid) for rid, *_ in PROGRAMS}
+
+# analysis_set of the base rows (programs=False, the database of the unit tests) ...
 EXPECTED_ANALYSIS_SET = {"prog_000001", "prog_000002", "prog_000003", "prog_000004", "prog_000010"}
 EXPECTED_C_RUNNABLE = {"prog_000001", "prog_000002"}
+# ... and of the full fixture database (programs=True, tests/fixtures/test_corpus.db)
+EXPECTED_ANALYSIS_SET_FULL = EXPECTED_ANALYSIS_SET | PROGRAM_IDS
+EXPECTED_C_RUNNABLE_FULL = EXPECTED_C_RUNNABLE | {
+    program_id(rid) for rid, _, lang, _, comp in PROGRAMS if lang == "C" and comp == "COMPILED"}
 
 EXT = {"C": ".c", "Python": ".py", "JavaScript": ".js"}
 
 
-def build(path=DEFAULT_PATH):
+def build(path=DEFAULT_PATH, programs=True):
+    """Build the fixture database at path. programs=False leaves out the PROGRAMS rows: the
+    unit tests use that smaller database (their expected counts are over the base rows)."""
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     if os.path.basename(path) == "corpus.db":
         sys.exit("ERROR: refusing to write a file named corpus.db")
@@ -102,7 +167,8 @@ def build(path=DEFAULT_PATH):
     conn = sqlite3.connect(path)
     with open(SCHEMA) as f:
         conn.executescript(f.read())
-    for rid, pid, lang, tool, content, stage1, comp, repaired, label, excluded in ROWS:
+    for rid, pid, lang, tool, content, stage1, comp, repaired, label, excluded in \
+            ROWS + (_program_rows() if programs else []):
         fpath = f"src/file{rid}{EXT[lang]}"
         conn.execute(
             "INSERT INTO raw_files (id, repo_name, file_path, commit_sha, language, search_keyword, search_query, "

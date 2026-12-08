@@ -8,10 +8,15 @@ written by build_pillar_matrix.py):
   scope static / formal / dynamic   the manifest's input_runs[...] (the pillar run the matrix read)
   scope none     built from human ratings or the corpus tables, not from a tool run: existence
                  only, reported as NOT RUN-SCOPED
+  scope human    written only after people label material exported by this run (taint review
+                 kappa: taint_review.py, after two people label the taint candidates of the
+                 static run): existence only; when absent it is reported as NOT_DONE, which is
+                 printed but does not fail the check
 Run IDs are read from a JSON "run_id" key, a CSV "Run_ID" / "run_id" column (one value), a PNG
 text chunk "run_id", or a "Run ID:" line (FINAL_RESULT.TXT).
 
-Exits 1 when anything is missing, empty, without a run ID, or from another run.
+Exits 1 when anything (except a NOT_DONE human output) is missing, empty, without a run ID, or
+from another run.
 """
 import os
 import sys
@@ -40,7 +45,7 @@ FIXED_OUTPUTS = [
     ("dynamic_cwe_breakdown.csv", "dynamic", "Dynamic CWE distribution"),
     ("corpus_table.csv", "none", "Corpus table"),
     ("kappa_report.csv", "none", "Inter-rater agreement"),
-    ("taint_review_kappa.json", "none", "Taint review agreement"),
+    ("taint_review_kappa.json", "human", "Taint review agreement (taint_review.py, two human raters)"),
 ]
 
 
@@ -61,17 +66,20 @@ def expected_run_id(manifest, scope):
 
 def check(manifest, outputs=None):
     """[(filename, status, detail)]; status in VALID, NOT_RUN_SCOPED, MISSING, EMPTY,
-    NO_RUN_ID, WRONG_RUN, NO_PILLAR_RUN."""
+    NO_RUN_ID, WRONG_RUN, NO_PILLAR_RUN, NOT_DONE."""
     res = []
     for name, scope, desc in outputs or expected_outputs(manifest):
         path = os.path.join(RESULTS_DIR, name)
         if not os.path.exists(path):
-            res.append((name, "MISSING", desc))
+            if scope == "human":
+                res.append((name, "NOT_DONE", f"{desc}: needs human labels, not produced yet"))
+            else:
+                res.append((name, "MISSING", desc))
             continue
         if os.path.getsize(path) == 0:
             res.append((name, "EMPTY", desc))
             continue
-        if scope == "none":
+        if scope in ("none", "human"):
             res.append((name, "NOT_RUN_SCOPED", f"{desc}: human ratings / corpus tables"))
             continue
         found, how = run_manifest.file_run_id(path)
@@ -96,9 +104,11 @@ def run_qa():
     res = check(manifest)
     for name, status, detail in res:
         print(f"  [{status:<14}] {name:<45} {detail}")
-    bad = [r for r in res if r[1] not in ("VALID", "NOT_RUN_SCOPED")]
+    bad = [r for r in res if r[1] not in ("VALID", "NOT_RUN_SCOPED", "NOT_DONE")]
+    not_done = [r for r in res if r[1] == "NOT_DONE"]
     print("=" * 75)
-    print(f"{len(res) - len(bad)}/{len(res)} outputs pass; {len(bad)} fail.")
+    print(f"{len(res) - len(bad) - len(not_done)}/{len(res)} outputs pass; {len(not_done)} NOT DONE "
+          f"(human labels pending); {len(bad)} fail.")
     return not bad
 
 
