@@ -350,6 +350,26 @@ sigterm = true
 """
 
 
+# Installed as sitecustomize in the sandbox (PYTHONPATH=/work/in/.sbsite): records the
+# MRO of an unhandled exception to $SB_EXC_FILE, then prints the traceback as usual.
+# The variable is removed from the environment at start, so child processes never write.
+EXC_HOOK = """import json, os, sys
+_path = os.environ.pop("SB_EXC_FILE", None)
+if _path:
+    _previous = sys.excepthook
+    def _sandbox_excepthook(typ, value, tb):
+        try:
+            names = [c.__qualname__ if c.__module__ == "builtins" else c.__module__ + "." + c.__qualname__
+                     for c in typ.__mro__]
+            with open(_path, "w") as f:
+                json.dump(names, f)
+        except Exception as e:
+            sys.stderr.write("[sandbox excepthook failed: %r]\\n" % (e,))
+        _previous(typ, value, tb)
+    sys.excepthook = _sandbox_excepthook
+"""
+
+
 def python_wall_timeout(n_inputs):
     return n_inputs * (config.DYNAMIC_EXEC_TIMEOUT_SECONDS + 3) + 2 * 120 + 30
 
@@ -357,7 +377,7 @@ def python_wall_timeout(n_inputs):
 def python_driver(n_inputs):
     t = config.DYNAMIC_EXEC_TIMEOUT_SECONDS
     runs = "".join(f"""s=$(date +%s%N)
-timeout -k 2 {t} python3 -m coverage run --rcfile=.covrc prog.py <inputs/in_{i} >$R/.out 2>$R/.err
+SB_EXC_FILE=/work/in/$R/exc_{i} PYTHONPATH=/work/in/.sbsite timeout -k 2 {t} python3 -m coverage run --rcfile=.covrc prog.py <inputs/in_{i} >$R/.out 2>$R/.err
 echo $? >$R/rc_{i}
 echo $(( ($(date +%s%N) - s) / 1000000 )) >$R/ms_{i}
 cap $R/.out $R/out_{i}; cap $R/.err $R/err_{i}
@@ -373,37 +393,77 @@ exit 0
 """
 
 
-def exception_type(stderr):
-    """Type of the last unhandled exception in a Python traceback, or None."""
+def exception_line(stderr):
+    """(type, message) of the last unhandled exception in a Python traceback, or (None, None)."""
     if not stderr or TRACEBACK not in stderr:
-        return None
+        return None, None
     tail = stderr.rsplit(TRACEBACK, 1)[1]
     for line in reversed(tail.splitlines()):
         if not line.strip() or line[0] in " \t":
             continue
         m = EXC_LINE_RE.match(line)
         if m:
-            return m.group(1)
-    return "UNKNOWN"
+            return m.group(1), line[m.end():].strip()
+    return "UNKNOWN", ""
 
 
-def classify_python_run(rc, ms, stderr):
-    """(outcome, exception type) of one run of a Python program on one input."""
+def exception_type(stderr):
+    """Type of the last unhandled exception in a Python traceback, or None."""
+    return exception_line(stderr)[0]
+
+
+def env_error_rule(exc, mro, message):
+    """Which ENV_ERROR rule of config.py matches an exception ('mro', 'name', 'package',
+    'display'), or None. mro: class names from the sandbox excepthook, or None."""
+    names = list(mro) if mro else [exc]
+    if mro:
+        if any(n in config.PYTHON_ENV_ERROR_BASES for n in names):
+            return "mro"
+    elif exc in config.PYTHON_ENV_ERROR_NAMES:
+        return "name"
+    if any(n.split(".", 1)[0] in config.PYTHON_ENV_ERROR_PACKAGES for n in names if "." in n):
+        return "package"
+    if any(n in config.PYTHON_DISPLAY_ERROR_CLASSES for n in names):
+        return "display"
+    low = (message or "").lower()
+    if any(p in low for p in config.PYTHON_DISPLAY_ERROR_MESSAGES):
+        return "display"
+    return None
+
+
+def classify_run_detail(rc, ms, stderr, mro=None):
+    """{outcome, type, mro, env_rule} of one run of a Python program on one input."""
+    out = {"outcome": None, "type": None, "mro": mro or None, "env_rule": None}
     if rc == 124 or (rc == 137 and ms is not None and ms >= config.DYNAMIC_EXEC_TIMEOUT_SECONDS * 1000):
-        return "TIMEOUT", None
+        out["outcome"] = "TIMEOUT"
+        return out
     if rc == 0:
-        return "OK", None
-    exc = exception_type(stderr)
+        out["outcome"] = "OK"
+        return out
+    exc, message = exception_line(stderr)
     if exc is not None:
-        base = exc.rsplit(".", 1)[-1]
-        if base in config.PYTHON_ENV_ERRORS:
-            return "ENV_ERROR", exc
-        if base in config.PYTHON_INPUT_ERRORS:
-            return "INPUT_ERROR", exc
-        return "CRASH", exc
+        out["type"] = exc
+        rule = env_error_rule(exc, mro, message)
+        if rule:
+            out.update(outcome="ENV_ERROR", env_rule=rule)
+        elif exc.rsplit(".", 1)[-1] in config.PYTHON_INPUT_ERRORS:
+            out["outcome"] = "INPUT_ERROR"
+        else:
+            out["outcome"] = "CRASH"
+        return out
     if rc is not None and 128 < rc <= 128 + 64:
-        return "CRASH", f"signal:{rc - 128}"
-    return "EXIT_NONZERO", None
+        out.update(outcome="CRASH", type=f"signal:{rc - 128}")
+        return out
+    out["outcome"] = "EXIT_NONZERO"
+    return out
+
+
+def classify_python_run(rc, ms, stderr, mro=None):
+    """(outcome, exception type) of one run of a Python program on one input."""
+    d = classify_run_detail(rc, ms, stderr, mro)
+    return d["outcome"], d["type"]
+
+
 
 
 def python_status(outcomes):
@@ -414,16 +474,26 @@ def python_status(outcomes):
 
 
 def interpret_python(files, row, n_inputs):
-    outcomes, excs, missing = [], {}, []
+    outcomes, excs, details, missing = [], {}, [], []
     for i in range(n_inputs):
         rc = _int(files, f"rc_{i}")
         if rc is None:
             missing.append(i)
             continue
-        outcome, exc = classify_python_run(rc, _int(files, f"ms_{i}"), _text(files, f"err_{i}"))
-        outcomes.append(outcome)
-        if exc:
-            excs[str(i)] = exc
+        mro = None
+        if f"exc_{i}" in files:
+            try:
+                parsed = json.loads(_text(files, f"exc_{i}"))
+                if isinstance(parsed, list) and parsed and all(isinstance(n, str) for n in parsed):
+                    mro = parsed
+            except ValueError:
+                mro = None          # unreadable: the traceback name is used instead
+        d = classify_run_detail(rc, _int(files, f"ms_{i}"), _text(files, f"err_{i}"), mro)
+        d.update(input=i, exit_code=rc)
+        details.append(d)
+        outcomes.append(d["outcome"])
+        if d["type"]:
+            excs[str(i)] = d["type"]
     if missing:
         row.update(exec_status="SANDBOX_ERROR", exec_error=f"driver recorded no result for input(s) {missing}")
         return row
@@ -446,13 +516,13 @@ def interpret_python(files, row, n_inputs):
                outcome_counts={o: outcomes.count(o) for o in sorted(set(outcomes))},
                exception_types=excs or None, lines_covered=lines_cov, lines_total=lines_tot,
                line_coverage_pct=pct, coverage_status=cov_status,
-               exec_details={"outcomes": outcomes})
+               exec_details={"outcomes": outcomes, "runs": details})
     return row
 
 
 def analyse_python(pid, source, row, run_dir, image=None):
     inputs = config.DYNAMIC_SCRIPTED_INPUTS
-    files = {"prog.py": source, ".covrc": COVERAGE_RC}
+    files = {"prog.py": source, ".covrc": COVERAGE_RC, ".sbsite/sitecustomize.py": EXC_HOOK}
     for i, data in enumerate(inputs):
         files[f"inputs/in_{i}"] = data
     row["exec_method"] = "scripted_execution"

@@ -115,7 +115,11 @@ comes from the sanitizer error type via `scripts/asan_to_cwe.json`, else `UNMAPP
 Edge coverage = `afl-showmap` edges over the AFL++ queue / instrumented locations.
 Python (`compile_status` `SYNTAX_OK`): each of five fixed stdin inputs, 10 s each, under
 coverage.py; statuses `CRASH`, `TIMEOUT`, `ENV_ERROR`, `INPUT_ERROR`, `EXIT_NONZERO`,
-`NO_CRASH`; line coverage over all inputs. Python / JavaScript with `SYNTAX_FAIL` are
+`NO_CRASH`; line coverage over all inputs. `ENV_ERROR` = an exception caused by the
+sandbox: every `OSError` and `ImportError` subclass (by the exception's MRO, recorded
+in the sandbox), any exception of `requests` / `httpx` / `aiohttp`, `tkinter.TclError`
+and "no display" errors (rules in `scripts/config.py`). The exception type of every
+run is stored, so the counts can be recomputed. Python / JavaScript with `SYNTAX_FAIL` are
 `NOT_RUNNABLE` and never executed; other JavaScript is `NOT_SUPPORTED`.
 `dynamic_results` holds one row per program per run; readers use the newest complete
 run (`dynamic_runs.complete = 1`). Raw output: `results/dynamic/<run_id>/`.

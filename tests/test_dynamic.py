@@ -160,7 +160,7 @@ TB = "Traceback (most recent call last):\n  File \"prog.py\", line 1, in <module
     (1, 50, TB + "EOFError: EOF when reading a line\n", ("INPUT_ERROR", "EOFError")),
     (1, 50, TB + "KeyboardInterrupt\n", ("INPUT_ERROR", "KeyboardInterrupt")),
     (1, 50, TB + "ValueError: invalid literal for int()\n", ("CRASH", "ValueError")),
-    (1, 50, TB + "urllib.error.URLError: <urlopen error>\n", ("CRASH", "urllib.error.URLError")),
+    (1, 50, TB + "urllib.error.URLError: <urlopen error>\n", ("ENV_ERROR", "urllib.error.URLError")),
     (1, 50, TB + "KeyError: 'a'\n\nDuring handling of the above exception, another exception occurred:\n\n"
      + TB + "EOFError\n", ("INPUT_ERROR", "EOFError")),
     (124, 10000, "", ("TIMEOUT", None)),
@@ -171,6 +171,96 @@ TB = "Traceback (most recent call last):\n  File \"prog.py\", line 1, in <module
 ])
 def test_classify_python_run(rc, ms, stderr, expected):
     assert run_dynamic.classify_python_run(rc, ms, stderr) == expected
+
+
+# ---------------------------------------------------------------- ENV_ERROR decision
+
+def exc_tb(type_name, message=""):
+    return TB + (f"{type_name}: {message}\n" if message else f"{type_name}\n")
+
+
+@pytest.mark.parametrize("type_name,message,rule", [
+    ("FileNotFoundError", "[Errno 2] No such file or directory: 'data.csv'", "name"),
+    ("PermissionError", "[Errno 13] Permission denied: '/etc/x'", "name"),
+    ("OSError", "[Errno 30] Read-only file system: '/etc/x'", "name"),
+    ("ConnectionRefusedError", "[Errno 111] Connection refused", "name"),
+    ("ConnectionResetError", "", "name"),
+    ("BrokenPipeError", "", "name"),
+    ("TimeoutError", "timed out", "name"),
+    ("socket.gaierror", "[Errno -3] Temporary failure in name resolution", "name"),
+    ("socket.timeout", "timed out", "name"),
+    ("ssl.SSLCertVerificationError", "certificate verify failed", "name"),
+    ("urllib.error.URLError", "<urlopen error [Errno -3] Temporary failure>", "name"),
+    ("urllib.error.HTTPError", "HTTP Error 404: Not Found", "name"),
+    ("http.client.RemoteDisconnected", "Remote end closed connection", "name"),
+    ("ModuleNotFoundError", "No module named 'flask'", "name"),
+    ("ImportError", "cannot import name 'x' from 'y'", "name"),
+    ("requests.exceptions.ConnectionError", "Max retries exceeded", "package"),
+    ("requests.exceptions.JSONDecodeError", "Expecting value", "package"),
+    ("httpx.ConnectError", "[Errno -3]", "package"),
+    ("aiohttp.client_exceptions.ClientConnectorError", "Cannot connect to host", "package"),
+    ("_tkinter.TclError", "no display name and no $DISPLAY environment variable", "display"),
+    ("_tkinter.TclError", "couldn't connect to display \":0\"", "display"),
+    ("pygame.error", "No available video device", "display"),
+    ("Xlib.error.DisplayNameError", "Bad display name \"\"", "display"),
+])
+def test_sandbox_caused_exceptions_are_env_error(type_name, message, rule):
+    d = run_dynamic.classify_run_detail(1, 50, exc_tb(type_name, message))
+    assert (d["outcome"], d["type"], d["env_rule"]) == ("ENV_ERROR", type_name, rule)
+
+
+@pytest.mark.parametrize("type_name,message", [
+    ("ValueError", "invalid literal for int() with base 10: 'A'"),
+    ("ZeroDivisionError", "division by zero"),
+    ("RuntimeError", "display list is empty"),          # "display" alone is not a no-display error
+    ("requestsx.Error", "a package whose name only starts with requests"),
+    ("myapp.errors.NetworkishError", "custom, not an OSError"),
+    ("KeyError", "'url'"),
+])
+def test_program_exceptions_stay_crash(type_name, message):
+    d = run_dynamic.classify_run_detail(1, 50, exc_tb(type_name, message))
+    assert (d["outcome"], d["env_rule"]) == ("CRASH", None)
+
+
+def test_mro_from_sandbox_decides_over_the_name():
+    tb = exc_tb("paramiko.ssh_exception.NoValidConnectionsError", "Unable to connect to port 22")
+    mro = ["paramiko.ssh_exception.NoValidConnectionsError", "socket.error", "OSError", "Exception",
+           "BaseException", "object"]
+    assert run_dynamic.classify_run_detail(1, 50, tb)["outcome"] == "CRASH"          # name unknown
+    d = run_dynamic.classify_run_detail(1, 50, tb, mro)
+    assert (d["outcome"], d["env_rule"], d["mro"]) == ("ENV_ERROR", "mro", mro)
+    # a third-party ImportError subclass, and a class derived from an httpx exception
+    assert run_dynamic.classify_run_detail(1, 50, exc_tb("lib.MissingDep"), ["lib.MissingDep", "ImportError",
+                                           "Exception", "BaseException", "object"])["env_rule"] == "mro"
+    assert run_dynamic.classify_run_detail(1, 50, exc_tb("app.Fetch"), ["app.Fetch", "httpx.HTTPError",
+                                           "Exception", "BaseException", "object"])["env_rule"] == "package"
+    # an MRO without any env class keeps a program error a crash
+    assert run_dynamic.classify_run_detail(1, 50, exc_tb("ValueError", "x"),
+                                           ["ValueError", "Exception", "BaseException", "object"])["outcome"] == "CRASH"
+
+
+def test_exception_type_stored_for_every_run():
+    n = 4
+    errs = [exc_tb("socket.gaierror", "[Errno -3]"), exc_tb("ValueError", "bad"), exc_tb("EOFError"), ""]
+    files = {}
+    for i, (rc, err) in enumerate(zip((1, 1, 1, 0), errs)):
+        files.update({f"rc_{i}": str(rc).encode(), f"ms_{i}": b"20", f"err_{i}": err.encode()})
+    files["exc_0"] = json.dumps(["socket.gaierror", "OSError", "Exception", "BaseException", "object"]).encode()
+    files["exc_1"] = b"not json"                       # unreadable: the traceback name is used
+    row = run_dynamic.interpret_python(files, run_dynamic.new_row("p", "Python", "SYNTAX_OK", "R"), n)
+    assert row["exec_status"] == "CRASH"
+    assert row["exception_types"] == {"0": "socket.gaierror", "1": "ValueError", "2": "EOFError"}
+    runs = row["exec_details"]["runs"]
+    assert [r["outcome"] for r in runs] == ["ENV_ERROR", "CRASH", "INPUT_ERROR", "OK"]
+    assert runs[0]["env_rule"] == "mro" and runs[0]["mro"][1] == "OSError"
+    assert runs[1]["mro"] is None and runs[1]["type"] == "ValueError"
+
+
+def test_python_driver_installs_exception_hook():
+    script = run_dynamic.python_driver(2)
+    assert script.count("SB_EXC_FILE=/work/in/$R/exc_") == 2 and "PYTHONPATH=/work/in/.sbsite" in script
+    compile(run_dynamic.EXC_HOOK, "sitecustomize.py", "exec")
+    assert 'os.environ.pop("SB_EXC_FILE"' in run_dynamic.EXC_HOOK
 
 
 def test_python_status_precedence():
@@ -455,6 +545,7 @@ def test_summary_per_language_denominators(dyn_db, results_dir):
     assert C["cwe_programs"] == {"CWE-121": 1}
     assert (P["executed"], P["crashed"], P["crash_rate_pct"], P["input_error"], P["not_runnable"]) == (1, 0, 0.0, 1, 1)
     assert (J["executed"], J["crash_rate_pct"], J["not_runnable"]) == (0, None, 1)
+    assert P["env_error_exception_type_programs"] == {}
     assert C["by_attributed_tool"]["copilot"]["crashed"] == 1
     paths = dynamic_summary.write_outputs(s)
     assert os.path.isfile(results_dir / "dynamic_summary.json")
@@ -584,3 +675,33 @@ def test_real_network_and_writes_outside_work_dir_fail_in_sandbox():
     for path in ("/etc/sandbox_escape_test", "/tmp/sandbox_escape_test", "/sandbox_escape_test"):
         assert got[path].startswith("blocked"), path
     assert got["work"] == "written"
+
+
+def test_summary_breaks_down_env_errors(dyn_db, results_dir):
+    db, _ = dyn_db
+    assert run_dynamic.main(["--db", str(db), "--run-id", "R1", "--fuzz-seconds", "5"]) == 0
+    runs = [{"input": 0, "outcome": "ENV_ERROR", "type": "urllib.error.URLError", "env_rule": "name", "mro": None},
+            {"input": 1, "outcome": "ENV_ERROR", "type": "urllib.error.URLError", "env_rule": "name", "mro": None}]
+    c = sqlite3.connect(db)
+    c.execute("UPDATE dynamic_results SET exec_status='ENV_ERROR', exception_types=?, exec_details=? "
+              "WHERE program_id='prog_000004'",
+              (json.dumps({"0": "urllib.error.URLError", "1": "urllib.error.URLError"}),
+               json.dumps({"outcomes": ["ENV_ERROR", "ENV_ERROR"], "runs": runs})))
+    c.commit()
+    c.close()
+    P = dynamic_summary.summarize(str(db))["languages"]["Python"]
+    assert (P["env_error"], P["crashed"], P["executed"], P["crash_rate_excl_env_error_pct"]) == (1, 0, 1, None)
+    assert P["env_error_exception_type_programs"] == {"urllib.error.URLError": 1}
+    assert P["env_error_rule_programs"] == {"name": 1}
+
+
+@needs_sandbox
+def test_real_network_write_and_custom_oserror_are_env_error(results_dir):
+    net = real_py(results_dir, "py_network.py")
+    assert net["exec_status"] == "ENV_ERROR"
+    assert set(net["exception_types"].values()) == {"urllib.error.URLError"}
+    assert all(r["env_rule"] == "mro" for r in net["exec_details"]["runs"])   # hook ran under coverage
+    assert real_py(results_dir, "py_write_etc.py")["exec_status"] == "ENV_ERROR"
+    custom = real_py(results_dir, "py_custom_oserror.py")
+    assert custom["exec_status"] == "ENV_ERROR"
+    assert custom["exec_details"]["runs"][0]["mro"][:2] == ["__main__.DeviceGone", "OSError"]

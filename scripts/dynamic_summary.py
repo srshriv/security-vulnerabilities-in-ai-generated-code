@@ -12,7 +12,9 @@ Per language (never pooled across languages):
   * executed = programs whose status is in config.DYNAMIC_EXECUTED[language]: the only
     denominator of a rate. crash_rate_pct = CRASH / executed; timeout_rate_pct =
     TIMEOUT / executed. Build failures, missing entry points, fuzzing errors, Python
-    environment / input errors are counted separately, never as crashes. For Python
+    environment / input errors are counted separately, never as crashes. Python
+    ENV_ERROR programs are also broken down by exception type and by the config rule
+    that matched (mro, name, package, display). For Python
     crash_rate_excl_env_error_pct also leaves ENV_ERROR programs out of the denominator.
   * C: de-duplicated crash stacks; CWE distribution = number of crashing programs with
     at least one stack of that CWE (mapped CWEs only; unmapped sanitizer error types
@@ -101,16 +103,24 @@ def block(rows, language):
             time_to_first_crash_seconds=stats(r["time_to_first_crash_seconds"] for r in rows))
     elif language == "Python":
         env_err = status.get("ENV_ERROR", 0)
-        exc = {}
+        exc, env_exc, env_rules = {}, {}, {}
         for r in rows:
-            if r["exec_status"] != "CRASH":
-                continue
-            for t in sorted({t for t in (fc.loads(r["exception_types"]) or {}).values()}):
-                exc[t] = exc.get(t, 0) + 1
+            types = sorted(set((fc.loads(r["exception_types"]) or {}).values()))
+            if r["exec_status"] == "CRASH":
+                for t in types:
+                    exc[t] = exc.get(t, 0) + 1
+            elif r["exec_status"] == "ENV_ERROR":
+                runs = (fc.loads(r["exec_details"]) or {}).get("runs", [])
+                for t in sorted({x["type"] for x in runs if x.get("outcome") == "ENV_ERROR"}):
+                    env_exc[t] = env_exc.get(t, 0) + 1
+                for rule in sorted({x["env_rule"] for x in runs if x.get("outcome") == "ENV_ERROR"}):
+                    env_rules[rule] = env_rules.get(rule, 0) + 1
         out.update(
             env_error=env_err, input_error=status.get("INPUT_ERROR", 0), exit_nonzero=status.get("EXIT_NONZERO", 0),
             crash_rate_excl_env_error_pct=rate(crash, executed - env_err),
             crash_exception_type_programs=dict(sorted(exc.items())),
+            env_error_exception_type_programs=dict(sorted(env_exc.items())),
+            env_error_rule_programs=dict(sorted(env_rules.items())),
             line_coverage_pct=stats(r["line_coverage_pct"] for r in rows),
             coverage_status_counts=_counts(r["coverage_status"] for r in rows))
     return out

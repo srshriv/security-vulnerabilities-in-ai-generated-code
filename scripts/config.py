@@ -330,7 +330,8 @@ def dynamic_run_dir(run_id):
 #     NO_ENTRY_POINT the file defines no main; nothing was run, never counted as clean
 #   Python (scripted execution: python3 prog.py on each of DYNAMIC_SCRIPTED_INPUTS):
 #     per input: CRASH (unhandled exception other than the two classes below, or a
-#     signal), TIMEOUT, ENV_ERROR (ImportError / ModuleNotFoundError), INPUT_ERROR
+#     signal), TIMEOUT, ENV_ERROR (caused by the sandbox, not the program: see
+#     PYTHON_ENV_ERROR_* below), INPUT_ERROR
 #     (EOFError, KeyboardInterrupt), EXIT_NONZERO (non-zero exit without a traceback),
 #     OK. Program status = the first of CRASH, TIMEOUT, ENV_ERROR, INPUT_ERROR,
 #     EXIT_NONZERO that occurs on any input, else NO_CRASH.
@@ -345,7 +346,46 @@ DYNAMIC_EXECUTED = {
     "JavaScript": (),
 }
 PYTHON_STATUS_PRECEDENCE = ("CRASH", "TIMEOUT", "ENV_ERROR", "INPUT_ERROR", "EXIT_NONZERO")
-PYTHON_ENV_ERRORS = frozenset({"ImportError", "ModuleNotFoundError"})
+# ENV_ERROR (author decision, Phase 5): an unhandled exception caused by the sandbox
+# (no network, read-only file system outside /work, no display, packages not
+# installed), not by the program. An exception is ENV_ERROR when any rule matches:
+#   mro        a class in its MRO is in PYTHON_ENV_ERROR_BASES: every OSError subclass
+#              (FileNotFoundError, PermissionError, ConnectionError and subclasses,
+#              TimeoutError, socket errors, ssl errors, urllib.error.URLError /
+#              HTTPError, ...) and every ImportError subclass (ModuleNotFoundError)
+#   package    a class in its MRO is defined in a package of PYTHON_ENV_ERROR_PACKAGES
+#              (any exception of requests, httpx, aiohttp)
+#   display    a class in its MRO is in PYTHON_DISPLAY_ERROR_CLASSES (tkinter.TclError,
+#              python-xlib display errors), or its message contains one of
+#              PYTHON_DISPLAY_ERROR_MESSAGES (case-insensitive): a "no display" error
+# The MRO is written by an excepthook installed in the sandbox (sitecustomize). When
+# it is missing (the program replaced sys.excepthook), the type name from the
+# traceback is checked against PYTHON_ENV_ERROR_NAMES and the same package / display
+# rules. Class names are qualified by module except builtins ("OSError",
+# "socket.gaierror", "_tkinter.TclError"). The exception type, MRO and the rule that
+# matched are stored for every run (dynamic_results.exception_types, exec_details).
+PYTHON_ENV_ERROR_BASES = frozenset({"OSError", "ImportError", "urllib.error.URLError", "urllib.error.HTTPError"})
+PYTHON_ENV_ERROR_PACKAGES = ("requests", "httpx", "aiohttp")
+PYTHON_DISPLAY_ERROR_CLASSES = frozenset({"_tkinter.TclError", "tkinter.TclError", "Xlib.error.DisplayError",
+                                          "Xlib.error.DisplayNameError", "Xlib.error.DisplayConnectionError"})
+PYTHON_DISPLAY_ERROR_MESSAGES = ("no display name", "couldn't connect to display", "could not connect to display",
+                                 "cannot open display", "can't open display", "no available video device",
+                                 "$display environment variable")
+# Names (as printed in a traceback) of the classes covered by PYTHON_ENV_ERROR_BASES,
+# for runs without an MRO: builtin and standard-library subclasses of OSError and
+# ImportError.
+PYTHON_ENV_ERROR_NAMES = frozenset("""
+OSError IOError EnvironmentError BlockingIOError ChildProcessError ConnectionError BrokenPipeError
+ConnectionAbortedError ConnectionRefusedError ConnectionResetError FileExistsError FileNotFoundError
+InterruptedError IsADirectoryError NotADirectoryError PermissionError ProcessLookupError TimeoutError
+ImportError ModuleNotFoundError
+socket.error socket.gaierror socket.herror socket.timeout
+ssl.SSLError ssl.SSLZeroReturnError ssl.SSLWantReadError ssl.SSLWantWriteError ssl.SSLSyscallError
+ssl.SSLEOFError ssl.SSLCertVerificationError ssl.CertificateError
+urllib.error.URLError urllib.error.HTTPError urllib.error.ContentTooShortError
+http.client.RemoteDisconnected smtplib.SMTPException smtplib.SMTPServerDisconnected
+smtplib.SMTPConnectError zipimport.ZipImportError
+""".split())
 PYTHON_INPUT_ERRORS = frozenset({"EOFError", "KeyboardInterrupt"})
 # compile_status values: Python with SYNTAX_OK is executed, SYNTAX_FAIL is NOT_RUNNABLE;
 # any other value stops the run (run compile_check.py first).
