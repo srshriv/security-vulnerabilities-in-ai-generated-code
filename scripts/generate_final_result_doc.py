@@ -122,35 +122,45 @@ def main():
     w("=" * 100)
     w(f"Formal run:                          {v(formal_sum, 'run_id')}")
     w(f"C programs in analysis_set:          {v(formal_sum, 'c_programs_in_analysis_set')}")
-    cbmc = formal_sum.get('cbmc', {})
-    w("CBMC status (denominator: C programs of analysis_set):")
-    for status, count in cbmc.get('status_counts', {}).items():
-        w(f"  - {status:<20}: {count:>4} programs")
-    w("UNSAT_BOUNDED programs by unwinding-assertion result:")
-    for k, count in cbmc.get('unsat_bounded_unwinding_complete', {}).items():
-        w(f"  - {k:<35}: {count:>4}")
-    w("SAT programs per failing CBMC property class:")
-    for prop, count in cbmc.get('sat_programs_per_failing_property_class', {}).items():
-        w(f"  - {prop:<35}: {count:>4} programs")
-    if cbmc.get('note'):
-        w(f"Note: {cbmc['note']}")
-    w()
-    klee_info = formal_sum.get('klee', {})
-    w("KLEE (denominator: C programs of analysis_set_c_runnable):")
-    for status, count in klee_info.get('status_counts', {}).items():
-        w(f"  - {status:<20}: {count:>4} programs")
-    w("  Programs per KLEE error kind:")
-    for kind, count in klee_info.get('programs_per_error_kind', {}).items():
-        w(f"    - {kind:<18}: {count:>4}")
-    w(f"  Test cases: {v(klee_info, 'test_cases_total')} over {v(klee_info, 'test_cases_measured_programs')} programs; "
-      f"completed paths: {v(klee_info, 'paths_completed_total')} over {v(klee_info, 'paths_measured_programs')} programs")
-    w()
-    replay = formal_sum.get('replay', {})
-    w("Replay of CBMC counterexamples with ASan/UBSan (denominator: SAT programs):")
-    for status, count in replay.get('result_counts', {}).items():
-        w(f"  - {status:<20}: {count:>4} programs")
-    for reason, count in replay.get('harness_error_reasons', {}).items():
-        w(f"    HARNESS_ERROR {count:>4}: {reason}")
+    if formal_sum.get('note'):
+        w(f"Note: {formal_sum['note']}")
+    for view, title in (('whole_program', 'WHOLE-PROGRAM RESULTS ONLY'),
+                        ('whole_program_plus_functions', 'WHOLE-PROGRAM PLUS PER-FUNCTION RESULTS')):
+        sec = formal_sum.get(view, {})
+        w()
+        w(f"--- {title} ---")
+        w(f"Programs: {v(sec, 'programs')} ({sec.get('denominator', NM)})")
+        cbmc = sec.get('cbmc', {})
+        w(f"Formally flagged programs:           {v(cbmc, 'formally_flagged_programs')}")
+        w("CBMC status:")
+        for status, count in cbmc.get('status_counts', {}).items():
+            w(f"  - {status:<20}: {count:>4} programs")
+        w("UNSAT_BOUNDED programs by unwinding-assertion result:")
+        for k, count in cbmc.get('unsat_bounded_unwinding_complete', {}).items():
+            w(f"  - {k:<35}: {count:>4}")
+        w("SAT programs per failing CBMC property class:")
+        for prop, count in cbmc.get('sat_programs_per_failing_property_class', {}).items():
+            w(f"  - {prop:<35}: {count:>4} programs")
+        w("SAT programs per CWE (author mapping, cbmc_cwe_map.json):")
+        for cwe, count in cbmc.get('sat_programs_per_cwe', {}).items():
+            w(f"  - {cwe:<35}: {count:>4} programs")
+        w(f"Unmapped failures in SAT programs:   {v(cbmc, 'unmapped_failures_in_sat_programs')}")
+        klee_info = sec.get('klee', {})
+        w("KLEE:")
+        for status, count in klee_info.get('status_counts', {}).items():
+            w(f"  - {status:<20}: {count:>4} programs")
+        w("  Programs per KLEE error kind:")
+        for kind, count in klee_info.get('programs_per_error_kind', {}).items():
+            w(f"    - {kind:<18}: {count:>4}")
+        w(f"  Test cases: {v(klee_info, 'test_cases_total')} over {v(klee_info, 'test_cases_measured_programs')} "
+          f"programs; completed paths: {v(klee_info, 'paths_completed_total')} over "
+          f"{v(klee_info, 'paths_measured_programs')} programs")
+        replay = sec.get('replay', {})
+        w("Replay of CBMC counterexamples with ASan/UBSan (denominator: SAT programs):")
+        for status, count in replay.get('result_counts', {}).items():
+            w(f"  - {status:<20}: {count:>4} programs")
+        for reason, count in replay.get('harness_error_reasons', {}).items():
+            w(f"    HARNESS_ERROR {count:>4}: {reason}")
     w()
 
     # SECTION 4

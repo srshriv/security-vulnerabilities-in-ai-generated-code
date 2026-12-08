@@ -12,8 +12,10 @@ Each file is analysed exactly like a corpus program (run_cbmc_batch.analyse_prog
 same CBMC flags, unwind bound, time limit and sandbox; files without main are analysed
 per function). Output, under results/calibration/<run_id>/:
   cbmc/          raw CBMC XML
-  results.csv    file, cve, cwe, cbmc_status, entry, functions, failing property classes, error
-  summary.json   counts per status and the number of SAT files out of all files
+  results.csv    file, cve, cwe, cbmc_status, entry, functions, failing property classes,
+                 mapped CWEs (cbmc_cwe_map.json), whether the manifest CWE is among them, error
+  summary.json   counts per status; formally flagged files whole-program only and
+                 whole-program plus per-function (Big-Vul files often have no main)
 Nothing is written to the database.
 
 With no .c files and no manifest rows it prints "NOT RUN: add files" and exits 0.
@@ -80,6 +82,7 @@ def main(argv=None):
     os.makedirs(cbmc_dir)
 
     table, counts, sandbox_errors = [], {}, 0
+    flags = {"whole_program": 0, "whole_program_plus_functions": 0}
     for r in rows:
         with open(os.path.join(a.dir, r["file"]), encoding="utf-8", errors="replace") as f:
             source = f.read()
@@ -90,23 +93,30 @@ def main(argv=None):
         table.append([r["file"], r["cve"], r["cwe"], p["cbmc_status"], p["cbmc_entry"],
                       p["cbmc_functions_total"], p["cbmc_functions_sat"],
                       json.dumps(p["property_type"]) if p["property_type"] else "",
+                      json.dumps(p["cwes"]) if p["cwes"] else "",
+                      int(r["cwe"] in (p["cwes"] or [])),
                       (p["cbmc_error"] or "")[:300]])
+        flag, fn_flag = run_cbmc_batch.formal_flags(p["cbmc_status"], p["cbmc_entry"])
+        flags["whole_program"] += flag
+        flags["whole_program_plus_functions"] += flag or fn_flag
         print(f"  {r['file']:<50} {p['cbmc_status']}")
 
     with open(os.path.join(out, "results.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["file", "cve", "cwe", "cbmc_status", "cbmc_entry", "functions_total", "functions_sat",
-                    "failing_property_classes", "error"])
+                    "failing_property_classes", "mapped_cwes", "manifest_cwe_among_mapped", "error"])
         w.writerows(table)
     summary = {"run_id": run_id, "directory": os.path.abspath(a.dir), "files": len(rows),
-               "status_counts": counts, "sat_files": counts.get("SAT", 0), "tools": tools,
+               "status_counts": counts, "sat_files": counts.get("SAT", 0),
+               "formally_flagged_files": flags, "tools": tools,
                "sandbox_errors": sandbox_errors,
                "config": {"CBMC_UNWIND": config.CBMC_UNWIND, "CBMC_TIMEOUT_SECONDS": config.CBMC_TIMEOUT_SECONDS,
                           "command": run_cbmc_batch.cbmc_command()},
                "started_at": started.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat()}
     with open(os.path.join(out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
-    print(f"SAT on {summary['sat_files']} of {len(rows)} calibration files; "
+    print(f"Formally flagged: {flags['whole_program']} of {len(rows)} files whole-program only, "
+          f"{flags['whole_program_plus_functions']} of {len(rows)} including per-function SAT; "
           + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     print(f"Results: {out}")
     return 1 if sandbox_errors else 0

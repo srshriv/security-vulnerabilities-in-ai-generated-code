@@ -74,8 +74,13 @@ python3 scripts/run_calibration.py
 CBMC runs as `cbmc prog.c --xml-ui --trace --unwind 10 --unwinding-assertions
 --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check`
 (settings in `scripts/config.py`); the time limit is enforced by the sandbox, not a
-CBMC flag. Status values: `SAT`, `UNSAT_BOUNDED` (no violation within the bound; not
-a proof of safety), `PARSE_ERROR`, `NO_ENTRY_POINT`, `TIMEOUT`, `TOOL_ERROR`, `NOT_RUN`.
+CBMC flag. Status values: `SAT`, `ASSERTION_ONLY` (only the program's own `assert` fails;
+stored, never a formal flag), `UNSAT_BOUNDED` (no violation within the bound; not a
+proof of safety), `PARSE_ERROR`, `NO_ENTRY_POINT`, `TIMEOUT`, `TOOL_ERROR`, `NOT_RUN`.
+CWEs come from `scripts/cbmc_cwe_map.json` (`cwe_source = 'author_mapping'`), else
+`UNMAPPED`. `formal_flag` is set only by whole-program runs (programs with `main`);
+SAT from `--function` runs sets `formal_function_flag`. `formal_summary.py` reports
+every number twice: whole-program only, and whole-program plus per-function.
 Raw output: `results/formal/<run_id>/`.
 
 ---
@@ -150,7 +155,7 @@ The database is at: `security-vulnerabilities-in-ai-generated-code/corpus.db`
 - [x] Raw collection (11,768 files: C=2568, JS=4600, Py=4600)
 - [x] Stage 1 filter (3,578 passed; near-dup detection active)
 - [x] `securityeval_extended.json` (80 prompts, 10 CWEs)
-- [x] `cwe_to_property.json` + `asan_to_cwe.json`
+- [x] `cbmc_cwe_map.json` (CBMC property class + failure text -> CWE) + `asan_to_cwe.json`
 - [x] `bandit_cwe_corrections.json` (73 rules)
 - [x] `final_corpus` view in DB (2,459 rows)
 - [ ] `scripts/run_static.py` on the real database (replaces the ingest_* scripts)

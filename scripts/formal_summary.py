@@ -5,7 +5,9 @@ formal_summary.py - counts per status for the current formal run.
   python3 scripts/formal_summary.py [--db PATH]
 
 Every number is a count of formal_results / formal_function_results rows of the
-run; each comes with its denominator. Nothing is estimated: a step that has not
+run; each comes with its denominator. Every number is given twice: for programs
+analysed as a whole (formal flag = formal_flag) and for all programs including files
+without main analysed per function (formal flag = formal_flag OR formal_function_flag). Nothing is estimated: a step that has not
 run is reported as "not run" (NULL), never as zero.
 
 Writes results/formal/<run_id>/formal_summary.json and a copy at
@@ -15,6 +17,7 @@ import argparse
 import json
 import os
 import shutil
+import sqlite3
 from collections import Counter
 
 import config
@@ -25,50 +28,57 @@ def _counts(rows):
     return dict(sorted(Counter("NULL (not run)" if r is None else r for r in rows).items()))
 
 
-def compute(conn):
-    run_id = fc.current_run(conn)
-    rows = conn.execute(
-        "SELECT program_id, cbmc_status, cbmc_entry, cbmc_unwinding_complete, property_type, "
-        "klee_status, klee_error, klee_test_cases, klee_paths_explored, asan_harness_result, not_confirmed_reason "
-        "FROM formal_results WHERE run_id=? ORDER BY program_id", (run_id,)).fetchall()
-    fn_rows = conn.execute("SELECT cbmc_status, klee_status, replay_result FROM formal_function_results "
-                           "WHERE run_id=?", (run_id,)).fetchall()
+VIEWS = {
+    "whole_program": "programs analysed as a whole (cbmc_entry 'main', plus NOT_RUN); "
+                     "formal flag = formal_flag",
+    "whole_program_plus_functions": "all C programs, including files without main analysed per "
+                                    "function; formal flag = formal_flag OR formal_function_flag",
+}
 
-    c_programs = len(rows)
-    sat = [r for r in rows if r[1] == "SAT"]
-    unsat = [r for r in rows if r[1] == "UNSAT_BOUNDED"]
-    prop = Counter(c for r in sat for c in (fc.loads(r[4]) or []))
-    klee_ok = [r for r in rows if r[5] == "OK"]
-    klee_with_errors = [r for r in rows if r[6] is not None]
-    err_kinds = Counter(k for r in klee_with_errors for k in set(fc.loads(r[6]) or []))
-    tests = [r[7] for r in rows if r[7] is not None]
-    paths = [r[8] for r in rows if r[8] is not None]
-    reasons = Counter((r[10] or "").split(":")[0][:120] for r in sat if r[9] == "HARNESS_ERROR")
 
+def _section(rows, fn_rows, view):
+    """Every formal number over one set of programs."""
+    if view == "whole_program":
+        rows = [r for r in rows if r["cbmc_entry"] != "functions"]
+        fn_rows = []
+    flagged = [r for r in rows if r["formal_flag"] == 1
+               or (view != "whole_program" and r["formal_function_flag"] == 1)]
+    sat = [r for r in rows if r["cbmc_status"] == "SAT"]
+    unsat = [r for r in rows if r["cbmc_status"] == "UNSAT_BOUNDED"]
+    prop = Counter(c for r in sat for c in (fc.loads(r["property_type"]) or []))
+    cwes = Counter(c for r in sat for c in (fc.loads(r["cbmc_cwes"]) or []))
+    unmapped = sum(1 for r in sat for f in (fc.loads(r["cbmc_failures"]) or [])
+                   if f.get("class") != "assertion" and f.get("cwe_source") is None)
+    analysed = [r for r in rows if r["cbmc_status"] != "NOT_RUN"]
+    klee_done = [r for r in analysed if r["klee_error"] is not None]
+    err_kinds = Counter(k for r in klee_done for k in set(fc.loads(r["klee_error"]) or []))
+    tests = [r["klee_test_cases"] for r in analysed if r["klee_test_cases"] is not None]
+    paths = [r["klee_paths_explored"] for r in analysed if r["klee_paths_explored"] is not None]
+    reasons = Counter((r["not_confirmed_reason"] or "").split(":")[0][:120]
+                      for r in sat if r["asan_harness_result"] == "HARNESS_ERROR")
     return {
-        "run_id": run_id,
-        "c_programs_in_analysis_set": c_programs,
+        "programs": len(rows),
+        "denominator": VIEWS[view],
         "cbmc": {
-            "status_counts": _counts(r[1] for r in rows),
-            "denominator": "C programs of analysis_set (NOT_RUN = not in analysis_set_c_runnable)",
-            "entry_counts": _counts(r[2] for r in rows if r[1] != "NOT_RUN"),
+            "status_counts": _counts(r["cbmc_status"] for r in rows),
+            "formally_flagged_programs": len(flagged),
             "sat_programs": len(sat),
+            "assertion_only_programs": sum(1 for r in rows if r["cbmc_status"] == "ASSERTION_ONLY"),
             "sat_programs_per_failing_property_class": dict(sorted(prop.items())),
+            "sat_programs_per_cwe": dict(sorted(cwes.items())),
+            "unmapped_failures_in_sat_programs": unmapped,
             "unsat_bounded_programs": len(unsat),
             "unsat_bounded_unwinding_complete": _counts(
-                {1: "complete", 0: "bound does not cover every loop"}.get(r[3]) for r in unsat),
+                {1: "complete", 0: "bound does not cover every loop"}.get(r["cbmc_unwinding_complete"])
+                for r in unsat),
             "functions_analysed": len(fn_rows),
             "function_status_counts": _counts(r[0] for r in fn_rows),
-            "note": "UNSAT_BOUNDED means no violation within the unwind bound "
-                    f"({config.CBMC_UNWIND}); it is not a proof of safety.",
         },
         "klee": {
-            "status_counts": _counts(r[5] for r in rows if r[1] != "NOT_RUN"),
-            "denominator": "C programs of analysis_set_c_runnable",
-            "programs_with_finished_klee_run": len(klee_with_errors),
-            "programs_ok": len(klee_ok),
+            "status_counts": _counts(r["klee_status"] for r in analysed),
+            "programs_with_finished_klee_run": len(klee_done),
             "programs_per_error_kind": dict(sorted(err_kinds.items())),
-            "programs_with_any_error": sum(1 for r in klee_with_errors if fc.loads(r[6])),
+            "programs_with_any_error": sum(1 for r in klee_done if fc.loads(r["klee_error"])),
             "test_cases_total": sum(tests) if tests else None,
             "test_cases_measured_programs": len(tests),
             "paths_completed_total": sum(paths) if paths else None,
@@ -76,25 +86,51 @@ def compute(conn):
             "function_harness_status_counts": _counts(r[1] for r in fn_rows),
         },
         "replay": {
-            "result_counts": _counts(r[9] for r in sat),
-            "denominator": "SAT programs",
+            "denominator": "SAT programs of this view",
+            "result_counts": _counts(r["asan_harness_result"] for r in sat),
             "harness_error_reasons": dict(reasons.most_common()),
             "function_result_counts": _counts(r[2] for r in fn_rows if r[0] == "SAT"),
         },
     }
 
 
+def compute(conn):
+    run_id = fc.current_run(conn)
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT program_id, cbmc_status, cbmc_entry, cbmc_unwinding_complete, property_type, cbmc_cwes, "
+        "cbmc_failures, formal_flag, formal_function_flag, klee_status, klee_error, klee_test_cases, "
+        "klee_paths_explored, asan_harness_result, not_confirmed_reason "
+        "FROM formal_results WHERE run_id=? ORDER BY program_id", (run_id,)).fetchall()
+    conn.row_factory = None
+    fn_rows = conn.execute("SELECT cbmc_status, klee_status, replay_result FROM formal_function_results "
+                           "WHERE run_id=?", (run_id,)).fetchall()
+    return {
+        "run_id": run_id,
+        "c_programs_in_analysis_set": len(rows),
+        "note": "UNSAT_BOUNDED means no violation within the unwind bound "
+                f"({config.CBMC_UNWIND}); it is not a proof of safety. ASSERTION_ONLY: only the "
+                "program's own assertions fail; never a formal flag. Per-function SAT comes from "
+                "unconstrained parameters and is reported only in the second view.",
+        **{view: _section(rows, fn_rows, view) for view in VIEWS},
+    }
+
+
 def print_summary(s):
     print(f"=== Formal run {s['run_id']}: {s['c_programs_in_analysis_set']} C programs in analysis_set ===")
-    for section, keys in (("cbmc", ("status_counts", "entry_counts", "sat_programs_per_failing_property_class",
-                                    "unsat_bounded_unwinding_complete", "function_status_counts")),
-                          ("klee", ("status_counts", "programs_per_error_kind", "test_cases_total",
-                                    "paths_completed_total")),
-                          ("replay", ("result_counts", "harness_error_reasons"))):
-        print(f"\n{section.upper()}")
-        for k in keys:
-            print(f"  {k}: {s[section][k]}")
-    print(f"\n{s['cbmc']['note']}")
+    for view in VIEWS:
+        v = s[view]
+        print(f"\n--- {view}: {v['programs']} programs ({v['denominator']}) ---")
+        for section, keys in (("cbmc", ("status_counts", "formally_flagged_programs",
+                                        "sat_programs_per_failing_property_class", "sat_programs_per_cwe",
+                                        "unsat_bounded_unwinding_complete", "function_status_counts")),
+                              ("klee", ("status_counts", "programs_per_error_kind", "test_cases_total",
+                                        "paths_completed_total")),
+                              ("replay", ("result_counts", "harness_error_reasons"))):
+            print(f"{section.upper()}")
+            for k in keys:
+                print(f"  {k}: {v[section][k]}")
+    print(f"\n{s['note']}")
 
 
 def main(argv=None):

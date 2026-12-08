@@ -17,7 +17,11 @@ Steps
      function with --function <name>. Results per function go to
      formal_function_results; the program is SAT if any function is SAT, and
      NO_ENTRY_POINT if it defines no function. (With --function, CBMC gives the
-     parameters unconstrained values; cbmc_entry = 'functions' marks these programs.)
+     parameters unconstrained values; cbmc_entry = 'functions' marks these programs,
+     and their SAT sets formal_function_flag, never formal_flag.)
+     A failing user assertion (class 'assertion') is stored but does not make a
+     program SAT: with no other failure the status is ASSERTION_ONLY. CWEs of failures
+     come from cbmc_cwe_map.json (cwe_source 'author_mapping'), else UNMAPPED.
   4. Raw output: results/formal/<run_id>/cbmc/<program_id>.xml and
      .../cbmc/<program_id>/<function>.xml; .stderr files next to them when CBMC wrote
      to stderr.
@@ -97,6 +101,7 @@ def analyse_program(pid, source, cbmc_dir, image=None):
             "cbmc_failed_properties": res["failed_properties"] or None,
             "property_type": res["property_classes"] or None,
             "counterexample": res["counterexample"],
+            "failures": res["failures"] or None, "cwes": res["cwes"] or None, "cwe": res["cwe"],
             "no_body_functions": res["no_body_functions"] or None,
             "cbmc_exit_code": rc, "cbmc_error": res["error_text"],
             "cbmc_raw_path": fc.rel_results(raw) if sb_err is None else None,
@@ -124,25 +129,41 @@ def analyse_program(pid, source, cbmc_dir, image=None):
             "cbmc_unwinding_complete": fres["unwinding_complete"],
             "cbmc_failed_properties": fres["failed_properties"] or None,
             "property_type": fres["property_classes"] or None, "counterexample": ce,
+            "failures": fres["failures"] or None, "cwes": fres["cwes"] or None, "cwe": fres["cwe"],
             "no_body_functions": fres["no_body_functions"] or None,
             "cbmc_exit_code": frc, "cbmc_error": fres["error_text"],
             "cbmc_raw_path": fc.rel_results(fraw) if ferr is None else None})
     status, unwinding = aggregate_functions([(fn["name"], r) for fn, r in per_fn])
     sat = [f for f in out["functions"] if f["cbmc_status"] == "SAT"]
+    failing = [f for f in out["functions"] if f["cbmc_status"] in ("SAT", "ASSERTION_ONLY")]
+    ce_from = sat[0] if sat else (failing[0] if failing else None)
     prog.update(
         cbmc_status=status, cbmc_unwinding_complete=unwinding,
         cbmc_functions_total=len(functions), cbmc_functions_sat=len(sat),
-        cbmc_failed_properties=sorted({p for f in sat for p in f["cbmc_failed_properties"]}) or None,
-        property_type=sorted({c for f in sat for c in f["property_type"]}) or None,
-        counterexample=sat[0]["counterexample"] if sat else None,
+        cbmc_failed_properties=sorted({p for f in failing for p in f["cbmc_failed_properties"]}) or None,
+        property_type=sorted({c for f in failing for c in f["property_type"]}) or None,
+        counterexample=ce_from["counterexample"] if ce_from else None,
+        failures=[dict(x, function=f["function"]) for f in failing for x in f["failures"]] or None,
+        cwes=sorted({c for f in sat for c in (f["cwes"] or [])}) or None,
+        cwe=ce_from["cwe"] if ce_from else None,
         no_body_functions=sorted({n for f in out["functions"] for n in (f["no_body_functions"] or [])}) or None,
         cbmc_exit_code=None,
-        cbmc_error=None if status in ("SAT", "UNSAT_BOUNDED") else (
+        cbmc_error=None if status in ("SAT", "ASSERTION_ONLY", "UNSAT_BOUNDED") else (
             "no function definitions" if not functions else
             "; ".join(f"{f['function']}: {f['cbmc_status']}: {(f['cbmc_error'] or '')[:300]}"
-                      for f in out["functions"] if f["cbmc_status"] not in ("SAT", "UNSAT_BOUNDED"))[:4000]),
+                      for f in out["functions"]
+                      if f["cbmc_status"] not in ("SAT", "ASSERTION_ONLY", "UNSAT_BOUNDED"))[:4000]),
         cbmc_raw_path=fc.rel_results(os.path.join(cbmc_dir, pid)))
     return out
+
+
+def formal_flags(status, entry):
+    """(formal_flag, formal_function_flag): SAT of a whole-program run sets the first,
+    SAT of --function runs (file without main) the second; NOT_RUN -> (None, None)."""
+    if status == "NOT_RUN":
+        return None, None
+    sat = int(status == "SAT")
+    return (0, sat) if entry == "functions" else (sat, 0)
 
 
 def load_programs(db_path, limit):
@@ -172,23 +193,27 @@ def ingest(db_path, run_id, results, not_run):
                 "INSERT INTO formal_results (program_id, run_id, cbmc_status, cbmc_entry, cbmc_unwinding_complete, "
                 "cbmc_failed_properties, property_type, cwe, counterexample_json, cbmc_no_body_functions, "
                 "cbmc_functions_total, cbmc_functions_sat, cbmc_exit_code, cbmc_error, cbmc_raw_path, "
+                "cbmc_failures, cbmc_cwes, cwe_source, formal_flag, formal_function_flag, "
                 "cbmc_result, klee_direct_crash, klee_seeding) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)",
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)",
                 (p["program_id"], run_id, p["cbmc_status"], p["cbmc_entry"], p["cbmc_unwinding_complete"],
-                 fc.dumps(p["cbmc_failed_properties"]), fc.dumps(p["property_type"]),
-                 config.UNMAPPED_CWE if p["cbmc_status"] == "SAT" else None,
+                 fc.dumps(p["cbmc_failed_properties"]), fc.dumps(p["property_type"]), p["cwe"],
                  fc.dumps(p["counterexample"]), fc.dumps(p["no_body_functions"]),
                  p["cbmc_functions_total"], p["cbmc_functions_sat"], p["cbmc_exit_code"], p["cbmc_error"],
-                 p["cbmc_raw_path"]))
+                 p["cbmc_raw_path"], fc.dumps(p["failures"]), fc.dumps(p["cwes"]),
+                 "author_mapping" if p["cwe"] not in (None, config.UNMAPPED_CWE) else None,
+                 *formal_flags(p["cbmc_status"], p["cbmc_entry"])))
             for f in res["functions"]:
                 conn.execute(
                     "INSERT INTO formal_function_results (run_id, program_id, function, params_json, cbmc_status, "
                     "cbmc_unwinding_complete, cbmc_failed_properties, property_type, counterexample_json, "
-                    "no_body_functions, cbmc_exit_code, cbmc_error, cbmc_raw_path) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "no_body_functions, cbmc_exit_code, cbmc_error, cbmc_raw_path, cbmc_failures, cbmc_cwes) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (run_id, p["program_id"], f["function"], fc.dumps(f["params"]), f["cbmc_status"],
                      f["cbmc_unwinding_complete"], fc.dumps(f["cbmc_failed_properties"]),
                      fc.dumps(f["property_type"]), fc.dumps(f["counterexample"]),
-                     fc.dumps(f["no_body_functions"]), f["cbmc_exit_code"], f["cbmc_error"], f["cbmc_raw_path"]))
+                     fc.dumps(f["no_body_functions"]), f["cbmc_exit_code"], f["cbmc_error"], f["cbmc_raw_path"],
+                     fc.dumps(f["failures"]), fc.dumps(f["cwes"])))
         for pid, compile_status in not_run:
             conn.execute(
                 "INSERT INTO formal_results (program_id, run_id, cbmc_status, cbmc_error, klee_status, "

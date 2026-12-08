@@ -105,8 +105,15 @@ CREATE TABLE IF NOT EXISTS static_tool_runs (
 --     per function in formal_function_results; SAT if any function is SAT).
 --     cbmc_unwinding_complete: 1 when every unwinding assertion holds, 0 when the bound
 --     does not cover every loop. property_type: JSON list of failing property classes.
---     counterexample_json: trace summary of the first failing property (parse_cbmc_xml).
---     cwe: 'UNMAPPED' for SAT rows (CBMC reports properties, not CWEs).
+--     counterexample_json: trace summary of the first failing property that makes the
+--     program SAT (parse_cbmc_xml). ASSERTION_ONLY: only user assertions fail (stored,
+--     no flag). cbmc_failures: JSON [{property, class, reason, cwe, cwe_source}] (functions
+--     add 'function'). cwe: CWE of the counterexample's failure from cbmc_cwe_map.json,
+--     'UNMAPPED' when the map has none (SAT / ASSERTION_ONLY rows; NULL otherwise);
+--     cwe_source 'author_mapping' when mapped. cbmc_cwes: JSON list of mapped CWEs of
+--     the SAT-making failures.
+--   formal_flag: 1 = whole-program run (cbmc_entry 'main') SAT; formal_function_flag:
+--     1 = no main and a --function run SAT. 0 otherwise; NULL for NOT_RUN.
 --   klee_status: OK, BUILD_FAILED, TIMEOUT, TOOL_ERROR, NO_ENTRY_POINT,
 --     HARNESS_UNSUPPORTED, INCOMPLETE (some function harnesses did not run), NOT_RUN.
 --     klee_error: JSON list of KLEE error kinds (from test*.<kind>.err), [] when none.
@@ -138,6 +145,11 @@ CREATE TABLE IF NOT EXISTS formal_results (
     cbmc_error TEXT,
     cbmc_raw_path TEXT,
     cbmc_no_body_functions TEXT,
+    cbmc_failures TEXT,
+    cbmc_cwes TEXT,
+    cwe_source TEXT,
+    formal_flag INTEGER,
+    formal_function_flag INTEGER,
     klee_status TEXT,
     klee_entry TEXT,
     klee_error TEXT,
@@ -159,6 +171,8 @@ CREATE TABLE IF NOT EXISTS formal_function_results (
     property_type TEXT,
     counterexample_json TEXT,
     no_body_functions TEXT,
+    cbmc_failures TEXT,
+    cbmc_cwes TEXT,
     cbmc_exit_code INTEGER,
     cbmc_error TEXT,
     cbmc_raw_path TEXT,
@@ -194,8 +208,10 @@ CREATE TABLE IF NOT EXISTS dynamic_results (
     compile_status TEXT
 );
 
--- cbmc_sat: 1 for cbmc_status SAT, 0 for UNSAT_BOUNDED, NULL otherwise. klee_error: KLEE
--- error kinds (JSON list), kept apart from the CBMC result.
+-- cbmc_sat: whole-program runs only: 1 for SAT, 0 for UNSAT_BOUNDED, NULL otherwise
+-- (including programs analysed per function). formal_function_flag as in formal_results.
+-- cell_label uses the whole-program formal flag; cell_label_incl_functions uses
+-- formal_flag OR formal_function_flag. klee_error: KLEE error kinds (JSON list).
 CREATE TABLE IF NOT EXISTS pillar_matrix (
     program_id TEXT PRIMARY KEY REFERENCES filtered_files(program_id),
     model TEXT,
@@ -209,7 +225,9 @@ CREATE TABLE IF NOT EXISTS pillar_matrix (
     classification TEXT,
     cell_label TEXT,
     cbmc_status TEXT,
-    klee_error TEXT
+    klee_error TEXT,
+    formal_function_flag INTEGER,
+    cell_label_incl_functions TEXT
 );
 
 CREATE TABLE IF NOT EXISTS rater_decisions (

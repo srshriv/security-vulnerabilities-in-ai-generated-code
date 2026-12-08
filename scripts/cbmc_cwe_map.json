@@ -1,0 +1,21 @@
+{
+  "_note": "Author mapping (Phase 4 decision) from CBMC property class and failure description to CWE. Used by parse_cbmc_xml.map_cwe; findings mapped here get cwe_source = 'author_mapping'. Rules of a class are tried in order: a rule without 'contains' matches any description, a rule with 'contains' matches when that text occurs in the failure description (the 'reason' of the trace's <failure> element). No match, or a class not listed: UNMAPPED. Class names and texts follow CBMC 5.95.1; check them against real output (tests/test_formal.py, real-tool tests) and fix the keys if they differ.",
+  "classes": {
+    "array_bounds": [
+      {"cwe": "CWE-119"}
+    ],
+    "pointer_dereference": [
+      {"contains": "pointer NULL", "cwe": "CWE-476"},
+      {"contains": "deallocated dynamic object", "cwe": "CWE-416"},
+      {"contains": "dead object", "cwe": "CWE-825"},
+      {"contains": "outside object bounds", "cwe": "CWE-119"},
+      {"contains": "outside dynamic object bounds", "cwe": "CWE-119"}
+    ],
+    "overflow": [
+      {"contains": "arithmetic overflow on signed", "cwe": "CWE-190"}
+    ],
+    "division-by-zero": [
+      {"cwe": "CWE-369"}
+    ]
+  }
+}

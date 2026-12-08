@@ -9,7 +9,9 @@ Reconstructs the Three-Pillar Matrix (Static, Formal, Dynamic) across all analyz
    - formal_results (CBMC status; KLEE errors kept in their own column)
    - dynamic_results (AFL crash, scripted Python execution)
 2. Classifies each program into one of 8 mutually exclusive cells:
-   (Formal=1 means formal_results.cbmc_status = 'SAT'; KLEE errors do not count)
+   (Formal=1 means formal_results.formal_flag = 1: a whole-program CBMC run is SAT.
+   cell_label_incl_functions also counts formal_function_flag, SAT of --function runs
+   on files without main. KLEE errors do not count.)
    - ALL_THREE        (Static=1, Formal=1, Dynamic=1)
    - STATIC_FORMAL    (Static=1, Formal=1, Dynamic=0)
    - STATIC_DYNAMIC   (Static=1, Formal=0, Dynamic=1)
@@ -31,6 +33,20 @@ import csv
 from config import connect, results_path
 import static_flag
 
+def cell_of(s, f, d):
+    """One of the 8 Venn / UpSet cells from the static, formal and dynamic flags."""
+    name = "_".join(n for n, flag in (("STATIC", s), ("FORMAL", f), ("DYNAMIC", d)) if flag)
+    return {"STATIC_FORMAL_DYNAMIC": "ALL_THREE", "STATIC": "STATIC_ONLY", "FORMAL": "FORMAL_ONLY",
+            "DYNAMIC": "DYNAMIC_ONLY", "": "NONE"}.get(name, name)
+
+
+def classify_cell(cell):
+    if cell in ('ALL_THREE', 'STATIC_FORMAL', 'STATIC_DYNAMIC', 'FORMAL_DYNAMIC'):
+        return 'CONFIRMED_VULNERABLE'
+    return {'STATIC_ONLY': 'STATIC_FP_RISK', 'DYNAMIC_ONLY': 'DYNAMIC_DISCOVERY',
+            'FORMAL_ONLY': 'FORMAL_SAT_UNFLAGGED'}.get(cell, 'PROVEN_SAFE')
+
+
 def build_matrix():
     print("=" * 70)
     print("BUILDING THREE-PILLAR MATRIX")
@@ -50,6 +66,9 @@ def build_matrix():
     SELECT 
         f.program_id, f.model, f.language,
         fr.cbmc_status as cbmc_status,
+        fr.cbmc_entry as cbmc_entry,
+        fr.formal_flag as formal_flag,
+        fr.formal_function_flag as formal_function_flag,
         fr.klee_error as klee_error,
         COALESCE(d.dynamic_flagged, 0) as dynamic_flagged,
         d.dynamic_cwe as dynamic_cwe,
@@ -78,59 +97,40 @@ def build_matrix():
     cell_counts = {}
     classification_counts = {}
     
+    cell_counts_incl_functions = {}
+
     for row in rows:
-        pid, model, lang, cbmc_status, klee_error, d, dyn_cwe, edge = row
+        pid, model, lang, cbmc_status, cbmc_entry, formal_flag, formal_function_flag, klee_error, d, dyn_cwe, edge = row
         s = 1 if pid in flagged else 0
-        # Formal flag = CBMC SAT only (FIX_PLAN 4.12). KLEE errors are stored in
-        # klee_error and do not set it. cbmc_sat: 1 SAT, 0 UNSAT_BOUNDED, NULL otherwise.
-        f_sat = 1 if cbmc_status == 'SAT' else 0
-        cbmc_sat = {'SAT': 1, 'UNSAT_BOUNDED': 0}.get(cbmc_status)
-        
-        # Determine 8 Venn / UpSet cell labels
-        if s and f_sat and d:
-            cell = 'ALL_THREE'
-        elif s and f_sat and not d:
-            cell = 'STATIC_FORMAL'
-        elif s and not f_sat and d:
-            cell = 'STATIC_DYNAMIC'
-        elif not s and f_sat and d:
-            cell = 'FORMAL_DYNAMIC'
-        elif s and not f_sat and not d:
-            cell = 'STATIC_ONLY'
-        elif not s and f_sat and not d:
-            cell = 'FORMAL_ONLY'
-        elif not s and not f_sat and d:
-            cell = 'DYNAMIC_ONLY'
-        else:
-            cell = 'NONE'
-            
-        # Ground-truth research classification
-        if cell in ['ALL_THREE', 'STATIC_FORMAL', 'STATIC_DYNAMIC', 'FORMAL_DYNAMIC']:
-            classification = 'CONFIRMED_VULNERABLE'
-        elif cell == 'STATIC_ONLY':
-            classification = 'STATIC_FP_RISK'
-        elif cell == 'DYNAMIC_ONLY':
-            classification = 'DYNAMIC_DISCOVERY'
-        elif cell == 'FORMAL_ONLY':
-            classification = 'FORMAL_SAT_UNFLAGGED'
-        else:
-            classification = 'PROVEN_SAFE'
-            
+        # Formal flag = CBMC SAT of a whole-program run only (FIX_PLAN 4.12; Phase 4
+        # decision 3). SAT from --function runs sets formal_function_flag and counts
+        # only in cell_label_incl_functions. KLEE errors (klee_error) never set either.
+        # cbmc_sat: whole-program runs: 1 SAT, 0 UNSAT_BOUNDED, NULL otherwise.
+        f_sat = 1 if formal_flag == 1 else 0
+        f_any = 1 if (formal_flag == 1 or formal_function_flag == 1) else 0
+        cbmc_sat = {'SAT': 1, 'UNSAT_BOUNDED': 0}.get(cbmc_status) if cbmc_entry == 'main' else None
+        cell = cell_of(s, f_sat, d)
+        cell_incl = cell_of(s, f_any, d)
+        cell_counts_incl_functions[cell_incl] = cell_counts_incl_functions.get(cell_incl, 0) + 1
+        classification = classify_cell(cell)
+
         cell_counts[cell] = cell_counts.get(cell, 0) + 1
         classification_counts[classification] = classification_counts.get(classification, 0) + 1
         
         cur.execute("""
             INSERT INTO pillar_matrix
-            (program_id, model, language, static_flagged, cbmc_sat, cbmc_status, klee_error, asan_confirmed, afl_crashed, dynamic_cwe, edge_coverage_pct, classification, cell_label)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (program_id, model, language, static_flagged, cbmc_sat, cbmc_status, klee_error, formal_function_flag, asan_confirmed, afl_crashed, dynamic_cwe, edge_coverage_pct, classification, cell_label, cell_label_incl_functions)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(program_id) DO UPDATE SET
                 model = excluded.model, language = excluded.language,
                 static_flagged = excluded.static_flagged, cbmc_sat = excluded.cbmc_sat,
                 cbmc_status = excluded.cbmc_status, klee_error = excluded.klee_error,
+                formal_function_flag = excluded.formal_function_flag,
+                cell_label_incl_functions = excluded.cell_label_incl_functions,
                 asan_confirmed = excluded.asan_confirmed, afl_crashed = excluded.afl_crashed,
                 dynamic_cwe = excluded.dynamic_cwe, edge_coverage_pct = excluded.edge_coverage_pct,
                 classification = excluded.classification, cell_label = excluded.cell_label
-        """, (pid, model, lang, s, cbmc_sat, cbmc_status, klee_error, d, d, dyn_cwe, edge, classification, cell))
+        """, (pid, model, lang, s, cbmc_sat, cbmc_status, klee_error, formal_function_flag, d, d, dyn_cwe, edge, classification, cell, cell_incl))
         
     conn.commit()
     
@@ -138,7 +138,7 @@ def build_matrix():
     csv_matrix_path = results_path("pillar_matrix.csv")
     
     cur.execute("""
-    SELECT program_id, model, language, static_flagged, cbmc_status, klee_error, afl_crashed, dynamic_cwe, edge_coverage_pct, classification, cell_label
+    SELECT program_id, model, language, static_flagged, cbmc_status, klee_error, formal_function_flag, afl_crashed, dynamic_cwe, edge_coverage_pct, classification, cell_label, cell_label_incl_functions
     FROM pillar_matrix
     ORDER BY program_id ASC
     """)
@@ -146,7 +146,7 @@ def build_matrix():
     
     with open(csv_matrix_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["Program_ID", "Attributed_Tool", "Language", "Static_Flagged", "CBMC_Status", "KLEE_Error", "Dynamic_Crashed", "Dynamic_CWE", "Edge_Coverage_Pct", "Classification", "Cell_Label"])
+        writer.writerow(["Program_ID", "Attributed_Tool", "Language", "Static_Flagged", "CBMC_Status", "KLEE_Error", "Formal_Function_Flag", "Dynamic_Crashed", "Dynamic_CWE", "Edge_Coverage_Pct", "Classification", "Cell_Label", "Cell_Label_Incl_Functions"])
         writer.writerows(matrix_export_rows)
 
     print(f"Pillar Matrix CSV saved to: {csv_matrix_path}")
@@ -154,6 +154,9 @@ def build_matrix():
     print("PILLAR MATRIX RECONSTRUCTION COMPLETE:")
     print("  8-Cell Matrix Distribution:")
     for c, cnt in sorted(cell_counts.items(), key=lambda x: x[1], reverse=True):
+        print(f"    - {c:<16}: {cnt:>5} ({cnt/max(len(rows),1)*100:.1f}%)")
+    print("  8-Cell Matrix Distribution, formal flag incl. per-function SAT:")
+    for c, cnt in sorted(cell_counts_incl_functions.items(), key=lambda x: x[1], reverse=True):
         print(f"    - {c:<16}: {cnt:>5} ({cnt/max(len(rows),1)*100:.1f}%)")
     print("\n  Research Classifications:")
     for cl, cnt in sorted(classification_counts.items(), key=lambda x: x[1], reverse=True):

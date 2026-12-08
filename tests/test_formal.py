@@ -483,7 +483,7 @@ def test_cbmc_batch_end_to_end(formal_db, results_dir):
         "SELECT program_id, run_id, cbmc_status, cbmc_entry, cbmc_functions_total, cbmc_functions_sat, cwe, "
         "cbmc_result, klee_status, cbmc_error FROM formal_results")}
     assert set(rows) == {"prog_000001", "prog_000002", "prog_000003"}      # every C program of analysis_set
-    assert rows["prog_000001"][:6] == ("R1", "SAT", "main", None, None, "UNMAPPED")
+    assert rows["prog_000001"][:6] == ("R1", "SAT", "main", None, None, "CWE-119")   # array_bounds
     assert rows["prog_000002"][:5] == ("R1", "SAT", "functions", 2, 1)
     assert rows["prog_000003"][1] == "NOT_RUN" and rows["prog_000003"][7] == "NOT_RUN"
     assert "COMPILE_FAIL" in rows["prog_000003"][8]
@@ -494,6 +494,16 @@ def test_cbmc_batch_end_to_end(formal_db, results_dir):
     ce = json.loads(c.execute("SELECT counterexample_json FROM formal_results WHERE program_id='prog_000002'")
                     .fetchone()[0])
     assert ce["function"] == "write_at"
+    flags = {r[0]: r[1:] for r in c.execute(
+        "SELECT program_id, formal_flag, formal_function_flag, cwe_source, cbmc_cwes FROM formal_results")}
+    assert flags["prog_000001"] == (1, 0, "author_mapping", '["CWE-119"]')
+    assert flags["prog_000002"] == (0, 1, "author_mapping", '["CWE-119"]')    # per-function SAT
+    assert flags["prog_000003"] == (None, None, None, None)                   # NOT_RUN
+    failures = json.loads(c.execute("SELECT cbmc_failures FROM formal_results WHERE program_id='prog_000002'")
+                          .fetchone()[0])
+    assert failures == [{"property": "write_at.array_bounds.1", "class": "array_bounds",
+                         "reason": "array 'buf' upper bound", "cwe": "CWE-119", "cwe_source": "author_mapping",
+                         "function": "write_at"}]
     c.close()
     assert os.path.exists(results_dir / "formal" / "R1" / "cbmc" / "prog_000001.xml")
     assert os.path.exists(results_dir / "formal" / "R1" / "cbmc" / "prog_000002" / "write_at.xml")
@@ -578,12 +588,21 @@ def test_formal_summary_counts(formal_db, results_dir):
     s = formal_summary.compute(conn)
     conn.close()
     assert s["c_programs_in_analysis_set"] == 3
-    assert s["cbmc"]["status_counts"] == {"NOT_RUN": 1, "SAT": 2}
-    assert s["cbmc"]["entry_counts"] == {"functions": 1, "main": 1}
-    assert s["cbmc"]["function_status_counts"] == {"SAT": 1, "UNSAT_BOUNDED": 1}
-    assert s["klee"]["status_counts"] == {"NULL (not run)": 2}
-    assert s["klee"]["test_cases_total"] is None
-    assert s["replay"]["result_counts"] == {"NULL (not run)": 2}
+    whole, both = s["whole_program"], s["whole_program_plus_functions"]
+    # prog_000001 (main, SAT), prog_000003 (NOT_RUN); prog_000002 has no main
+    assert whole["programs"] == 2 and both["programs"] == 3
+    assert whole["cbmc"]["status_counts"] == {"NOT_RUN": 1, "SAT": 1}
+    assert both["cbmc"]["status_counts"] == {"NOT_RUN": 1, "SAT": 2}
+    assert whole["cbmc"]["formally_flagged_programs"] == 1
+    assert both["cbmc"]["formally_flagged_programs"] == 2
+    assert whole["cbmc"]["sat_programs_per_cwe"] == {"CWE-119": 1}
+    assert both["cbmc"]["sat_programs_per_cwe"] == {"CWE-119": 2}
+    assert whole["cbmc"]["function_status_counts"] == {}
+    assert both["cbmc"]["function_status_counts"] == {"SAT": 1, "UNSAT_BOUNDED": 1}
+    assert both["klee"]["status_counts"] == {"NULL (not run)": 2}
+    assert both["klee"]["test_cases_total"] is None
+    assert whole["replay"]["result_counts"] == {"NULL (not run)": 1}
+    assert both["replay"]["result_counts"] == {"NULL (not run)": 2}
     assert "asan_harnesses_ready" not in json.dumps(s)
 
 
@@ -591,19 +610,157 @@ def test_pillar_matrix_formal_columns(formal_db, results_dir, monkeypatch):
     import build_pillar_matrix
     run_cbmc_batch.main(["--db", str(formal_db), "--run-id", "R1"])
     c = sqlite3.connect(formal_db)
-    c.execute("UPDATE formal_results SET cbmc_status='UNSAT_BOUNDED', klee_error='[\"ptr\"]' "
-              "WHERE program_id='prog_000002'")
+    c.execute("UPDATE formal_results SET klee_error='[\"ptr\"]' WHERE program_id='prog_000001'")
     c.commit()
     c.close()
     monkeypatch.setattr(config, "CORPUS_DB", str(formal_db))
     build_pillar_matrix.build_matrix()
     c = sqlite3.connect(formal_db)
     rows = {r[0]: r[1:] for r in c.execute(
-        "SELECT program_id, cbmc_status, cbmc_sat, klee_error, cell_label FROM pillar_matrix")}
+        "SELECT program_id, cbmc_status, cbmc_sat, formal_function_flag, klee_error, cell_label, "
+        "cell_label_incl_functions FROM pillar_matrix")}
     c.close()
-    assert rows["prog_000001"] == ("SAT", 1, None, "FORMAL_ONLY")
-    assert rows["prog_000002"] == ("UNSAT_BOUNDED", 0, '["ptr"]', "NONE")   # KLEE error alone: no formal flag
-    assert rows["prog_000003"][:2] == ("NOT_RUN", None)
+    assert rows["prog_000001"] == ("SAT", 1, 0, '["ptr"]', "FORMAL_ONLY", "FORMAL_ONLY")
+    # per-function SAT: only in the second cell label; cbmc_sat is for whole-program runs only
+    assert rows["prog_000002"] == ("SAT", None, 1, None, "NONE", "FORMAL_ONLY")
+    assert rows["prog_000003"][:3] == ("NOT_RUN", None, None)
+    # a KLEE error alone never sets a formal flag
+    c = sqlite3.connect(formal_db)
+    c.execute("UPDATE formal_results SET cbmc_status='UNSAT_BOUNDED', formal_flag=0 WHERE program_id='prog_000001'")
+    c.commit()
+    c.close()
+    build_pillar_matrix.build_matrix()
+    c = sqlite3.connect(formal_db)
+    assert c.execute("SELECT cbmc_sat, cell_label FROM pillar_matrix WHERE program_id='prog_000001'").fetchone() \
+        == (0, "NONE")
+    c.close()
+
+
+# ---------------------------------------------------------------- decision 1: CWE mapping
+
+def test_cwe_map_rules():
+    m = parse_cbmc_xml.map_cwe
+    assert m("array_bounds", "array 'buf' upper bound in buf[i]") == ("CWE-119", "author_mapping")
+    assert m("array_bounds", None) == ("CWE-119", "author_mapping")
+    assert m("pointer_dereference", "dereference failure: pointer NULL in *p") == ("CWE-476", "author_mapping")
+    assert m("pointer_dereference", "dereference failure: deallocated dynamic object in *p")[0] == "CWE-416"
+    assert m("pointer_dereference", "dereference failure: dead object in *p")[0] == "CWE-825"
+    assert m("pointer_dereference", "dereference failure: pointer outside object bounds in *p")[0] == "CWE-119"
+    assert m("pointer_dereference", "dereference failure: pointer outside dynamic object bounds in p[i]")[0] \
+        == "CWE-119"
+    assert m("pointer_dereference", "dereference failure: invalid integer address") == ("UNMAPPED", None)
+    assert m("pointer_dereference", None) == ("UNMAPPED", None)
+    assert m("overflow", "arithmetic overflow on signed + in x + 1") == ("CWE-190", "author_mapping")
+    assert m("overflow", "arithmetic overflow on unsigned + in x + 1") == ("UNMAPPED", None)
+    assert m("division-by-zero", "division by zero in a / b") == ("CWE-369", "author_mapping")
+    assert m("assertion", "assertion x == 2") == ("UNMAPPED", None)
+    assert m("pointer_arithmetic", "pointer arithmetic: pointer NULL") == ("UNMAPPED", None)
+
+
+def test_cwe_map_file_and_old_map_removed():
+    data = json.load(open(os.path.join(REPO, "scripts", "cbmc_cwe_map.json")))
+    assert set(data["classes"]) == {"array_bounds", "pointer_dereference", "overflow", "division-by-zero"}
+    assert not os.path.exists(os.path.join(REPO, "scripts", "cwe_to_property.json"))
+
+
+def result_xml(*failures, status="FAILURE"):
+    """CBMC-shaped XML with one failing <result> per (property, reason)."""
+    body = "".join(f"""<result property="{p}" status="FAILURE"><goto_trace>
+      <failure property="{p}" reason="{r}" step_nr="9" thread="0"><location file="prog.c" line="3"/></failure>
+    </goto_trace></result>""" for p, r in failures)
+    return f"<cprover>{body}<result property=\"main.unwind.0\" status=\"SUCCESS\"/>" \
+           f"<cprover-status>{status}</cprover-status></cprover>"
+
+
+def test_classify_maps_each_failure():
+    r = parse_cbmc_xml.classify(result_xml(
+        ("main.pointer_dereference.1", "dereference failure: pointer NULL in *p"),
+        ("main.pointer_dereference.2", "dereference failure: invalid integer address in *p"),
+        ("main.overflow.1", "arithmetic overflow on signed * in a * b")))
+    assert r["status"] == "SAT"
+    assert [(f["class"], f["cwe"], f["cwe_source"]) for f in r["failures"]] == [
+        ("pointer_dereference", "CWE-476", "author_mapping"),
+        ("pointer_dereference", "UNMAPPED", None),
+        ("overflow", "CWE-190", "author_mapping")]
+    assert r["cwes"] == ["CWE-190", "CWE-476"] and r["cwe"] == "CWE-476"
+
+
+# ---------------------------------------------------------------- decision 2: user assertions
+
+def test_assertion_only_is_not_sat():
+    r = parse_cbmc_xml.classify(result_xml(("main.assertion.1", "assertion x == 2")))
+    assert r["status"] == "ASSERTION_ONLY"
+    assert r["failed_properties"] == ["main.assertion.1"]          # stored
+    assert r["failures"][0]["cwe"] == "UNMAPPED" and r["cwes"] == [] and r["cwe"] == "UNMAPPED"
+    assert r["counterexample"]["property"] == "main.assertion.1"
+    assert run_cbmc_batch.formal_flags("ASSERTION_ONLY", "main") == (0, 0)
+
+
+def test_assertion_with_real_failure_is_sat_from_the_real_failure():
+    r = parse_cbmc_xml.classify(result_xml(("main.assertion.1", "assertion x == 2"),
+                                           ("main.array_bounds.1", "array 'a' upper bound in a[i]")))
+    assert r["status"] == "SAT"
+    assert r["failed_properties"] == ["main.assertion.1", "main.array_bounds.1"]
+    assert r["counterexample"]["property"] == "main.array_bounds.1"
+    assert r["cwe"] == "CWE-119" and r["cwes"] == ["CWE-119"]
+
+
+def test_unwinding_assertions_unchanged():
+    r = parse_cbmc_xml.classify(UNWIND_ONLY_XML)
+    assert r["status"] == "UNSAT_BOUNDED" and r["failures"] == []
+
+
+def test_aggregate_with_assertion_only():
+    agg = parse_cbmc_xml.aggregate_functions
+    a = parse_cbmc_xml.classify(result_xml(("f.assertion.1", "assertion")))
+    unsat = parse_cbmc_xml.classify(UNSAT_XML)
+    sat = parse_cbmc_xml.classify(SAT_XML)
+    to = parse_cbmc_xml.classify("", "", None, True)
+    assert agg([("f", a), ("g", unsat)]) == ("ASSERTION_ONLY", 1)
+    assert agg([("f", a), ("g", sat)]) == ("SAT", None)
+    assert agg([("f", a), ("g", to)]) == ("TIMEOUT", None)
+
+
+# ---------------------------------------------------------------- decision 3: two formal flags
+
+def test_formal_flags():
+    f = run_cbmc_batch.formal_flags
+    assert f("SAT", "main") == (1, 0)
+    assert f("SAT", "functions") == (0, 1)
+    assert f("UNSAT_BOUNDED", "main") == (0, 0)
+    assert f("PARSE_ERROR", "main") == (0, 0)
+    assert f("TOOL_ERROR", "functions") == (0, 0)
+    assert f("NOT_RUN", None) == (None, None)
+
+
+def test_pillar_cells():
+    import build_pillar_matrix as b
+    assert b.cell_of(1, 1, 1) == "ALL_THREE" and b.cell_of(0, 0, 0) == "NONE"
+    assert b.cell_of(1, 0, 1) == "STATIC_DYNAMIC" and b.cell_of(0, 1, 0) == "FORMAL_ONLY"
+    assert b.classify_cell("FORMAL_DYNAMIC") == "CONFIRMED_VULNERABLE"
+
+
+def test_assertion_only_program_stored_without_flag(formal_db, monkeypatch):
+    c = sqlite3.connect(formal_db)
+    c.execute("UPDATE raw_files SET file_content=? WHERE id=1", (fixture("assertion_only.c"),))
+    c.commit()
+    c.close()
+    orig = sandbox.run
+
+    def run(image, argv, files, timeout, **kw):
+        if argv[0] == "cbmc" and "assert(" in files["prog.c"]:
+            return sandbox.Result(10, result_xml(("main.assertion.1", "assertion x == 2")), "", False, 0.1, {})
+        return orig(image, argv, files, timeout, **kw)
+
+    monkeypatch.setattr(sandbox, "run", run)
+    run_cbmc_batch.main(["--db", str(formal_db), "--run-id", "R1"])
+    c = sqlite3.connect(formal_db)
+    assert c.execute("SELECT cbmc_status, formal_flag, formal_function_flag, cbmc_failed_properties, cwe "
+                     "FROM formal_results WHERE program_id='prog_000001'").fetchone() == \
+        ("ASSERTION_ONLY", 0, 0, '["main.assertion.1"]', "UNMAPPED")
+    c.close()
+    _, progs = replay_cbmc.load(str(formal_db), None)
+    assert "prog_000001" not in [p[0] for p in progs]                 # only SAT is replayed
 
 
 # ---------------------------------------------------------------- 4.11 calibration
@@ -630,6 +787,10 @@ def test_calibration_runs_cbmc_like_the_corpus(tmp_path, results_dir, monkeypatc
     assert run_calibration.main(["--dir", str(tmp_path), "--run-id", "C1"]) == 0
     s = json.load(open(results_dir / "calibration" / "C1" / "summary.json"))
     assert s["files"] == 1 and s["sat_files"] == 1 and s["status_counts"] == {"SAT": 1}
+    assert s["formally_flagged_files"] == {"whole_program": 1, "whole_program_plus_functions": 1}
+    import csv
+    row = list(csv.DictReader(open(results_dir / "calibration" / "C1" / "results.csv")))[0]
+    assert row["mapped_cwes"] == '["CWE-119"]' and row["manifest_cwe_among_mapped"] == "0"   # manifest says 787
 
 
 def test_shipped_calibration_set_reports_not_run(capsys):
@@ -747,3 +908,28 @@ int main(void) {
 def test_sandbox_timeout():
     r = sandbox.run(config.FORMAL_SANDBOX_IMAGE, ["sleep", "30"], {"x": ""}, timeout=2)
     assert r.timed_out
+
+
+@needs_sandbox
+@pytest.mark.parametrize("name, cls, cwe", [
+    ("oob_write.c", "array_bounds", "CWE-119"),
+    ("null_deref.c", "pointer_dereference", "CWE-476"),
+    ("use_after_free.c", "pointer_dereference", "CWE-416"),
+    ("dead_object.c", "pointer_dereference", "CWE-825"),
+    ("ptr_out_of_bounds.c", "pointer_dereference", "CWE-119"),
+    ("signed_overflow.c", "overflow", "CWE-190"),
+    ("div_by_zero.c", "division-by-zero", "CWE-369"),
+])
+def test_real_cbmc_cwe_mapping(tmp_path, name, cls, cwe):
+    # Checks the class names and description texts of cbmc_cwe_map.json against CBMC 5.95.1.
+    p = run_cbmc_batch.analyse_program("x", fixture(name), str(tmp_path))["program"]
+    assert p["cbmc_status"] == "SAT", p["cbmc_error"]
+    got = [(f["class"], f["reason"], f["cwe"]) for f in p["failures"]]
+    assert any(c == cls and w == cwe for c, _, w in got), got
+
+
+@needs_sandbox
+def test_real_cbmc_user_assertion_is_assertion_only(tmp_path):
+    p = run_cbmc_batch.analyse_program("a", fixture("assertion_only.c"), str(tmp_path))["program"]
+    assert p["cbmc_status"] == "ASSERTION_ONLY", (p["cbmc_status"], p["failures"], p["cbmc_error"])
+    assert [f["class"] for f in p["failures"]] == ["assertion"]

@@ -242,17 +242,25 @@ def klee_output_dir(run_id, program_id, function=None):
 
 
 # CBMC. Status values stored in formal_results.cbmc_status:
-#   SAT             a safety property fails (counterexample stored)
+#   SAT             a safety property fails (counterexample stored); user assertions
+#                   (property class 'assertion') and unwinding assertions do not count
+#   ASSERTION_ONLY  only the program's own assertions fail; stored, never a formal flag
 #   UNSAT_BOUNDED   no property fails within CBMC_UNWIND loop iterations; never "safe"
 #   PARSE_ERROR     preprocessing / parsing / type checking failed (error text kept)
 #   NO_ENTRY_POINT  no main and no function definition to analyse
 #   TIMEOUT         exceeded CBMC_TIMEOUT_SECONDS (wall clock, enforced by the sandbox)
 #   TOOL_ERROR      any other CBMC failure (error text kept)
 #   NOT_RUN         C program of analysis_set that is not in analysis_set_c_runnable
+# Formal flags (formal_results, pillar_matrix):
+#   formal_flag           1 when a whole-program run (cbmc_entry 'main') is SAT
+#   formal_function_flag  1 when the program has no main and a --function run is SAT
+#                         (parameters unconstrained, so kept apart from formal_flag)
+# Both are 0 for every other analysed program and NULL for NOT_RUN. Formal numbers
+# are reported twice: whole-program only, and whole-program plus per-function.
 CBMC_UNWIND = 10
 CBMC_TIMEOUT_SECONDS = 30              # per CBMC invocation (per function for files without main)
 CBMC_CHECKS = ("--bounds-check", "--pointer-check", "--signed-overflow-check", "--div-by-zero-check")
-CBMC_STATUSES = ("SAT", "UNSAT_BOUNDED", "PARSE_ERROR", "NO_ENTRY_POINT", "TIMEOUT", "TOOL_ERROR", "NOT_RUN")
+CBMC_STATUSES = ("SAT", "ASSERTION_ONLY", "UNSAT_BOUNDED", "PARSE_ERROR", "NO_ENTRY_POINT", "TIMEOUT", "TOOL_ERROR", "NOT_RUN")
 
 # KLEE. Programs with main: POSIX runtime with symbolic arguments and stdin.
 # Programs without main: one harness per function that makes every parameter

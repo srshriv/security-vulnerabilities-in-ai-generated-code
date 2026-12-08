@@ -16,6 +16,7 @@ def require_columns(conn):
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     cols = {r[1] for r in conn.execute("PRAGMA table_info(formal_results)")}
     need = {"run_id", "cbmc_status", "cbmc_entry", "cbmc_no_body_functions", "klee_status", "klee_error",
+            "formal_flag", "formal_function_flag", "cbmc_failures", "cbmc_cwes", "cwe_source",
             "replay_sanitizer_summary"}
     if "formal_function_results" not in tables or not need <= cols:
         sys.exit("ERROR: formal tables/columns missing (formal_results.cbmc_status, "
