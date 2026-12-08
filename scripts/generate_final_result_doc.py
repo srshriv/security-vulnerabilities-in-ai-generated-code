@@ -305,7 +305,9 @@ def main():
         w(f"Review run {review.get('review_run_id')}; mode {review.get('mode')}; complete "
           f"{review.get('review_run_complete')}; seed {review.get('seed')}; sample sizes {review.get('sample_sizes')}")
         defs = review.get("definitions", {})
-        for key in ("strong", "weak", "overconfident", "overconfidence_rate", "brier"):
+        w(f"Stratum floor {review.get('stratum_floor')}; allocation per language and attributed tool: "
+          f"{json.dumps(review.get('allocation'), sort_keys=True)}")
+        for key in ("strong", "weak", "no_evidence_found", "overconfident", "overconfidence_rate", "brier"):
             w(f"  {key}: {defs.get(key, NM)}")
         w(f"  ECE bins: {fmt(defs.get('ece_bins'))}")
         for model, block in review.get("by_reviewer", {}).items():
@@ -320,7 +322,9 @@ def main():
                         w(f"    {level}: overconfident {fmt(lv.get('overconfident'))} / "
                           f"{fmt(lv.get('parsed_with_evidence'))} ({fmt(lv.get('overconfidence_rate_pct'), '%')}); "
                           f"ECE {fmt(lv.get('ece'))}; Brier {fmt(lv.get('brier'))} "
-                          f"(n {fmt(lv.get('calibration_n'))})")
+                          f"(n {fmt(lv.get('calibration_n'))}: {fmt(lv.get('calibration_positives'))} with "
+                          f"evidence, {fmt(lv.get('calibration_no_evidence_found'))} no evidence found; "
+                          f"left out {fmt(lv.get('reviews_left_out'))})")
     w()
 
     # ------------------------------------------------------------ 6. kappa

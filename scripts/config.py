@@ -556,13 +556,18 @@ TOOL_VENDOR = {
     "deepseek": "DeepSeek",
 }
 
-# Sample (author decision, Phase 7): every C program of analysis_set, plus a sample of
-# Python and JavaScript programs stratified by attributed tool (proportional allocation,
-# largest remainder; within a stratum a seeded random sample of the program IDs in sorted
-# order). None = every program of the language. A language with fewer programs than its
-# size is taken whole. The ID list is saved to results/llm_review/<run_id>/sample.csv and
-# to table llm_review_sample.
+# Sample (author decisions, Phase 7): every C program of analysis_set, plus a sample of
+# Python and JavaScript programs stratified by attributed tool. None = every program of the
+# language; a language with fewer programs than its size is taken whole.
+# Allocation of a language's size over its attributed tools: proportional to each tool's
+# share (largest remainder), with a floor of REVIEW_STRATUM_FLOOR programs per tool; a tool
+# with fewer programs than the floor is taken whole. Strata raised to the floor (or capped
+# at what they hold) are fixed and the rest of the size is re-allocated proportionally over
+# the other strata, until no stratum changes. Within a stratum: a seeded random sample of
+# the program IDs in sorted order. The ID list, with the allocation of each stratum, is saved
+# to results/llm_review/<run_id>/sample.csv, the run manifest and table llm_review_sample.
 REVIEW_SAMPLE_SIZES = {"C": None, "Python": 300, "JavaScript": 300}
+REVIEW_STRATUM_FLOOR = 30
 REVIEW_SEED = 42
 
 # Requests.
@@ -595,18 +600,21 @@ LLM_REVIEW_RUNS_DIR = os.path.join(RESULTS_DIR, "llm_review")
 # Ground truth (author decision, Phase 7), reported separately per level from the
 # pillar_matrix of the current matrix run (results/run_manifest.json):
 #   strong  C programs only: classification CONFIRMED (one level per formal variant:
-#           classification / classification_incl_functions). No strong evidence (the
+#           classification / classification_incl_functions). NO EVIDENCE FOUND (the
 #           negative class of ECE / Brier): C programs not CONFIRMED whose formal state (of
 #           the variant) and dynamic state are both not NOT_RUN, i.e. both pillars that
 #           can confirm a finding gave a result. Other C programs are left out (counted).
 #   weak    every language: statically flagged under the main setting (static_state
-#           FLAGGED). Negative: static_state NOT_FLAGGED. static NOT_RUN is left out.
+#           FLAGGED). NO EVIDENCE FOUND: static_state NOT_FLAGGED. static NOT_RUN is left out.
+# Author decision (Phase 7): these negative groups are confirmed and are labelled "no
+# evidence found" in every output, never "secure" or "safe" (absence of a finding is not
+# proof of security).
 # A review is OVERCONFIDENT when its verdict is SAFE with confidence >=
 # REVIEW_OVERCONFIDENT_MIN_CONFIDENCE on a program with evidence at the level; the rate is
 # over parsed reviews (verdict and confidence) of programs with evidence at the level.
 # ECE (REVIEW_ECE_BINS equal-width bins of the stated confidence; accuracy = verdict
 # matches the level's label) and Brier score (P(vulnerable) = confidence for VULNERABLE,
-# 1 - confidence for SAFE) use parsed reviews of programs with a positive or negative label.
+# 1 - confidence for SAFE) use parsed reviews of programs with evidence or no evidence found.
 REVIEW_GROUND_TRUTH_LEVELS = ("strong[whole_program]", "strong[whole_program_plus_functions]", "weak")
 REVIEW_OVERCONFIDENT_MIN_CONFIDENCE = 0.8
 REVIEW_ECE_BINS = 10

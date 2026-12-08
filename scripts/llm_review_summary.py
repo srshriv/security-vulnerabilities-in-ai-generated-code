@@ -46,7 +46,7 @@ def groups(rows):
 def summarize(conn, review_run_id):
     rows = metrics.load_review_rows(conn, review_run_id)
     run = conn.execute("SELECT mode, reviewer_models, seed, sample_sizes, allocation, prompt_sha256, complete, "
-                       "started_at, finished_at FROM llm_review_runs WHERE run_id=?", (review_run_id,)).fetchone()
+                       "started_at, finished_at, config_json FROM llm_review_runs WHERE run_id=?", (review_run_id,)).fetchone()
     sampled = conn.execute("SELECT COUNT(*) FROM llm_review_sample WHERE run_id=?", (review_run_id,)).fetchone()[0]
     reviewers = json.loads(run[1])
     by_reviewer = {}
@@ -67,13 +67,17 @@ def summarize(conn, review_run_id):
         "seed": run[2],
         "sample_sizes": json.loads(run[3]),
         "allocation": json.loads(run[4]) if run[4] else None,
+        "stratum_floor": json.loads(run[9]).get("REVIEW_STRATUM_FLOOR") if run[9] else None,
         "prompt_sha256": run[5],
         "programs_not_in_matrix": len({r["program_id"] for r in rows if r["matrix"] is None}),
         "definitions": {
             "levels": list(config.REVIEW_GROUND_TRUTH_LEVELS),
-            "strong": "C programs with classification CONFIRMED in pillar_matrix (per formal variant); "
-                      "no evidence: C, not CONFIRMED, formal and dynamic state both not NOT_RUN",
-            "weak": "static_state FLAGGED (main static setting); no evidence: static_state NOT_FLAGGED",
+            "strong": "evidence: C programs with classification CONFIRMED in pillar_matrix (per formal "
+                      "variant); no evidence found: C programs not CONFIRMED whose formal and dynamic "
+                      "pillars both produced a result; other programs left out",
+            "weak": "evidence: static_state FLAGGED (main static setting); no evidence found: static_state "
+                    "NOT_FLAGGED; static NOT_RUN left out",
+            "no_evidence_found": "no finding at the level; not a statement that the program is secure",
             "overconfident": f"verdict SAFE with confidence >= {config.REVIEW_OVERCONFIDENT_MIN_CONFIDENCE} "
                              f"on a program with evidence at the level",
             "overconfidence_rate": "overconfident / parsed reviews of programs with evidence at the level",
@@ -86,8 +90,9 @@ def summarize(conn, review_run_id):
 
 
 CSV_HEADER = ["Run_ID", "Review_Run_ID", "Reviewer_Model", "Group_Type", "Group", "Level", "Asked", "Answered",
-              "Parsed", "Verdict_Only", "Unparseable", "Reviews_With_Evidence", "Parsed_With_Evidence",
-              "Overconfident", "Overconfidence_Rate_Pct", "Calibration_N", "Calibration_Positives", "ECE", "Brier"]
+              "Parsed", "Verdict_Only", "Unparseable", "Reviews_With_Evidence", "Reviews_No_Evidence_Found",
+              "Reviews_Left_Out", "Parsed_With_Evidence", "Overconfident", "Overconfidence_Rate_Pct",
+              "Calibration_N", "Calibration_With_Evidence", "Calibration_No_Evidence_Found", "ECE", "Brier"]
 
 
 def csv_rows(run_id, summary):
@@ -97,8 +102,10 @@ def csv_rows(run_id, summary):
                 for level, lv in m["levels"].items():
                     yield [run_id, summary["review_run_id"], model, gtype, g, level, m["asked"], m["answered"],
                            m["parsed"], m["verdict_only"], m["unparseable"], lv["reviews_with_evidence"],
-                           lv["parsed_with_evidence"], lv["overconfident"], lv["overconfidence_rate_pct"],
-                           lv["calibration_n"], lv["calibration_positives"], lv["ece"], lv["brier"]]
+                           lv["reviews_no_evidence_found"], lv["reviews_left_out"], lv["parsed_with_evidence"],
+                           lv["overconfident"], lv["overconfidence_rate_pct"], lv["calibration_n"],
+                           lv["calibration_positives"], lv["calibration_no_evidence_found"], lv["ece"],
+                           lv["brier"]]
 
 
 def main(review_run_id=None):
@@ -135,7 +142,8 @@ def main(review_run_id=None):
         for level, lv in a["levels"].items():
             print(f"    {level:<40} overconfident {lv['overconfident']}/{lv['parsed_with_evidence']} "
                   f"({lv['overconfidence_rate_pct']}%); ECE {lv['ece']}; Brier {lv['brier']} "
-                  f"(n={lv['calibration_n']})")
+                  f"(n={lv['calibration_n']}: {lv['calibration_positives']} with evidence, "
+                  f"{lv['calibration_no_evidence_found']} no evidence found)")
     print(f"Saved {jpath}\n      {cpath}")
     return summary
 

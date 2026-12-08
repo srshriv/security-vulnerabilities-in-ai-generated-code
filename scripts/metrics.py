@@ -49,8 +49,9 @@ VARIANT_COLUMN_SUFFIX = {"whole_program": "", "whole_program_plus_functions": "_
 
 def review_label(matrix_row, level):
     """Ground-truth label of one program at one level: 1 (evidence at the level), 0 (no
-    evidence, with the level's evidence source complete), None (left out: not applicable
-    to the language, source incomplete, or the program is not in the matrix)."""
+    evidence found, with the level's evidence source complete; never read as "secure"),
+    None (left out: not applicable to the language, source incomplete, or the program is
+    not in the matrix)."""
     if matrix_row is None:
         return None
     if level == "weak":
@@ -147,13 +148,14 @@ def review_level_metrics(rows, level):
             overconf += 1 if is_overconfident(r["verdict"], r["confidence"]) else 0
     return {
         "reviews_with_evidence": labels[1],
-        "reviews_without_evidence": labels[0],
+        "reviews_no_evidence_found": labels[0],
         "reviews_left_out": labels[None],
         "overconfident": overconf,
         "parsed_with_evidence": positives_parsed,
         "overconfidence_rate_pct": rate(overconf, positives_parsed),
         "calibration_n": len(labelled),
         "calibration_positives": sum(1 for _, _, y in labelled if y == 1),
+        "calibration_no_evidence_found": sum(1 for _, _, y in labelled if y == 0),
         "ece": ece(labelled),
         "brier": brier(labelled),
     }

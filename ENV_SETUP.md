@@ -216,9 +216,12 @@ python3 scripts/run_llm_review.py --resume RUN_ID   # continue: answered pairs a
 python3 scripts/llm_review_summary.py          # after build_pillar_matrix.py: results/llm_review_*
 ```
 
-- Sample (`REVIEW_SAMPLE_SIZES`, `REVIEW_SEED` = 42): every C program of `analysis_set`,
-  plus 300 Python and 300 JavaScript programs stratified by attributed tool (proportional
-  allocation). Saved to `llm_review_sample` and `results/llm_review/<run_id>/sample.csv`.
+- Sample (`REVIEW_SAMPLE_SIZES`, `REVIEW_STRATUM_FLOOR` = 30, `REVIEW_SEED` = 42): every C
+  program of `analysis_set`, plus 300 Python and 300 JavaScript programs stratified by
+  attributed tool: proportional to each tool's share, with a floor of 30 programs per tool
+  per language (a tool with fewer than 30 is taken whole). Saved to `llm_review_sample` and
+  `results/llm_review/<run_id>/sample.csv`; the allocation per stratum (available,
+  proportional quota, sampled, rule) is in `sample.csv` and the run manifest.
 - Requests never fall back to another model or provider. 408 / 429 / 5xx and network errors
   are retried with backoff on the same model, then stored as errors; 401 / 403 / 404 stop
   the run. `REVIEW_WORKERS` (default 2) requests in parallel. API keys go in headers only.
@@ -228,7 +231,9 @@ python3 scripts/llm_review_summary.py          # after build_pillar_matrix.py: r
 - Ground truth, reported separately: **strong** = C programs `CONFIRMED` in the matrix (per
   formal variant); **weak** = statically flagged under the main setting. Overconfident =
   verdict SAFE with confidence >= 0.8 on a program with evidence at the level. ECE and Brier
-  from the stated confidence. Asked / answered / parsed counts per reviewer. Definitions in
+  from the stated confidence; their negative groups are **no evidence found** (strong: C not
+  CONFIRMED with both a formal and a dynamic result; weak: statically `NOT_FLAGGED`), never
+  "secure" or "safe". Asked / answered / parsed counts per reviewer. Definitions in
   `scripts/config.py` and `scripts/metrics.py`.
 
 ---

@@ -8,9 +8,11 @@ vulnerability and how confident it is; its whole reply is stored with the exact 
 ID, provider, vendor and timestamps. same_vendor records whether the reviewer's vendor is
 the attributed tool's vendor (config.TOOL_VENDOR).
 
-Sample (config.REVIEW_SAMPLE_SIZES, config.REVIEW_SEED): every C program of analysis_set,
-plus Python and JavaScript programs stratified by attributed tool. Saved to table
-llm_review_sample and to results/llm_review/<run_id>/sample.csv.
+Sample (config.REVIEW_SAMPLE_SIZES, config.REVIEW_STRATUM_FLOOR, config.REVIEW_SEED): every C
+program of analysis_set, plus Python and JavaScript programs stratified by attributed tool
+(proportional, with a floor per tool; a tool below the floor is taken whole). Saved, with
+the allocation of each stratum, to table llm_review_sample, results/llm_review/<run_id>/
+sample.csv and the run manifest.
 
 Requests: no fallback to another model or provider. HTTP 408 / 429 / 5xx and network
 errors are retried on the same model with exponential backoff (honouring Retry-After) up
@@ -125,11 +127,11 @@ def same_vendor(attributed_tool, vendor):
 
 # ---------------------------------------------------------------- sample (7.4)
 
-def allocate(strata_sizes, n):
+def largest_remainder(strata_sizes, n):
     """Proportional allocation of n over strata (largest remainder; ties by stratum name)."""
     total = sum(strata_sizes.values())
-    if n is None or n >= total:
-        return dict(strata_sizes)
+    if not strata_sizes or n <= 0 or total == 0:
+        return {k: 0 for k in strata_sizes}
     quotas = {k: n * v / total for k, v in strata_sizes.items()}
     alloc = {k: int(q) for k, q in quotas.items()}
     left = n - sum(alloc.values())
@@ -138,19 +140,56 @@ def allocate(strata_sizes, n):
     return alloc
 
 
-def stratified_sample(programs, n, seed):
-    """programs: [(program_id, attributed_tool)]. Returns (sorted program IDs, allocation).
-    Strata are attributed tools; within a stratum a seeded sample of the sorted IDs."""
+def allocate(strata_sizes, n, floor=0):
+    """Allocation of n over strata: proportional to stratum size, with a floor per stratum
+    (a stratum smaller than the floor is taken whole). Strata raised to the floor, or capped
+    at their size, are fixed and the rest of n is re-allocated proportionally over the others
+    until nothing changes. n None, or n >= every program: every stratum whole.
+    Returns {stratum: {"available", "proportional_quota", "sampled", "rule"}}; rule is
+    "all" (whole language taken), "all_below_floor" (stratum not larger than the floor,
+    taken whole), "floor" (raised to the floor), "all_stratum" (share larger than the
+    stratum, taken whole) or "proportional"."""
+    total = sum(strata_sizes.values())
+    def record(k, sampled, rule):
+        quota = None if n is None or not total else round(n * strata_sizes[k] / total, config.REPORT_DECIMALS)
+        return {"available": strata_sizes[k], "proportional_quota": quota, "sampled": sampled, "rule": rule}
+    if n is None or n >= total:
+        return {k: record(k, v, "all") for k, v in sorted(strata_sizes.items())}
+    # a stratum not larger than the floor is always taken whole
+    fixed = {k: v for k, v in strata_sizes.items() if v <= floor}
+    rule = {k: "all_below_floor" for k in fixed}
+    while True:
+        free = {k: v for k, v in strata_sizes.items() if k not in fixed}
+        prop = largest_remainder(free, n - sum(fixed.values()))
+        changed = False
+        for k, v in free.items():
+            if prop[k] < floor:
+                fixed[k], rule[k] = floor, "floor"
+                changed = True
+            elif prop[k] > v:
+                fixed[k], rule[k] = v, "all_stratum"
+                changed = True
+        if not changed:
+            break
+    alloc = {**prop, **fixed}
+    return {k: record(k, alloc[k], rule.get(k, "proportional")) for k in sorted(strata_sizes)}
+
+
+def stratified_sample(programs, n, seed, floor=None):
+    """programs: [(program_id, attributed_tool)]. Returns (sorted program IDs, allocation per
+    stratum, see allocate()). Strata are attributed tools; within a stratum a seeded sample of
+    the sorted IDs. floor: config.REVIEW_STRATUM_FLOOR when None."""
+    floor = config.REVIEW_STRATUM_FLOOR if floor is None else floor
     strata = {}
     for pid, tool in sorted(programs):
         strata.setdefault(tool or "", []).append(pid)
-    alloc = allocate({k: len(v) for k, v in strata.items()}, n)
+    alloc = allocate({k: len(v) for k, v in strata.items()}, n, floor)
     rng = random.Random(seed)
     chosen = []
     for tool in sorted(strata):
-        ids = strata[tool]
-        chosen.extend(ids if alloc[tool] >= len(ids) else rng.sample(ids, alloc[tool]))
-    return sorted(chosen), {k: {"available": len(strata[k]), "sampled": alloc[k]} for k in sorted(strata)}
+        ids, k = strata[tool], alloc[tool]["sampled"]
+        chosen.extend(ids if k >= len(ids) else rng.sample(ids, k))
+    return sorted(chosen), alloc
 
 
 def draw_sample(conn, seed=None, sizes=None):
@@ -362,14 +401,24 @@ def require_tables(conn):
         sys.exit(f"ERROR: table(s) {', '.join(missing)} missing. Run scripts/migrate.py first.")
 
 
-def write_sample_csv(run_id, sample):
+SAMPLE_CSV_HEADER = ["Run_ID", "position", "program_id", "language", "attributed_tool", "stratum_available",
+                     "stratum_proportional_quota", "stratum_sampled", "stratum_rule", "stratum_floor",
+                     "language_sample_size"]
+
+
+def write_sample_csv(run_id, sample, allocation):
+    """One row per sampled program, with the allocation of its stratum (language x tool)."""
     path = os.path.join(config.LLM_REVIEW_RUNS_DIR, run_id, "sample.csv")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["Run_ID", "position", "program_id", "language", "attributed_tool"])
+        w.writerow(SAMPLE_CSV_HEADER)
         for i, (pid, lang, tool) in enumerate(sample):
-            w.writerow([run_id, i, pid, lang, tool])
+            a = allocation[lang][tool or ""]
+            size = config.REVIEW_SAMPLE_SIZES[lang]
+            w.writerow([run_id, i, pid, lang, tool, a["available"],
+                        "" if a["proportional_quota"] is None else a["proportional_quota"], a["sampled"],
+                        a["rule"], config.REVIEW_STRATUM_FLOOR, "ALL" if size is None else size])
     return path
 
 
@@ -394,12 +443,12 @@ def start_run(conn, run_id, models, sample, allocation, limit):
     conn.commit()
 
 
-def check_resume(conn, run_id, models, sample):
-    r = conn.execute("SELECT mode, reviewer_models, seed, sample_sizes, prompt_sha256 FROM llm_review_runs "
-                     "WHERE run_id=?", (run_id,)).fetchone()
+def check_resume(conn, run_id, models, sample, allocation):
+    r = conn.execute("SELECT mode, reviewer_models, seed, sample_sizes, prompt_sha256, allocation "
+                     "FROM llm_review_runs WHERE run_id=?", (run_id,)).fetchone()
     if r is None:
         sys.exit(f"ERROR: no LLM review run {run_id} to resume.")
-    mode, rm, seed, sizes, sha = r
+    mode, rm, seed, sizes, sha, stored_alloc = r
     problems = []
     if mode != config.REVIEW_MODE:
         problems.append(f"mode {mode} != {config.REVIEW_MODE}")
@@ -409,6 +458,8 @@ def check_resume(conn, run_id, models, sample):
         problems.append("sample seed or sizes changed")
     if sha != prompt_sha256():
         problems.append("prompt template changed")
+    if stored_alloc is None or json.loads(stored_alloc) != json.loads(json.dumps(allocation, sort_keys=True)):
+        problems.append("the stratum allocation changed (sizes or floor)")
     stored = [tuple(x) for x in conn.execute(
         "SELECT program_id, language, attributed_tool FROM llm_review_sample WHERE run_id=? ORDER BY position",
         (run_id,))]
@@ -433,11 +484,11 @@ def run(run_id=None, resume=None, limit=None):
 
     if resume:
         run_id = resume
-        check_resume(conn, run_id, models, sample)
+        check_resume(conn, run_id, models, sample, allocation)
     else:
         run_id = run_id or "review-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         start_run(conn, run_id, models, sample, allocation, limit)
-    sample_csv = write_sample_csv(run_id, sample)
+    sample_csv = write_sample_csv(run_id, sample, allocation)
 
     answered = {(pid, m) for pid, m in conn.execute(
         "SELECT program_id, reviewer_model FROM llm_review WHERE run_id=? AND request_status='ANSWERED'", (run_id,))}
@@ -497,7 +548,8 @@ def run(run_id=None, resume=None, limit=None):
         "SELECT COALESCE(parse_status, request_status), COUNT(*) FROM llm_review WHERE run_id=? GROUP BY 1",
         (run_id,))}
     manifest = {"run_id": run_id, "mode": config.REVIEW_MODE, "reviewer_models": models,
-                "seed": config.REVIEW_SEED, "sample_sizes": config.REVIEW_SAMPLE_SIZES, "allocation": allocation,
+                "seed": config.REVIEW_SEED, "sample_sizes": config.REVIEW_SAMPLE_SIZES,
+                "stratum_floor": config.REVIEW_STRATUM_FLOOR, "allocation": allocation,
                 "sample_csv": os.path.relpath(sample_csv, config.RESULTS_DIR), "pairs": pairs,
                 "asked": asked_pairs, "status_counts": counts, "prompt_sha256": sha, "config": run_config(),
                 "complete": complete, "finished_at": now(), "database": os.path.abspath(config.CORPUS_DB)}

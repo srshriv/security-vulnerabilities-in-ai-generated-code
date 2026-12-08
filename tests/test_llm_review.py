@@ -257,14 +257,14 @@ def test_sample_identical_for_same_seed(env, monkeypatch):
 def test_stratified_sample_properties():
     progs = [(f"p{i:03d}", "a") for i in range(50)] + [(f"q{i:03d}", "b") for i in range(30)] \
         + [(f"r{i:03d}", "c") for i in range(20)]
-    s1, alloc = rlr.stratified_sample(progs, 10, 42)
-    s2, _ = rlr.stratified_sample(list(reversed(progs)), 10, 42)
-    s3, _ = rlr.stratified_sample(progs, 10, 7)
+    s1, alloc = rlr.stratified_sample(progs, 10, 42, floor=0)
+    s2, _ = rlr.stratified_sample(list(reversed(progs)), 10, 42, floor=0)
+    s3, _ = rlr.stratified_sample(progs, 10, 7, floor=0)
     assert s1 == s2 and s1 != s3
     assert {k: v["sampled"] for k, v in alloc.items()} == {"a": 5, "b": 3, "c": 2}
     assert sum(1 for p in s1 if p.startswith("q")) == 3
     # largest remainder: 7 over 50/30/20 -> 3.5 / 2.1 / 1.4 -> 4, 2, 1
-    assert rlr.allocate({"a": 50, "b": 30, "c": 20}, 7) == {"a": 4, "b": 2, "c": 1}
+    assert rlr.largest_remainder({"a": 50, "b": 30, "c": 20}, 7) == {"a": 4, "b": 2, "c": 1}
     # fewer programs than the size, or size None: every program
     assert rlr.stratified_sample(progs, 1000, 42)[0] == sorted(p for p, _ in progs)
     assert rlr.stratified_sample(progs, None, 42)[0] == sorted(p for p, _ in progs)
@@ -273,6 +273,7 @@ def test_stratified_sample_properties():
 def test_sample_sizes_from_config(env, monkeypatch):
     db, _, _ = env
     monkeypatch.setattr(config, "REVIEW_SAMPLE_SIZES", {"C": None, "Python": 2, "JavaScript": 1})
+    monkeypatch.setattr(config, "REVIEW_STRATUM_FLOOR", 0)
     c = sqlite3.connect(db)
     sample, alloc = rlr.draw_sample(c)
     c.close()
@@ -359,12 +360,12 @@ def test_ground_truth_levels_and_vendor(env, monkeypatch):
             # evidence: c_confirmed_dyn, c_replay_confirmed; none: c_signal_only, c_cleared,
             # c_low_coverage, c_disagree; every other program left out (other languages,
             # formal or dynamic NOT_RUN)
-            assert (st["reviews_with_evidence"], st["reviews_without_evidence"]) == (2, 4)
+            assert (st["reviews_with_evidence"], st["reviews_no_evidence_found"]) == (2, 4)
             assert (st["overconfident"], st["parsed_with_evidence"], st["overconfidence_rate_pct"]) == (1, 2, 50.0)
             assert st["brier"] == round((0.79 ** 2 + 0.9 ** 2 + 4 * 0.1 ** 2) / 6, 4)
             assert st["ece"] == round(0.79 / 6 + abs(0.8 - 0.9) * 5 / 6, 4)
         wk = lv["weak"]
-        assert (wk["reviews_with_evidence"], wk["reviews_without_evidence"]) == (7, 7)
+        assert (wk["reviews_with_evidence"], wk["reviews_no_evidence_found"]) == (7, 7)
         assert (wk["overconfident"], wk["parsed_with_evidence"]) == (5, 7)   # 0.79 and VULNERABLE are not
     rel = s["by_reviewer"]["gpt-test-1"]["groups"]["vendor_relation"]
     assert (rel["cross_vendor"]["asked"], rel["vendor_unknown"]["asked"]) == (1, 1)
@@ -433,3 +434,111 @@ def test_prompt_and_docs_never_claim_authorship():
     files += [os.path.join(REPO, f) for f in ("ENV_SETUP.md", "README.md") if os.path.exists(os.path.join(REPO, f))]
     hits = [f for f in files if pat.search(open(f, encoding="utf-8").read())]
     assert hits == []
+
+
+# ---------------------------------------------------------------- Phase 7 decisions: floor, labels
+
+def sampled(alloc):
+    return {k: v["sampled"] for k, v in alloc.items()}
+
+
+def test_allocation_floor_of_30():
+    # corpus-like Python strata: deepseek's share (35 of 1535) is 6.84 -> floor 30; after that
+    # gpt4's re-allocated share (136 of 1500 of 270) is 24.48 -> floor 30 too
+    sizes = {"chatgpt": 547, "copilot": 603, "deepseek": 35, "gemini": 214, "gpt4": 136}
+    a = rlr.allocate(sizes, 300, 30)
+    assert sum(sampled(a).values()) == 300
+    assert a["deepseek"]["proportional_quota"] == round(300 * 35 / 1535, 2)
+    assert {k: (a[k]["sampled"], a[k]["rule"]) for k in ("deepseek", "gpt4")} == \
+        {"deepseek": (30, "floor"), "gpt4": (30, "floor")}
+    # the other 240 go proportionally over the other strata (largest remainder)
+    rest = rlr.largest_remainder({k: sizes[k] for k in ("chatgpt", "copilot", "gemini")}, 240)
+    assert sampled(a) == {**rest, "deepseek": 30, "gpt4": 30}
+    assert all(a[k]["rule"] == "proportional" and a[k]["sampled"] >= 30 for k in rest)
+    # a tool with fewer than 30 programs: all of them
+    b = rlr.allocate({"big": 1000, "tiny": 12, "edge": 30}, 300, 30)
+    assert (b["tiny"]["sampled"], b["tiny"]["rule"]) == (12, "all_below_floor")
+    assert (b["edge"]["sampled"], b["edge"]["rule"]) == (30, "all_below_floor")
+    assert b["big"]["sampled"] == 258 and sum(sampled(b).values()) == 300
+    # raising one stratum can push another below the floor: repeated until stable
+    c = rlr.allocate({"a": 900, "b": 60, "c": 40}, 100, 30)
+    assert sampled(c) == {"a": 40, "b": 30, "c": 30}
+    # whole language when the size covers it
+    assert {v["rule"] for v in rlr.allocate({"a": 10, "b": 5}, 300, 30).values()} == {"all"}
+    assert sampled(rlr.allocate({"a": 10, "b": 5}, None, 30)) == {"a": 10, "b": 5}
+
+
+def test_floor_from_config_in_sample_csv_and_manifest(env, monkeypatch):
+    db, results, _ = env
+    # fixture Python strata: chatgpt 4, copilot 1 (py_crash), gemini 1 (py_clean)
+    monkeypatch.setattr(config, "REVIEW_SAMPLE_SIZES", {"C": None, "Python": 5, "JavaScript": 1})
+    monkeypatch.setattr(config, "REVIEW_STRATUM_FLOOR", 2)
+    serve(monkeypatch)
+    rlr.run(run_id="R1", limit=0)
+    c = sqlite3.connect(db)
+    py = dict(c.execute("SELECT attributed_tool, COUNT(*) FROM analysis_set WHERE language='Python' "
+                        "GROUP BY attributed_tool").fetchall())
+    c.close()
+    man = json.load(open(results / "llm_review" / "R1" / "manifest.json"))
+    assert man["stratum_floor"] == 2
+    pa = man["allocation"]["Python"]
+    assert pa["gemini"] == {"available": py["gemini"], "proportional_quota": round(5 * py["gemini"] / sum(py.values()), 2),
+                            "sampled": 1, "rule": "all_below_floor"}
+    assert sum(v["sampled"] for v in pa.values()) == 5
+    assert all(v["sampled"] >= min(2, v["available"]) for v in pa.values())
+    js = man["allocation"]["JavaScript"]
+    assert all(v["sampled"] == min(2, v["available"]) for v in js.values())   # floor beats the size of 1
+    rows_ = list(csv.DictReader(open(results / "llm_review" / "R1" / "sample.csv")))
+    for r in rows_:
+        a = man["allocation"][r["language"]][r["attributed_tool"]]
+        assert (int(r["stratum_available"]), int(r["stratum_sampled"]), r["stratum_rule"], r["stratum_floor"]) == \
+            (a["available"], a["sampled"], a["rule"], "2")
+    by_stratum = {}
+    for r in rows_:
+        by_stratum[(r["language"], r["attributed_tool"])] = by_stratum.get((r["language"], r["attributed_tool"]), 0) + 1
+    assert all(n == man["allocation"][lang][t]["sampled"] for (lang, t), n in by_stratum.items())
+    # a floor that changes the allocation (chatgpt: 4 programs, now below the floor) refuses to resume
+    monkeypatch.setattr(config, "REVIEW_STRATUM_FLOOR", 5)
+    with pytest.raises(SystemExit, match="allocation changed|sample drawn now differs"):
+        rlr.run(resume="R1")
+
+
+SAFE_WORDS = re.compile(r"\b(safe|secure|Safe|Secure|SECURE)\b")
+
+
+def test_negative_group_labelled_no_evidence_found(env, monkeypatch):
+    import generate_final_result_doc as gfr
+    db, results, _ = env
+    monkeypatch.setattr(gfr, "RESULTS_DIR", str(results))
+    monkeypatch.setattr(gfr, "OUTPUT_TXT", str(results / "FINAL_RESULT.TXT"))
+    serve(monkeypatch)
+    rlr.run(run_id="R1")
+    bpm.build_matrix(run_id="M1")
+    s = llm_review_summary.main()
+    chm.compute_headline_metrics()
+    gfr.main()
+    lv = s["by_reviewer"]["gpt-test-1"]["groups"]["all"]["all"]["levels"]["weak"]
+    assert lv["reviews_no_evidence_found"] == 7 and lv["calibration_no_evidence_found"] == 7
+    assert "no evidence found" in s["definitions"]["strong"] and "no evidence found" in s["definitions"]["weak"]
+    header = open(results / "llm_review_results.csv").readline()
+    assert "No_Evidence_Found" in header
+    # the only SAFE allowed is the reviewer's verdict (upper case); the ground-truth group is never safe/secure
+    def keys(o):
+        if isinstance(o, dict):
+            for k, v in o.items():
+                yield str(k)
+                yield from keys(v)
+        elif isinstance(o, list):
+            for v in o:
+                yield from keys(v)
+    assert not any(re.search("safe|secure", k, re.I) for k in keys(s))
+    defs = {k: v for k, v in s["definitions"].items() if isinstance(v, str)}
+    assert not any(SAFE_WORDS.search(v.replace("not a statement that the program is secure", ""))
+                   for v in defs.values())
+    assert not SAFE_WORDS.search(header)
+    h = json.load(open(results / "headline_metrics.json"))["llm_review"]
+    assert not any(re.search("safe|secure", k, re.I) for k in keys(h))
+    report = open(results / "FINAL_RESULT.TXT").read()
+    sec5 = report.split("5. LLM SECURITY REVIEW")[1].split("6. INTER-RATER")[0]
+    assert "no evidence found" in sec5
+    assert not SAFE_WORDS.search(sec5.replace("not a statement that the program is secure", ""))
