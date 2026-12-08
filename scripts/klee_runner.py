@@ -1,136 +1,271 @@
+#!/usr/bin/env python3
 """
-klee_runner.py
---------------
-Runs KLEE symbolic execution on C programs in filtered_files:
-1. Compiles C source to LLVM bitcode (.bc) with clang.
-2. Injects symbolic inputs for target parameters / buffers using klee_make_symbolic.
-3. Executes KLEE with bounds checking and memory error detection.
-4. Parses generated .ktest test cases and error logs (.ptr.err, .assert.err, etc.).
-5. Updates formal_results with:
-   - klee_paths_explored
-   - klee_test_cases
-   - klee_direct_crash
-   - klee_seeding
+klee_runner.py - KLEE on the C programs of the current formal run (formal pillar, step 2).
 
-Exits with an error when clang or klee is not installed. A program whose
-bitcode build fails gets NULL KLEE values.
+  python3 scripts/klee_runner.py [--db PATH] [--limit N] [--workers N] [--replace]
+
+Needs a formal run in formal_results (run_cbmc_batch.py). In the sandbox
+(config.FORMAL_SANDBOX_IMAGE), per program:
+
+  * cbmc_entry 'main' (and programs CBMC could not parse): the program is built to
+    LLVM bitcode with clang and run by KLEE with the POSIX runtime and symbolic input:
+        klee --posix-runtime --libc=uclibc --max-time=Ts prog.bc \
+             --sym-args MIN MAX N --sym-stdin N               (config.KLEE_*)
+  * cbmc_entry 'functions' (no main): one harness per function defined in the file
+    (c_functions.klee_function_harness) makes every parameter symbolic and calls the
+    function; KLEE runs on each harness. Unsupported parameter types give
+    HARNESS_UNSUPPORTED for that function.
+
+Results (formal_results; per function also formal_function_results):
+  klee_status   OK, BUILD_FAILED, TIMEOUT, TOOL_ERROR, NO_ENTRY_POINT,
+                HARNESS_UNSUPPORTED; for programs with several function harnesses the
+                common status, or INCOMPLETE when they differ
+  klee_error    JSON list of KLEE error kinds (test*.<kind>.err), [] when KLEE found none,
+                NULL when KLEE did not finish
+  klee_test_cases, klee_paths_explored   from the KLEE output; NULL when not measured
+KLEE output directories: config.klee_output_dir(run_id, program_id[, function]).
+cbmc_* columns are never touched; programs with cbmc_status NOT_RUN are skipped.
+
+Exits 2 when the sandbox is unavailable, 1 when the sandbox itself failed for a program.
 """
-
-import os
-import subprocess
-import glob
-import re
 import argparse
+import json
+import os
+import re
+import shutil
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 
-from config import RESULTS_DIR, connect, require_tool
+import config
+import formal_common as fc
+import sandbox
+from c_functions import klee_function_harness
 
-KLEE_OUT_DIR = os.path.join(RESULTS_DIR, 'klee_out')
+BUILD_TIMEOUT_SECONDS = 120
+_ERR = re.compile(r"^test\d+\.([A-Za-z0-9_]+)\.err$")
+_NO_MAIN = re.compile(r"(Entry function|function) '?main'? not found", re.IGNORECASE)
+_PATHS = re.compile(r"completed paths\s*=\s*(\d+)")
+
+RUN_SCRIPT = """\
+clang -emit-llvm -c -g -O0 -Xclang -disable-O0-optnone -w prog.c -o prog.bc >build.log 2>&1
+echo $? >build.rc
+if [ "$(cat build.rc)" = 0 ]; then
+  klee --output-dir=klee-out --max-time={max_time}s --libc=uclibc --posix-runtime prog.bc {prog_args} >klee.log 2>&1
+  echo $? >klee.rc
+fi
+"""
 
 
-def _completed_paths(klee_run_dir):
-    """Read 'completed paths = N' from KLEE's info file; None if absent."""
-    info = os.path.join(klee_run_dir, "info")
-    if not os.path.exists(info):
-        return None
-    with open(info, encoding="utf-8", errors="replace") as f:
-        m = re.search(r"completed paths\s*=\s*(\d+)", f.read())
-    return int(m.group(1)) if m else None
+def posix_args():
+    lo, hi, n = config.KLEE_SYM_ARGS
+    return f"--sym-args {lo} {hi} {n} --sym-stdin {config.KLEE_SYM_STDIN_BYTES}"
 
 
-def run_klee_for_program(program_id: str, c_code: str, clang: str, klee: str,
-                         timeout_sec: int = 20) -> dict:
-    out_dir = os.path.join(KLEE_OUT_DIR, program_id)
+def run_script(posix):
+    return RUN_SCRIPT.format(max_time=config.KLEE_MAX_TIME_SECONDS, prog_args=posix_args() if posix else "")
+
+
+def _text(files, name):
+    data = files.get(name)
+    return None if data is None else data.decode("utf-8", "replace")
+
+
+def interpret(result, out_dir):
+    """Status dict from a sandbox Result of RUN_SCRIPT; writes the outputs to out_dir."""
+    res = {"status": None, "errors": None, "error_text": None, "tests": None, "paths": None}
+    if result.error and not result.timed_out:
+        res.update(status="TOOL_ERROR", error_text=f"sandbox: {result.error}")
+        return res, True
     os.makedirs(out_dir, exist_ok=True)
-    
-    src_c = os.path.join(out_dir, f"{program_id}.c")
-    src_bc = os.path.join(out_dir, f"{program_id}.bc")
-    
-    # Ensure source has main or wrap with symbolic harness
-    harness_code = c_code
-    if "klee_make_symbolic" not in harness_code:
-        harness_code = "#include <klee/klee.h>\n" + harness_code
-        if "int main(" not in harness_code and "void main(" not in harness_code:
-            harness_code += "\nint main() {\n    char sym_buf[64];\n    klee_make_symbolic(sym_buf, sizeof(sym_buf), \"sym_buf\");\n    return 0;\n}\n"
-            
-    with open(src_c, "w", encoding="utf-8") as f:
-        f.write(harness_code)
-        
-    # None = not measured (bitcode build failed).
-    paths_explored = None
-    test_cases = None
-    direct_crash = None
+    sandbox.write_outputs(result, out_dir)
+    if result.timed_out:
+        res.update(status="TIMEOUT", error_text="exceeded the sandbox time limit")
+        return res, False
+    files = result.files
+    build_rc = (_text(files, "build.rc") or "").strip()
+    if not build_rc:
+        res.update(status="TOOL_ERROR", error_text=f"run script failed: {(result.stderr or '')[-1500:]}")
+        return res, False
+    if build_rc != "0":
+        res.update(status="BUILD_FAILED", error_text=(_text(files, "build.log") or "")[-3000:])
+        return res, False
+    log = _text(files, "klee.log") or ""
+    klee_rc = (_text(files, "klee.rc") or "").strip()
+    info = _text(files, "klee-out/info")
+    if _NO_MAIN.search(log):
+        res.update(status="NO_ENTRY_POINT", error_text=log[-1500:])
+        return res, False
+    if klee_rc != "0" or info is None:
+        res.update(status="TOOL_ERROR", error_text=f"klee exit {klee_rc or '?'}: {log[-3000:]}")
+        return res, False
+    names = [p.split("/", 1)[1] for p in files if p.startswith("klee-out/") and "/" not in p.split("/", 1)[1]]
+    m = _PATHS.search(info) or _PATHS.search(log)
+    res.update(status="OK",
+               errors=sorted({mm.group(1) for n in names for mm in [_ERR.match(n)] if mm}),
+               tests=sum(1 for n in names if n.endswith(".ktest")),
+               paths=int(m.group(1)) if m else None)
+    return res, False
 
-    # Compile to LLVM bitcode
-    cmd_compile = [clang, "-I", "/usr/include", "-emit-llvm", "-c", "-g", "-O0", "-Xclang", "-disable-O0-optnone", src_c, "-o", src_bc]
-    res_comp = subprocess.run(cmd_compile, capture_output=True, text=True)
-    
-    if res_comp.returncode == 0 and os.path.exists(src_bc):
-        # Run KLEE
-        klee_run_dir = os.path.join(out_dir, "klee_run")
-        cmd_klee = [klee, f"--output-dir={klee_run_dir}", f"--max-time={timeout_sec}s",
-                    "--optimize", "--posix-runtime", "--libc=uclibc", src_bc]
-        subprocess.run(cmd_klee, capture_output=True, text=True, timeout=timeout_sec + 5)
-        
-        # Count test cases and error files
-        ktests = glob.glob(os.path.join(klee_run_dir, "*.ktest"))
-        errs = glob.glob(os.path.join(klee_run_dir, "*.err"))
-        test_cases = len(ktests)
-        direct_crash = 1 if len(errs) > 0 else 0
-        paths_explored = _completed_paths(klee_run_dir)
-    else:
-        print(f"  {program_id}: bitcode build failed; KLEE values left NULL")
 
-    return {
-        "program_id": program_id,
-        "klee_paths_explored": paths_explored,
-        "klee_test_cases": test_cases,
-        "klee_direct_crash": direct_crash,
-        "klee_seeding": None if test_cases is None else (1 if test_cases > 0 else 0)
-    }
+def run_klee(source, out_dir, posix, image=None):
+    r = sandbox.run(image or config.FORMAL_SANDBOX_IMAGE, ["sh", "run.sh"],
+                    {"prog.c": source, "run.sh": run_script(posix)},
+                    timeout=BUILD_TIMEOUT_SECONDS + config.KLEE_MAX_TIME_SECONDS + config.KLEE_TIMEOUT_GRACE_SECONDS,
+                    outputs=("build.rc", "build.log", "klee.rc", "klee.log", "klee-out"))
+    return interpret(r, out_dir)
 
-def run(limit: int = None):
-    clang = require_tool("clang")
-    klee = require_tool("klee")
-    os.makedirs(KLEE_OUT_DIR, exist_ok=True)
-    conn = connect()
-    cursor = conn.cursor()
-    
-    query = """
-        SELECT f.program_id, f.file_content
-        FROM analysis_set_c_runnable f
-    """
+
+def aggregate(statuses):
+    if not statuses:
+        return "NO_ENTRY_POINT"
+    if len(set(statuses)) == 1:
+        return statuses[0]
+    return "INCOMPLETE"
+
+
+def analyse_program(run_id, pid, source, entry, functions, image=None):
+    if entry != "functions":
+        res, sb = run_klee(source, config.klee_output_dir(run_id, pid), posix=True, image=image)
+        return {"program_id": pid, "entry": "posix", "status": res["status"], "errors": res["errors"],
+                "error_text": res["error_text"], "tests": res["tests"], "paths": res["paths"],
+                "functions": [], "sandbox_errors": int(sb)}
+    per_fn, sb_errors = [], 0
+    for fname, params in functions:
+        harness, reason = klee_function_harness({"name": fname, "params": params})
+        if harness is None:
+            per_fn.append({"function": fname, "status": "HARNESS_UNSUPPORTED", "errors": None,
+                           "error_text": reason, "tests": None, "paths": None})
+            continue
+        res, sb = run_klee(source + "\n" + harness, config.klee_output_dir(run_id, pid, fname),
+                           posix=False, image=image)
+        sb_errors += int(sb)
+        per_fn.append(dict(res, function=fname))
+    finished = [f for f in per_fn if f["errors"] is not None]
+    measured_t = [f["tests"] for f in per_fn if f["tests"] is not None]
+    measured_p = [f["paths"] for f in per_fn if f["paths"] is not None]
+    status = aggregate([f["status"] for f in per_fn])
+    return {"program_id": pid, "entry": "function_harness", "status": status,
+            "errors": sorted({e for f in finished for e in f["errors"]}) if finished else None,
+            "error_text": None if status == "OK" else "; ".join(
+                f"{f['function']}: {f['status']}: {(f['error_text'] or '')[:300]}"
+                for f in per_fn if f["status"] != "OK")[:4000] or None,
+            "tests": sum(measured_t) if measured_t else None,
+            "paths": sum(measured_p) if measured_p else None,
+            "functions": per_fn, "sandbox_errors": sb_errors}
+
+
+def store(db_path, run_id, results):
+    conn = config.connect(db_path)
+    conn.isolation_level = None
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for r in results:
+            conn.execute(
+                "UPDATE formal_results SET klee_status=?, klee_entry=?, klee_error=?, klee_error_text=?, "
+                "klee_test_cases=?, klee_paths_explored=?, klee_direct_crash=NULL, klee_seeding=NULL "
+                "WHERE run_id=? AND program_id=?",
+                (r["status"], r["entry"], fc.dumps(r["errors"]), r["error_text"], r["tests"], r["paths"],
+                 run_id, r["program_id"]))
+            for f in r["functions"]:
+                conn.execute(
+                    "UPDATE formal_function_results SET klee_status=?, klee_error=?, klee_error_text=?, "
+                    "klee_test_cases=?, klee_paths_explored=? WHERE run_id=? AND program_id=? AND function=?",
+                    (f["status"], fc.dumps(f["errors"]), f["error_text"], f["tests"], f["paths"],
+                     run_id, r["program_id"], f["function"]))
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def load(db_path, limit):
+    conn = config.connect(db_path, read_only=True)
+    run_id = fc.current_run(conn)
+    src = dict(fc.runnable_sources(conn))
+    rows = conn.execute("SELECT program_id, cbmc_entry FROM formal_results WHERE run_id=? "
+                        "AND cbmc_status != 'NOT_RUN' ORDER BY program_id", (run_id,)).fetchall()
     if limit:
-        query += f" LIMIT {limit}"
-        
-    cursor.execute(query)
-    rows = cursor.fetchall()
-    print(f"Running KLEE symbolic execution on {len(rows)} C programs...")
-    
-    updated = 0
-    for idx, (pid, content) in enumerate(rows, 1):
-        res = run_klee_for_program(pid, content or "", clang, klee)
-        
-        cursor.execute("""
-            INSERT INTO formal_results
-                (program_id, cbmc_result, klee_paths_explored, klee_test_cases, klee_direct_crash, klee_seeding)
-            VALUES (?, 'INCONCLUSIVE', ?, ?, ?, ?)
-            ON CONFLICT(program_id) DO UPDATE SET
-                klee_paths_explored = excluded.klee_paths_explored,
-                klee_test_cases = excluded.klee_test_cases,
-                klee_direct_crash = excluded.klee_direct_crash,
-                klee_seeding = excluded.klee_seeding
-        """, (res["program_id"], res["klee_paths_explored"], res["klee_test_cases"], res["klee_direct_crash"], res["klee_seeding"]))
-        
-        updated += 1
-        if idx % 20 == 0 or idx == len(rows):
-            print(f"  KLEE: {idx}/{len(rows)} programs processed")
-            
-    conn.commit()
+        rows = rows[:limit]
+    progs = []
+    for pid, entry in rows:
+        if pid not in src:
+            sys.exit(f"ERROR: {pid} is in formal_results but not in {config.ANALYSIS_SET_C_RUNNABLE}; "
+                     f"the analysis set changed since the CBMC run. Re-run run_cbmc_batch.py.")
+        fns = [(n, fc.loads(p) or []) for n, p in conn.execute(
+            "SELECT function, params_json FROM formal_function_results WHERE run_id=? AND program_id=? "
+            "ORDER BY rowid", (run_id, pid))]
+        progs.append((pid, src[pid] or "", entry, fns))
     conn.close()
-    print(f"\nKLEE execution complete! Updated {updated} rows in formal_results.")
+    return run_id, progs
+
+
+def reset(db_path, run_id):
+    conn = config.connect(db_path)
+    with conn:
+        conn.execute("UPDATE formal_results SET klee_status=NULL, klee_entry=NULL, klee_error=NULL, "
+                     "klee_error_text=NULL, klee_test_cases=NULL, klee_paths_explored=NULL "
+                     "WHERE run_id=? AND cbmc_status != 'NOT_RUN'", (run_id,))
+        conn.execute("UPDATE formal_function_results SET klee_status=NULL, klee_error=NULL, klee_error_text=NULL, "
+                     "klee_test_cases=NULL, klee_paths_explored=NULL WHERE run_id=?", (run_id,))
+    conn.close()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=config.CORPUS_DB)
+    ap.add_argument("--limit", type=int, help="first N programs (smoke test)")
+    ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--replace", action="store_true",
+                    help="discard KLEE results and output of this formal run and run KLEE again")
+    a = ap.parse_args(argv)
+
+    started = datetime.now(timezone.utc)
+    run_id, progs = load(a.db, a.limit)
+    image = config.FORMAL_SANDBOX_IMAGE
+    ok, reason = sandbox.check(image)
+    if not ok:
+        print(f"ERROR: sandbox unavailable ({reason}); KLEE was not run.", file=sys.stderr)
+        return 2
+    tools = {"image": image, "klee": sandbox.tool_version(image, ["klee", "--version"]),
+             "clang": sandbox.tool_version(image, ["clang", "--version"])}
+    klee_root = os.path.join(config.formal_run_dir(run_id), "klee")
+    if os.path.exists(klee_root):
+        if not a.replace:
+            sys.exit(f"ERROR: KLEE already ran for formal run {run_id} ({klee_root}). "
+                     f"Use --replace to run it again.")
+        shutil.rmtree(klee_root)
+        reset(a.db, run_id)
+    os.makedirs(klee_root)
+    print(f"KLEE on {len(progs)} programs of formal run {run_id} ({config.KLEE_MAX_TIME_SECONDS} s each)")
+
+    with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
+        results = list(ex.map(lambda p: analyse_program(run_id, *p), progs))
+    store(a.db, run_id, results)
+
+    counts = {}
+    for r in results:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    sandbox_errors = sum(r["sandbox_errors"] for r in results)
+    manifest = {"run_id": run_id, "step": "klee", "started_at": started.isoformat(),
+                "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit,
+                "programs": len(progs), "tools": tools, "status_counts": counts,
+                "sandbox_errors": sandbox_errors,
+                "config": {"KLEE_MAX_TIME_SECONDS": config.KLEE_MAX_TIME_SECONDS,
+                           "KLEE_SYM_ARGS": config.KLEE_SYM_ARGS,
+                           "KLEE_SYM_STDIN_BYTES": config.KLEE_SYM_STDIN_BYTES,
+                           "KLEE_SYM_BUFFER_BYTES": config.KLEE_SYM_BUFFER_BYTES,
+                           "script_main": run_script(True), "script_function": run_script(False)}}
+    with open(os.path.join(klee_root, "manifest.json"), "w") as f:
+        json.dump(manifest, f, indent=2)
+    print("KLEE status: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    if sandbox_errors:
+        print(f"ERROR: the sandbox failed {sandbox_errors} time(s); stored as TOOL_ERROR.", file=sys.stderr)
+        return 1
+    return 0
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Run KLEE symbolic execution on C programs")
-    parser.add_argument("--limit", type=int, default=None, help="Limit number of programs to analyze")
-    args = parser.parse_args()
-    run(limit=args.limit)
+    sys.exit(main())

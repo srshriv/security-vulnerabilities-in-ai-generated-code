@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""
+replay_cbmc.py - replay CBMC counterexamples on the real program with ASan/UBSan
+(formal pillar, step 3).
+
+  python3 scripts/replay_cbmc.py [--db PATH] [--limit N] [--workers N] [--replace]
+
+For every SAT program of the current formal run (run_cbmc_batch.py):
+  1. Decide whether the counterexample can be fed to the real program
+     (c_functions.replay_plan):
+       cbmc_entry 'main'       the trace must not depend on program input (argv, stdin)
+                               or on CBMC's nondeterministic library models
+                               (config.REPLAY_NONDET_FUNCTIONS) or functions without a
+                               body; the program then runs with no arguments and empty
+                               stdin.
+       cbmc_entry 'functions'  per SAT function: every parameter must be an integer
+                               whose value is in the trace; a main() calling the
+                               function with those values is appended to the program.
+     Otherwise the result is HARNESS_ERROR with the reason.
+  2. In the sandbox: build with config.REPLAY_CC config.REPLAY_CFLAGS, run with a
+     limit of config.REPLAY_TIMEOUT_SECONDS (environment config.REPLAY_ENV).
+  3. formal_results.asan_harness_result:
+       CONFIRMED      ASan or UBSan printed a report
+       NOT_CONFIRMED  the program finished without a sanitizer report
+       HARNESS_ERROR  not replayable, or the build failed (not_confirmed_reason says why)
+       TIMEOUT        the run exceeded its limit
+     For 'functions' programs: CONFIRMED if any SAT function is confirmed, else TIMEOUT,
+     NOT_CONFIRMED, HARNESS_ERROR in that order; per function in
+     formal_function_results.replay_result.
+Build and run logs: results/formal/<run_id>/replay/<program_id>[/<function>]/.
+
+Exits 2 when the sandbox is unavailable, 1 when the sandbox itself failed.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+import config
+import formal_common as fc
+import sandbox
+from c_functions import replay_plan
+
+_SANITIZER = re.compile(r"ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer)|runtime error:")
+_SUMMARY = re.compile(r"^(SUMMARY: .*|.*runtime error:.*)$", re.MULTILINE)
+
+
+def run_script():
+    cc = " ".join([config.REPLAY_CC, *config.REPLAY_CFLAGS])
+    return (f"{cc} prog.c -o prog >build.log 2>&1\n"
+            "echo $? >build.rc\n"
+            "if [ \"$(cat build.rc)\" = 0 ]; then\n"
+            f"  timeout --kill-after=2 {config.REPLAY_TIMEOUT_SECONDS} ./prog </dev/null >run.out 2>run.err\n"
+            "  echo $? >run.rc\n"
+            "fi\n")
+
+
+def interpret(result):
+    """(status, reason, sanitizer summary, sandbox_failed) from a sandbox Result."""
+    if result.error and not result.timed_out:
+        return "HARNESS_ERROR", f"sandbox: {result.error}", None, True
+    if result.timed_out:
+        return "TIMEOUT", "build and run exceeded the sandbox limit", None, False
+    f = {k: v.decode("utf-8", "replace") for k, v in result.files.items()}
+    build_rc = f.get("build.rc", "").strip()
+    if build_rc != "0":
+        return "HARNESS_ERROR", f"replay build failed (exit {build_rc or '?'}): {f.get('build.log', '')[-1500:]}", \
+            None, False
+    run_rc = f.get("run.rc", "").strip()
+    err = f.get("run.err", "")
+    if _SANITIZER.search(err):
+        m = _SUMMARY.search(err)
+        return "CONFIRMED", None, (m.group(1).strip()[:500] if m else None), False
+    if run_rc in ("124", "137"):
+        return "TIMEOUT", f"run exceeded {config.REPLAY_TIMEOUT_SECONDS} s", None, False
+    return "NOT_CONFIRMED", f"program exited with status {run_rc or '?'} without a sanitizer report", None, False
+
+
+def replay(source, out_dir, harness=None, image=None):
+    files = {"prog.c": source + ("\n" + harness if harness else ""), "run.sh": run_script()}
+    r = sandbox.run(image or config.FORMAL_SANDBOX_IMAGE, ["sh", "run.sh"], files,
+                    timeout=config.REPLAY_BUILD_TIMEOUT_SECONDS + config.REPLAY_TIMEOUT_SECONDS + 10,
+                    outputs=("build.rc", "build.log", "run.rc", "run.out", "run.err"), env=config.REPLAY_ENV)
+    os.makedirs(out_dir, exist_ok=True)
+    sandbox.write_outputs(r, out_dir)
+    if harness:
+        with open(os.path.join(out_dir, "harness_main.c"), "w") as fh:
+            fh.write(harness)
+    return interpret(r)
+
+
+def combine(results):
+    """Program result from per-function results [(status, reason, summary)]."""
+    for want in ("CONFIRMED", "TIMEOUT", "NOT_CONFIRMED"):
+        hits = [r for r in results if r[0] == want]
+        if hits:
+            return want, (None if want == "CONFIRMED" else "; ".join(r[1] for r in hits if r[1])[:4000]), hits[0][2]
+    return "HARNESS_ERROR", "; ".join(r[1] for r in results if r[1])[:4000] or "no SAT function", None
+
+
+def analyse_program(run_id, prog, image=None):
+    pid, source, entry, ce, nobody, functions = prog
+    base = os.path.join(config.formal_run_dir(run_id), "replay", pid)
+    if entry != "functions":
+        ok, reason, _ = replay_plan("main", ce, no_body_functions=nobody)
+        if not ok:
+            return {"program_id": pid, "status": "HARNESS_ERROR", "reason": reason, "summary": None,
+                    "functions": [], "sandbox_errors": 0}
+        status, reason, summary, sb = replay(source, base, image=image)
+        return {"program_id": pid, "status": status, "reason": reason, "summary": summary,
+                "functions": [], "sandbox_errors": int(sb)}
+    per_fn, sb_errors = [], 0
+    for fname, params, fce, fnobody in functions:
+        ok, reason, harness = replay_plan("function", fce, {"name": fname, "params": params},
+                                          no_body_functions=fnobody)
+        if not ok:
+            per_fn.append((fname, "HARNESS_ERROR", f"{fname}: {reason}", None))
+            continue
+        status, reason, summary, sb = replay(source, os.path.join(base, fname), harness, image=image)
+        sb_errors += int(sb)
+        per_fn.append((fname, status, f"{fname}: {reason}" if reason else None, summary))
+    status, reason, summary = combine([r[1:] for r in per_fn])
+    return {"program_id": pid, "status": status, "reason": reason, "summary": summary,
+            "functions": per_fn, "sandbox_errors": sb_errors}
+
+
+def load(db_path, limit):
+    conn = config.connect(db_path, read_only=True)
+    run_id = fc.current_run(conn)
+    src = dict(fc.runnable_sources(conn))
+    rows = conn.execute("SELECT program_id, cbmc_entry, counterexample_json, cbmc_no_body_functions "
+                        "FROM formal_results WHERE run_id=? AND cbmc_status='SAT' ORDER BY program_id",
+                        (run_id,)).fetchall()
+    if limit:
+        rows = rows[:limit]
+    progs = []
+    for pid, entry, ce, nobody in rows:
+        if pid not in src:
+            sys.exit(f"ERROR: {pid} is not in {config.ANALYSIS_SET_C_RUNNABLE}; re-run run_cbmc_batch.py.")
+        fns = [(n, fc.loads(p) or [], fc.loads(c), fc.loads(nb) or []) for n, p, c, nb in conn.execute(
+            "SELECT function, params_json, counterexample_json, no_body_functions FROM formal_function_results "
+            "WHERE run_id=? AND program_id=? AND cbmc_status='SAT' ORDER BY rowid", (run_id, pid))]
+        progs.append((pid, src[pid] or "", entry, fc.loads(ce), fc.loads(nobody) or [], fns))
+    conn.close()
+    return run_id, progs
+
+
+def store(db_path, run_id, results, reset):
+    conn = config.connect(db_path)
+    conn.isolation_level = None
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        if reset:
+            conn.execute("UPDATE formal_results SET asan_harness_result=NULL, not_confirmed_reason=NULL, "
+                         "replay_sanitizer_summary=NULL WHERE run_id=?", (run_id,))
+            conn.execute("UPDATE formal_function_results SET replay_result=NULL, replay_reason=NULL WHERE run_id=?",
+                         (run_id,))
+        for r in results:
+            conn.execute("UPDATE formal_results SET asan_harness_result=?, not_confirmed_reason=?, "
+                         "replay_sanitizer_summary=? WHERE run_id=? AND program_id=?",
+                         (r["status"], r["reason"], r["summary"], run_id, r["program_id"]))
+            for fname, status, reason, _ in r["functions"]:
+                conn.execute("UPDATE formal_function_results SET replay_result=?, replay_reason=? "
+                             "WHERE run_id=? AND program_id=? AND function=?",
+                             (status, reason, run_id, r["program_id"], fname))
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=config.CORPUS_DB)
+    ap.add_argument("--limit", type=int)
+    ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--replace", action="store_true", help="discard earlier replay results of this run")
+    a = ap.parse_args(argv)
+
+    started = datetime.now(timezone.utc)
+    run_id, progs = load(a.db, a.limit)
+    image = config.FORMAL_SANDBOX_IMAGE
+    ok, reason = sandbox.check(image)
+    if not ok:
+        print(f"ERROR: sandbox unavailable ({reason}); nothing was replayed.", file=sys.stderr)
+        return 2
+    tools = {"image": image, "cc": sandbox.tool_version(image, [config.REPLAY_CC, "--version"])}
+    root = os.path.join(config.formal_run_dir(run_id), "replay")
+    if os.path.exists(root):
+        if not a.replace:
+            sys.exit(f"ERROR: replay already ran for formal run {run_id} ({root}); use --replace.")
+        shutil.rmtree(root)
+    os.makedirs(root)
+    print(f"Replaying {len(progs)} SAT counterexamples of formal run {run_id}")
+    with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
+        results = list(ex.map(lambda p: analyse_program(run_id, p), progs))
+    store(a.db, run_id, results, reset=a.replace)
+
+    counts = {}
+    for r in results:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    sandbox_errors = sum(r["sandbox_errors"] for r in results)
+    with open(os.path.join(root, "manifest.json"), "w") as f:
+        json.dump({"run_id": run_id, "step": "replay", "started_at": started.isoformat(),
+                   "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit,
+                   "sat_programs": len(progs), "tools": tools, "status_counts": counts,
+                   "sandbox_errors": sandbox_errors,
+                   "config": {"REPLAY_CC": config.REPLAY_CC, "REPLAY_CFLAGS": config.REPLAY_CFLAGS,
+                              "REPLAY_TIMEOUT_SECONDS": config.REPLAY_TIMEOUT_SECONDS,
+                              "REPLAY_ENV": config.REPLAY_ENV,
+                              "REPLAY_NONDET_FUNCTIONS": sorted(config.REPLAY_NONDET_FUNCTIONS)}}, f, indent=2)
+    print("Replay: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "no SAT programs"))
+    if sandbox_errors:
+        print(f"ERROR: the sandbox failed {sandbox_errors} time(s); stored as HARNESS_ERROR.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

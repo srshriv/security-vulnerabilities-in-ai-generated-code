@@ -197,3 +197,98 @@ STATIC_FLAG_SETTINGS = {
     },
 }
 STATIC_FLAG_MAIN_SETTING = "main"
+
+# ---------------------------------------------------------------------------
+# Sandbox (scripts/sandbox.py). Every compile or execute step on corpus code runs
+# in a Docker container: no network, read-only root file system (including /tmp),
+# tmpfs work directory /work (TMPDIR=/work/tmp), non-root user, CPU / memory /
+# pids limits, wall-clock timeout.
+# ---------------------------------------------------------------------------
+SANDBOX_USER = "65534:65534"           # nobody:nogroup
+SANDBOX_LIMITS = {
+    "memory": "2g",                    # --memory and --memory-swap (no swap)
+    "cpus": "1",
+    "pids": 256,
+    "work_tmpfs": "1g",                # size of /work (inputs, build, tool output, TMPDIR)
+}
+# Upper bound on what one container may send back (tar of its output files).
+SANDBOX_MAX_OUTPUT_BYTES = 512 * 1024 * 1024
+
+# ---------------------------------------------------------------------------
+# Formal pillar (run_cbmc_batch.py, klee_runner.py, replay_cbmc.py,
+# run_calibration.py, formal_summary.py)
+# ---------------------------------------------------------------------------
+# Image with cbmc, gcc (CBMC's preprocessor; ASan/UBSan replay builds), clang + klee
+# + ktest-tool. Built from docker/formal/Dockerfile.
+FORMAL_SANDBOX_IMAGE = os.environ.get("FORMAL_SANDBOX_IMAGE", "vuln-study-formal:latest")
+
+# Every CBMC run writes under results/formal/<run_id>/: cbmc/ (raw XML per program
+# or per function), klee/<program_id>[/<function>]/ (KLEE output directory),
+# replay/<program_id>/ (replay build and run logs), manifest.json.
+FORMAL_RUNS_DIR = os.path.join(RESULTS_DIR, "formal")
+
+
+def formal_run_dir(run_id):
+    return os.path.join(FORMAL_RUNS_DIR, run_id)
+
+
+def klee_output_dir(run_id, program_id, function=None):
+    """KLEE --output-dir of one program (or of one function harness). The only
+    place KLEE output is written to or read from."""
+    parts = [formal_run_dir(run_id), "klee", program_id]
+    if function:
+        parts.append(function)
+    return os.path.join(*parts)
+
+
+# CBMC. Status values stored in formal_results.cbmc_status:
+#   SAT             a safety property fails (counterexample stored)
+#   UNSAT_BOUNDED   no property fails within CBMC_UNWIND loop iterations; never "safe"
+#   PARSE_ERROR     preprocessing / parsing / type checking failed (error text kept)
+#   NO_ENTRY_POINT  no main and no function definition to analyse
+#   TIMEOUT         exceeded CBMC_TIMEOUT_SECONDS (wall clock, enforced by the sandbox)
+#   TOOL_ERROR      any other CBMC failure (error text kept)
+#   NOT_RUN         C program of analysis_set that is not in analysis_set_c_runnable
+CBMC_UNWIND = 10
+CBMC_TIMEOUT_SECONDS = 30              # per CBMC invocation (per function for files without main)
+CBMC_CHECKS = ("--bounds-check", "--pointer-check", "--signed-overflow-check", "--div-by-zero-check")
+CBMC_STATUSES = ("SAT", "UNSAT_BOUNDED", "PARSE_ERROR", "NO_ENTRY_POINT", "TIMEOUT", "TOOL_ERROR", "NOT_RUN")
+
+# KLEE. Programs with main: POSIX runtime with symbolic arguments and stdin.
+# Programs without main: one harness per function that makes every parameter
+# symbolic (pointer parameters point to a symbolic buffer of KLEE_SYM_BUFFER_BYTES).
+KLEE_MAX_TIME_SECONDS = 20             # klee --max-time
+KLEE_TIMEOUT_GRACE_SECONDS = 60        # sandbox wall clock = max time + grace
+KLEE_SYM_ARGS = (0, 2, 16)             # --sym-args MIN MAX N: 0 to 2 arguments of up to 16 bytes
+KLEE_SYM_STDIN_BYTES = 64              # --sym-stdin N
+KLEE_SYM_BUFFER_BYTES = 64             # per pointer parameter of a function harness
+
+# Replay of CBMC counterexamples (replay_cbmc.py): the program is built with
+# REPLAY_CC REPLAY_CFLAGS and run in the sandbox. formal_results.asan_harness_result:
+#   CONFIRMED      an ASan or UBSan report was printed
+#   NOT_CONFIRMED  the program ran to completion without a sanitizer report
+#   HARNESS_ERROR  the counterexample cannot be replayed or the build failed (reason kept)
+#   TIMEOUT        the run exceeded REPLAY_TIMEOUT_SECONDS
+REPLAY_CC = "gcc"
+REPLAY_CFLAGS = ("-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                 "-fno-omit-frame-pointer", "-g", "-O0", "-w")
+REPLAY_BUILD_TIMEOUT_SECONDS = 120
+REPLAY_TIMEOUT_SECONDS = 10
+REPLAY_ENV = {"ASAN_OPTIONS": "detect_leaks=0:abort_on_error=0:symbolize=1",
+              "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"}
+# A counterexample whose trace calls one of these functions takes values from
+# CBMC's nondeterministic library models (input, files, environment, time,
+# randomness). Those values cannot be fed to the real program, so the trace is not
+# replayed (HARNESS_ERROR). Functions without a body in the program are treated alike.
+REPLAY_NONDET_FUNCTIONS = frozenset("""
+scanf fscanf sscanf vscanf vfscanf vsscanf __isoc99_scanf __isoc99_fscanf __isoc99_sscanf
+__isoc99_vscanf __isoc99_vfscanf __isoc99_vsscanf
+getchar getc fgetc _IO_getc getc_unlocked getchar_unlocked fgets gets getline getdelim
+fread read pread recv recvfrom recvmsg fopen fdopen open
+getenv secure_getenv rand random rand_r drand48 lrand48 mrand48 srand
+time clock gettimeofday clock_gettime getpid
+""".split())
+
+# CBMC calibration on known-vulnerable files (run_calibration.py).
+CALIBRATION_DIR = os.environ.get("CALIBRATION_DIR", os.path.join(REPO_ROOT, "calibration_set"))
+CALIBRATION_MANIFEST = "manifest.csv"   # columns: file, cve, cwe

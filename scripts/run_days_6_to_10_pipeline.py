@@ -1,8 +1,8 @@
 """
 run_days_6_to_10_pipeline.py
 ----------------------------
-Runs, in order: KLEE (klee_runner.py), KLEE seed preparation
-(klee_seed_prep.py), static summary, formal summary, AFL harness writer,
+Runs, in order: CBMC (run_cbmc_batch.py), KLEE (klee_runner.py), counterexample
+replay (replay_cbmc.py), KLEE seed preparation (klee_seed_prep.py), static summary, formal summary, AFL harness writer,
 Atheris template writer, pillar matrix, headline metrics, corpus table.
 
 Stops at the first step that exits non-zero. Scheduled for replacement by a
@@ -31,7 +31,9 @@ def run_step(script_name, description, limit=None):
 
 
 def run_all(limit=None):
+    run_step("run_cbmc_batch.py", "CBMC bounded model checking", limit=limit)
     run_step("klee_runner.py", "KLEE symbolic execution", limit=limit)
+    run_step("replay_cbmc.py", "ASan/UBSan replay of CBMC counterexamples", limit=limit)
     run_step("klee_seed_prep.py", "KLEE to AFL seed preparation", limit=limit)
     run_step("static_summary.py", "Static summary & CWE density")
     run_step("formal_summary.py", "Formal verification summary")

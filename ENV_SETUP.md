@@ -36,38 +36,47 @@ pip install bandit semgrep flawfinder
 | gcc | 13.3.0 | ✅ Linux | `apt install gcc` |
 | ESLint | 6.4.0 | ✅ | `npm install -g eslint eslint-plugin-security` |
 | CodeQL | 2.26.1 | ✅ Linux | CodeQL CLI bundle; put `codeql` on PATH or set `CODEQL` |
-| cbmc | 5.95.1 | ✅ Linux | `apt install cbmc` |
+| cbmc | 5.95.1 | in sandbox image | `docker/formal/Dockerfile` |
 | afl-clang-fast | 17.0.6 | ✅ Linux | `apt install afl++` |
 | bandit | — | ⚠️ Missing | `pip install bandit` |
 | semgrep | — | ⚠️ Missing | `pip install semgrep` |
 | flawfinder | — | ⚠️ Missing | `pip install flawfinder` |
-| klee | — | ⚠️ Missing | Build from source |
+| klee | 3.1 | in sandbox image | `docker/formal/Dockerfile` (base `klee/klee:3.1`) |
 
 ---
 
-## 3. CBMC Usage
+## 3. Formal pillar (CBMC, KLEE, ASan/UBSan replay)
+
+Corpus code is compiled and run only inside the Docker sandbox (`scripts/sandbox.py`:
+no network, read-only root, tmpfs `/work`, non-root user, CPU/memory/pids limits,
+wall-clock timeout). CBMC, KLEE, clang and gcc run inside the image
+`config.FORMAL_SANDBOX_IMAGE` (default `vuln-study-formal:latest`; override with the
+`FORMAL_SANDBOX_IMAGE` environment variable), not on the host.
 
 ```bash
-# Calibration run (unwind 10, timeout 30s)
-cbmc calibration_set/CWE-121_example.c \
-    --unwind 10 --timeout 30 --xml-ui \
-    --bounds-check --signed-overflow-check \
-    --pointer-check --div-by-zero-check --nil-pointer-check \
-    > results/cbmc_out/prog_000001.xml 2>&1
+# Build the sandbox image once (needs Docker and network access)
+docker build -t vuln-study-formal:latest docker/formal
 
-# Parse results
-python scripts/parse_cbmc_xml.py
-
-# Generate ASAN harnesses from SAT counterexamples
-python scripts/generate_asan_harness.py
-
-# Compile and run harness
-gcc -fsanitize=address,undefined -g -O0 \
-    -o results/asan_harnesses/prog_000001/harness \
-    results/asan_harnesses/prog_000001/harness.c \
-    <source_file.c>
-./results/asan_harnesses/prog_000001/harness
+# 1. CBMC on analysis_set_c_runnable -> formal_results (new run_id each time)
+python3 scripts/run_cbmc_batch.py
+# 2. KLEE on the same run (symbolic argv/stdin; per-function harness when there is no main)
+python3 scripts/klee_runner.py
+# 3. Replay SAT counterexamples with ASan/UBSan -> formal_results.asan_harness_result
+python3 scripts/replay_cbmc.py
+# 4. AFL++ seeds from KLEE test cases (seed_type klee/default)
+python3 scripts/klee_seed_prep.py
+# 5. Counts per status
+python3 scripts/formal_summary.py
+# Calibration on calibration_set/ (prints "NOT RUN: add files" while it is empty)
+python3 scripts/run_calibration.py
 ```
+
+CBMC runs as `cbmc prog.c --xml-ui --trace --unwind 10 --unwinding-assertions
+--bounds-check --pointer-check --signed-overflow-check --div-by-zero-check`
+(settings in `scripts/config.py`); the time limit is enforced by the sandbox, not a
+CBMC flag. Status values: `SAT`, `UNSAT_BOUNDED` (no violation within the bound; not
+a proof of safety), `PARSE_ERROR`, `NO_ENTRY_POINT`, `TIMEOUT`, `TOOL_ERROR`, `NOT_RUN`.
+Raw output: `results/formal/<run_id>/`.
 
 ---
 
@@ -145,8 +154,8 @@ The database is at: `security-vulnerabilities-in-ai-generated-code/corpus.db`
 - [x] `bandit_cwe_corrections.json` (73 rules)
 - [x] `final_corpus` view in DB (2,459 rows)
 - [ ] `scripts/run_static.py` on the real database (replaces the ingest_* scripts)
-- [x] `parse_cbmc_xml.py` (fixed)
-- [x] `generate_asan_harness.py` (Jinja2, --dry-run)
+- [ ] Formal sandbox image built (`docker build -t vuln-study-formal:latest docker/formal`) and `pytest tests/test_formal.py` passing without skips (Linux)
+- [ ] `run_cbmc_batch.py`, `klee_runner.py`, `replay_cbmc.py` on the real database (Linux)
 - [ ] `scripts/migrate.py` (de-duplicate, unique indexes, new columns) on the real database
 - [ ] `attrib.py finalize` -> `final_labels`, then `scripts/build_analysis_set.py` (views `analysis_set`, `analysis_set_c_runnable`)
 - [x] `rater_tool.py` (--rater flag, cross-rater agreement table)

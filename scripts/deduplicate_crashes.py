@@ -99,19 +99,8 @@ def deduplicate_all_crashes(limit=None):
             except Exception:
                 pass
                 
-        # Also check if KLEE direct crash was recorded
-        klee_dir = os.path.join(RESULTS_DIR, 'klee_out', pid)
-        if os.path.exists(klee_dir):
-            err_files = glob.glob(os.path.join(klee_dir, "*.err"))
-            for ef in err_files:
-                sig_hash = hashlib.sha256(os.path.basename(ef).encode('utf-8')).hexdigest()[:16]
-                hashes.add(sig_hash)
-                if ".ptr.err" in ef:
-                    cwe_counts["CWE-476"] = cwe_counts.get("CWE-476", 0) + 1
-                elif ".assert.err" in ef:
-                    cwe_counts["CWE-617"] = cwe_counts.get("CWE-617", 0) + 1
-                elif ".overflow.err" in ef:
-                    cwe_counts["CWE-190"] = cwe_counts.get("CWE-190", 0) + 1
+        # KLEE errors are not dynamic crashes: they stay in formal_results.klee_error
+        # (klee_runner.py), apart from the fuzzing results.
 
         if hashes:
             top_cwe = sorted(cwe_counts.items(), key=lambda x: x[1], reverse=True)[0][0] if cwe_counts else "CWE-119"

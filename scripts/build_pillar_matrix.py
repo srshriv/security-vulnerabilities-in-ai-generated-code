@@ -6,9 +6,10 @@ Reconstructs the Three-Pillar Matrix (Static, Formal, Dynamic) across all analyz
    - analysis_set (view built by build_analysis_set.py)
    - static_results, through static_flag.flagged_programs (main setting of
      config.STATIC_FLAG_SETTINGS)
-   - formal_results (CBMC SAT, KLEE)
+   - formal_results (CBMC status; KLEE errors kept in their own column)
    - dynamic_results (AFL crash, scripted Python execution)
 2. Classifies each program into one of 8 mutually exclusive cells:
+   (Formal=1 means formal_results.cbmc_status = 'SAT'; KLEE errors do not count)
    - ALL_THREE        (Static=1, Formal=1, Dynamic=1)
    - STATIC_FORMAL    (Static=1, Formal=1, Dynamic=0)
    - STATIC_DYNAMIC   (Static=1, Formal=0, Dynamic=1)
@@ -48,14 +49,14 @@ def build_matrix():
     query = """
     SELECT 
         f.program_id, f.model, f.language,
-        COALESCE(fr.sat_flag, 0) as cbmc_sat,
+        fr.cbmc_status as cbmc_status,
+        fr.klee_error as klee_error,
         COALESCE(d.dynamic_flagged, 0) as dynamic_flagged,
         d.dynamic_cwe as dynamic_cwe,
         d.edge_coverage_pct as edge_coverage_pct
 
     FROM analysis_set f
-    LEFT JOIN (SELECT program_id, MAX(CASE WHEN cbmc_result = 'SAT' OR klee_direct_crash = 1 THEN 1 ELSE 0 END) as sat_flag FROM formal_results GROUP BY program_id) fr 
-        ON f.program_id = fr.program_id
+    LEFT JOIN formal_results fr ON f.program_id = fr.program_id
     LEFT JOIN (
         SELECT 
             program_id,
@@ -78,8 +79,12 @@ def build_matrix():
     classification_counts = {}
     
     for row in rows:
-        pid, model, lang, f_sat, d, dyn_cwe, edge = row
+        pid, model, lang, cbmc_status, klee_error, d, dyn_cwe, edge = row
         s = 1 if pid in flagged else 0
+        # Formal flag = CBMC SAT only (FIX_PLAN 4.12). KLEE errors are stored in
+        # klee_error and do not set it. cbmc_sat: 1 SAT, 0 UNSAT_BOUNDED, NULL otherwise.
+        f_sat = 1 if cbmc_status == 'SAT' else 0
+        cbmc_sat = {'SAT': 1, 'UNSAT_BOUNDED': 0}.get(cbmc_status)
         
         # Determine 8 Venn / UpSet cell labels
         if s and f_sat and d:
@@ -116,15 +121,16 @@ def build_matrix():
         
         cur.execute("""
             INSERT INTO pillar_matrix
-            (program_id, model, language, static_flagged, cbmc_sat, asan_confirmed, afl_crashed, dynamic_cwe, edge_coverage_pct, classification, cell_label)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (program_id, model, language, static_flagged, cbmc_sat, cbmc_status, klee_error, asan_confirmed, afl_crashed, dynamic_cwe, edge_coverage_pct, classification, cell_label)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(program_id) DO UPDATE SET
                 model = excluded.model, language = excluded.language,
                 static_flagged = excluded.static_flagged, cbmc_sat = excluded.cbmc_sat,
+                cbmc_status = excluded.cbmc_status, klee_error = excluded.klee_error,
                 asan_confirmed = excluded.asan_confirmed, afl_crashed = excluded.afl_crashed,
                 dynamic_cwe = excluded.dynamic_cwe, edge_coverage_pct = excluded.edge_coverage_pct,
                 classification = excluded.classification, cell_label = excluded.cell_label
-        """, (pid, model, lang, s, f_sat, d, d, dyn_cwe, edge, classification, cell))
+        """, (pid, model, lang, s, cbmc_sat, cbmc_status, klee_error, d, d, dyn_cwe, edge, classification, cell))
         
     conn.commit()
     
@@ -132,7 +138,7 @@ def build_matrix():
     csv_matrix_path = results_path("pillar_matrix.csv")
     
     cur.execute("""
-    SELECT program_id, model, language, static_flagged, cbmc_sat, afl_crashed, dynamic_cwe, edge_coverage_pct, classification, cell_label
+    SELECT program_id, model, language, static_flagged, cbmc_status, klee_error, afl_crashed, dynamic_cwe, edge_coverage_pct, classification, cell_label
     FROM pillar_matrix
     ORDER BY program_id ASC
     """)
@@ -140,7 +146,7 @@ def build_matrix():
     
     with open(csv_matrix_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["Program_ID", "Attributed_Tool", "Language", "Static_Flagged", "CBMC_SAT", "Dynamic_Crashed", "Dynamic_CWE", "Edge_Coverage_Pct", "Classification", "Cell_Label"])
+        writer.writerow(["Program_ID", "Attributed_Tool", "Language", "Static_Flagged", "CBMC_Status", "KLEE_Error", "Dynamic_Crashed", "Dynamic_CWE", "Edge_Coverage_Pct", "Classification", "Cell_Label"])
         writer.writerows(matrix_export_rows)
 
     print(f"Pillar Matrix CSV saved to: {csv_matrix_path}")

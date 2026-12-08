@@ -27,7 +27,6 @@ EXPECTED_OUTPUTS = [
     ('python_injection_rate.csv', 'Python Injection Rate by Sink'),
     ('overconfidence_results.csv', 'Overconfidence Proxy Metrics Table'),
     ('overconfidence_by_model.csv', 'Overconfidence by Three-Pillar Cell'),
-    ('klee_benefit.csv', 'KLEE vs Random Seed Benefit on Inconclusive'),
     ('pillar_matrix.csv', 'Three-Pillar 8-Cell Central Matrix CSV'),
     ('per_model_table.csv', 'Per-Model Headline Comparison Table'),
     ('kappa_report.csv', 'Comprehensive 4-Score Kappa Final Report'),

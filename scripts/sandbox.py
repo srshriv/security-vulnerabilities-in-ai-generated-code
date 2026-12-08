@@ -1,0 +1,216 @@
+"""
+sandbox.py - run one command on corpus code inside a Docker container.
+
+Corpus code is untrusted. Every step that compiles or executes it goes through
+run(); nothing here falls back to running on the host. The container has
+
+  * no network (--network none)
+  * a read-only root file system (--read-only)
+  * a tmpfs work directory /work (inputs are unpacked to /work/in); TMPDIR=/work/tmp.
+    /tmp stays read-only (the KLEE base image keeps its LLVM build there).
+  * a non-root user (config.SANDBOX_USER), no capabilities, no-new-privileges
+  * CPU, memory (no swap) and pids limits (config.SANDBOX_LIMITS)
+  * a wall-clock timeout: the command runs under coreutils `timeout`; the
+    container is killed if it outlives that by a margin.
+
+Input files go in as a tar stream on the container's stdin; requested output files
+come back as a tar stream on its stdout. No host directory is mounted.
+
+When Docker or the image is not available, require() exits non-zero.
+"""
+import io
+import os
+import posixpath
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import uuid
+from dataclasses import dataclass, field
+
+import config
+
+# Extra wall-clock time, beyond the command's own timeout, for container start,
+# unpacking inputs and packing outputs. Past it the container is killed.
+CONTAINER_MARGIN_SECONDS = 60
+
+_SCRIPT = r"""
+set -u
+mkdir /work/in /work/tmp || exit 90
+tar -xf - -C /work/in || exit 91
+cd /work/in
+s=$(date +%s)
+timeout --kill-after=5 "$SB_TIMEOUT" "$@" <"$SB_STDIN" >/work/.sb_stdout 2>/work/.sb_stderr
+echo $? >/work/.sb_rc
+echo $(( $(date +%s) - s )) >/work/.sb_elapsed
+set --
+for p in $SB_OUTPUTS; do [ -e "/work/in/$p" ] && set -- "$@" "in/$p"; done
+exec tar -cf - -C /work .sb_stdout .sb_stderr .sb_rc .sb_elapsed "$@"
+"""
+
+
+@dataclass
+class Result:
+    returncode: int | None          # exit status of the command (None if it never finished)
+    stdout: str
+    stderr: str
+    timed_out: bool                 # the command exceeded its timeout
+    elapsed: float                  # seconds, host clock, whole container
+    files: dict = field(default_factory=dict)   # output path (relative to /work/in) -> bytes
+    error: str | None = None        # sandbox failure (not a failure of the command)
+
+
+def check(image):
+    """(True, None) when Docker runs and the image is present, else (False, reason)."""
+    docker = shutil.which("docker")
+    if docker is None:
+        return False, "docker not found on PATH"
+    try:
+        r = subprocess.run([docker, "info", "--format", "{{.ServerVersion}}"],
+                           capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        return False, "'docker info' did not answer within 30 s"
+    if r.returncode != 0:
+        return False, f"Docker daemon not reachable: {(r.stderr or r.stdout).strip()[-500:]}"
+    r = subprocess.run([docker, "image", "inspect", image], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        return False, (f"image {image} not found; build it with "
+                       f"'docker build -t {image} docker/formal'")
+    return True, None
+
+
+def require(image):
+    ok, reason = check(image)
+    if not ok:
+        sys.exit(f"ERROR: sandbox unavailable ({reason}). Corpus code is never compiled or run "
+                 f"outside the sandbox; nothing was run.")
+
+
+def _safe_rel(path):
+    norm = posixpath.normpath(path)
+    if (not path or path.startswith("/") or norm.startswith("..") or norm == "."
+            or any(c.isspace() for c in path)):
+        raise ValueError(f"unsafe sandbox path: {path!r}")
+    return norm
+
+
+def _input_tar(files, executables=()):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.PAX_FORMAT) as tar:
+        for name, data in sorted(files.items()):
+            name = _safe_rel(name)
+            if isinstance(data, str):
+                data = data.encode("utf-8")
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o755 if name in executables else 0o644
+            info.mtime = 0
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def docker_command(image, name, timeout, outputs=(), stdin_name=None, env=None, argv=()):
+    lim = config.SANDBOX_LIMITS
+    cmd = [shutil.which("docker") or "docker", "run", "--rm", "-i", "--name", name,
+           "--network", "none",
+           "--read-only",
+           "--tmpfs", f"/work:rw,exec,nosuid,nodev,size={lim['work_tmpfs']},mode=1777",
+           "--user", config.SANDBOX_USER,
+           "--cap-drop", "ALL",
+           "--security-opt", "no-new-privileges",
+           "--pids-limit", str(lim["pids"]),
+           "--memory", lim["memory"], "--memory-swap", lim["memory"],
+           "--cpus", str(lim["cpus"]),
+           "--ulimit", "core=0",
+           "--workdir", "/work",
+           "-e", "HOME=/work", "-e", "TMPDIR=/work/tmp",
+           "-e", f"SB_TIMEOUT={int(timeout)}",
+           "-e", f"SB_STDIN={_safe_rel(stdin_name) if stdin_name else '/dev/null'}",
+           "-e", "SB_OUTPUTS=" + " ".join(_safe_rel(o) for o in outputs)]
+    for k, v in sorted((env or {}).items()):
+        cmd += ["-e", f"{k}={v}"]
+    cmd += ["--entrypoint", "/bin/sh", image, "-c", _SCRIPT, "sandbox"] + list(argv)
+    return cmd
+
+
+def run(image, argv, files, timeout, outputs=(), stdin_name=None, env=None, executables=()):
+    """Run argv in /work/in of a fresh container holding `files` ({relative path: bytes|str}).
+
+    outputs: relative paths (files or directories) to copy back after the command.
+    Returns a Result. Never raises for a failing command; Result.error is set when
+    the sandbox itself failed (Docker error, unreadable output).
+    """
+    name = f"sandbox-{uuid.uuid4().hex[:16]}"
+    cmd = docker_command(image, name, timeout, outputs, stdin_name, env, argv)
+    data = _input_tar(files, executables)
+    start = time.monotonic()
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        out, err = proc.communicate(data, timeout=timeout + CONTAINER_MARGIN_SECONDS)
+    except subprocess.TimeoutExpired:
+        subprocess.run([cmd[0], "kill", name], capture_output=True, timeout=60)
+        proc.kill()
+        proc.communicate()
+        return Result(None, "", "", True, time.monotonic() - start,
+                      error=f"container exceeded {timeout + CONTAINER_MARGIN_SECONDS} s and was killed")
+    elapsed = time.monotonic() - start
+    docker_err = err.decode("utf-8", "replace").strip()
+    if len(out) > config.SANDBOX_MAX_OUTPUT_BYTES:
+        return Result(None, "", "", False, elapsed, error=f"sandbox output larger than "
+                      f"{config.SANDBOX_MAX_OUTPUT_BYTES} bytes")
+    if proc.returncode != 0 or not out:
+        return Result(None, "", docker_err, False, elapsed,
+                      error=f"sandbox failed (docker exit {proc.returncode}): {docker_err[-2000:]}")
+    files_out, meta = {}, {}
+    try:
+        with tarfile.open(fileobj=io.BytesIO(out), mode="r:") as tar:
+            for m in tar.getmembers():
+                if not m.isfile():
+                    continue
+                norm = posixpath.normpath(m.name)
+                if norm.startswith("/") or norm.startswith(".."):
+                    continue
+                content = tar.extractfile(m).read()
+                if norm.startswith(".sb_"):
+                    meta[norm] = content
+                elif norm.startswith("in/"):
+                    files_out[norm[3:]] = content
+    except tarfile.TarError as e:
+        return Result(None, "", docker_err, False, elapsed, error=f"unreadable sandbox output: {e}")
+    try:
+        rc = int(meta[".sb_rc"].decode().strip())
+        tool_elapsed = int(meta[".sb_elapsed"].decode().strip())
+    except (KeyError, ValueError):
+        return Result(None, "", docker_err, False, elapsed, error="sandbox output lacks exit status")
+    timed_out = rc == 124 or (rc == 137 and tool_elapsed >= int(timeout))
+    return Result(rc, meta.get(".sb_stdout", b"").decode("utf-8", "replace"),
+                  meta.get(".sb_stderr", b"").decode("utf-8", "replace"),
+                  timed_out, elapsed, files_out)
+
+
+def write_outputs(result, dest_dir, prefix=""):
+    """Write Result.files whose path starts with prefix to dest_dir (prefix removed)."""
+    written = []
+    for rel, content in sorted(result.files.items()):
+        if prefix and not rel.startswith(prefix):
+            continue
+        sub = rel[len(prefix):].lstrip("/")
+        if not sub:
+            continue
+        path = os.path.join(dest_dir, *sub.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(content)
+        written.append(path)
+    return written
+
+
+def tool_version(image, argv):
+    """First output line of a version command run in the sandbox, or exit non-zero."""
+    r = run(image, argv, {".keep": ""}, timeout=60)
+    text = (r.stdout or r.stderr).strip()
+    if r.error or r.returncode != 0 or not text:
+        sys.exit(f"ERROR: '{' '.join(argv)}' failed in sandbox image {image}: "
+                 f"{r.error or (r.stderr or r.stdout).strip()[-500:] or 'no output'}")
+    return text.splitlines()[0]

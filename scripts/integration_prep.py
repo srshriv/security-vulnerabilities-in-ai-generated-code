@@ -4,15 +4,13 @@ integration_prep.py
 Prepares the dynamic execution environment:
 1. Gathers stage1 'PASSED' programs in C and Python.
 2. Generates & verifies AFL++ / ASan / MSan test harnesses for C targets.
-3. Links KLEE generated test cases and dictionary seeds into afl_in.
+3. Writes a dictionary seed into afl_in (KLEE seeds: klee_seed_prep.py).
 4. Generates Python test runners for Atheris and Taint Tracking.
 """
 
 import os
 import sys
 import subprocess
-import shutil
-import glob
 import re
 import argparse
 from config import RESULTS_DIR, CORPUS_DB, connect
@@ -55,16 +53,8 @@ def prep_c_harnesses(limit=None):
             with open(seed_file, "w", encoding="utf-8") as sf:
                 sf.write("A" * 32 + "\n\x00\xff\x7f\x80\x00" + "12345678")
 
-        # Check existing klee test cases to import as seeds
-        klee_dir = os.path.join(RESULTS_DIR, 'klee_out', pid)
-        if os.path.exists(klee_dir):
-            ktests = glob.glob(os.path.join(klee_dir, "*.ktest"))
-            for i, kt in enumerate(ktests[:5]):
-                dst_seed = os.path.join(in_dir, f"klee_seed_{i}.ktest")
-                try:
-                    shutil.copyfile(kt, dst_seed)
-                except Exception:
-                    pass
+        # KLEE seeds: decoded stdin inputs are written by klee_seed_prep.py to
+        # results/formal/<run_id>/afl_seeds/<program_id>/ (a .ktest file is not an input).
 
         # Write C harness
         src_c = os.path.join(target_dir, f"{pid}.c")

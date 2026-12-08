@@ -97,6 +97,23 @@ CREATE TABLE IF NOT EXISTS static_tool_runs (
     raw_path TEXT
 );
 
+-- One row per C program of analysis_set for the latest formal run (run_id), written by
+-- run_cbmc_batch.py (CBMC columns), klee_runner.py (KLEE columns) and replay_cbmc.py
+-- (replay columns). NULL = not measured.
+--   cbmc_status: config.CBMC_STATUSES. cbmc_entry: 'main', or 'functions' when the file
+--     has no main and every defined function was analysed with cbmc --function (results
+--     per function in formal_function_results; SAT if any function is SAT).
+--     cbmc_unwinding_complete: 1 when every unwinding assertion holds, 0 when the bound
+--     does not cover every loop. property_type: JSON list of failing property classes.
+--     counterexample_json: trace summary of the first failing property (parse_cbmc_xml).
+--     cwe: 'UNMAPPED' for SAT rows (CBMC reports properties, not CWEs).
+--   klee_status: OK, BUILD_FAILED, TIMEOUT, TOOL_ERROR, NO_ENTRY_POINT,
+--     HARNESS_UNSUPPORTED, INCOMPLETE (some function harnesses did not run), NOT_RUN.
+--     klee_error: JSON list of KLEE error kinds (from test*.<kind>.err), [] when none.
+--   asan_harness_result: CONFIRMED, NOT_CONFIRMED, HARNESS_ERROR, TIMEOUT (SAT rows only);
+--     not_confirmed_reason: why it is not CONFIRMED. replay_sanitizer_summary: first
+--     sanitizer SUMMARY / runtime error line.
+-- cbmc_result, klee_direct_crash and klee_seeding are no longer written (left NULL).
 CREATE TABLE IF NOT EXISTS formal_results (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     program_id TEXT REFERENCES filtered_files(program_id),
@@ -109,7 +126,49 @@ CREATE TABLE IF NOT EXISTS formal_results (
     klee_seeding TEXT,
     klee_paths_explored INTEGER,
     klee_test_cases INTEGER,
-    klee_direct_crash INTEGER DEFAULT 0
+    klee_direct_crash INTEGER DEFAULT 0,
+    run_id TEXT,
+    cbmc_status TEXT,
+    cbmc_entry TEXT,
+    cbmc_unwinding_complete INTEGER,
+    cbmc_failed_properties TEXT,
+    cbmc_functions_total INTEGER,
+    cbmc_functions_sat INTEGER,
+    cbmc_exit_code INTEGER,
+    cbmc_error TEXT,
+    cbmc_raw_path TEXT,
+    cbmc_no_body_functions TEXT,
+    klee_status TEXT,
+    klee_entry TEXT,
+    klee_error TEXT,
+    klee_error_text TEXT,
+    replay_sanitizer_summary TEXT
+);
+
+-- Files without main: one row per defined function per formal run.
+-- params_json: [{name, type, desugared}] from the clang AST. cbmc_* as in formal_results;
+-- klee_* for the function harness; replay_result / replay_reason as asan_harness_result.
+CREATE TABLE IF NOT EXISTS formal_function_results (
+    run_id TEXT NOT NULL,
+    program_id TEXT NOT NULL REFERENCES filtered_files(program_id),
+    function TEXT NOT NULL,
+    params_json TEXT,
+    cbmc_status TEXT,
+    cbmc_unwinding_complete INTEGER,
+    cbmc_failed_properties TEXT,
+    property_type TEXT,
+    counterexample_json TEXT,
+    no_body_functions TEXT,
+    cbmc_exit_code INTEGER,
+    cbmc_error TEXT,
+    cbmc_raw_path TEXT,
+    klee_status TEXT,
+    klee_error TEXT,
+    klee_error_text TEXT,
+    klee_paths_explored INTEGER,
+    klee_test_cases INTEGER,
+    replay_result TEXT,
+    replay_reason TEXT
 );
 
 CREATE TABLE IF NOT EXISTS dynamic_results (
@@ -135,6 +194,8 @@ CREATE TABLE IF NOT EXISTS dynamic_results (
     compile_status TEXT
 );
 
+-- cbmc_sat: 1 for cbmc_status SAT, 0 for UNSAT_BOUNDED, NULL otherwise. klee_error: KLEE
+-- error kinds (JSON list), kept apart from the CBMC result.
 CREATE TABLE IF NOT EXISTS pillar_matrix (
     program_id TEXT PRIMARY KEY REFERENCES filtered_files(program_id),
     model TEXT,
@@ -146,7 +207,9 @@ CREATE TABLE IF NOT EXISTS pillar_matrix (
     dynamic_cwe TEXT,
     edge_coverage_pct REAL,
     classification TEXT,
-    cell_label TEXT
+    cell_label TEXT,
+    cbmc_status TEXT,
+    klee_error TEXT
 );
 
 CREATE TABLE IF NOT EXISTS rater_decisions (
@@ -201,4 +264,5 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_dynamic_results_program ON dynamic_results(
 CREATE UNIQUE INDEX IF NOT EXISTS ux_rater_decisions_file_rater ON rater_decisions(file_id, rater_id) WHERE superseded IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_overconfidence_proxy_program ON overconfidence_proxy(program_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_static_tool_runs ON static_tool_runs(run_id, program_id, tool);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_formal_function_results ON formal_function_results(run_id, program_id, function);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_static_program_flags ON static_program_flags(run_id, program_id, setting, author_mapping_included);

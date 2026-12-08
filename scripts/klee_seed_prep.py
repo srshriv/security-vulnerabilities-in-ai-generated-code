@@ -1,91 +1,140 @@
+#!/usr/bin/env python3
 """
-klee_seed_prep.py
---------------------------------------
-Converts KLEE generated .ktest test cases into initial seed corpuses for AFL++ fuzzing.
-For each program in formal_results with klee_seeding=1:
-- Extracts concrete input bytes from KLEE test cases (ktest-tool) or builds deterministic seeds.
-- Populates results/afl_in/<program_id>/seed_0.bin, seed_1.bin, etc.
-"""
+klee_seed_prep.py - AFL++ seed inputs from KLEE test cases of the current formal run.
 
-import os
-import sys
-import glob
-import subprocess
-import shutil
+  python3 scripts/klee_seed_prep.py [--db PATH] [--limit N] [--replace]
+
+For every C program of the formal run (cbmc_status other than NOT_RUN):
+  * KLEE ran on main with the POSIX runtime (klee_entry 'posix', klee_status OK) and
+    wrote .ktest files: each .ktest is decoded (read_ktest) and the bytes of its
+    symbolic stdin object ("stdin") become one seed. seed_type = 'klee'.
+  * otherwise (no KLEE run, no test cases, no stdin object): the fixed seeds in
+    DEFAULT_SEEDS are written. seed_type = 'default'.
+Seeds go to results/formal/<run_id>/afl_seeds/<program_id>/ with seeds.json
+(seed_type, files, number of .ktest files read); index.json lists every program.
+Nothing is written to the database. Pure Python: no tool is run.
+"""
 import argparse
-from config import RESULTS_DIR, CORPUS_DB, connect
+import glob
+import hashlib
+import json
+import os
+import shutil
+import struct
+import sys
 
-DB_PATH = CORPUS_DB
-KLEE_DIR = os.path.join(RESULTS_DIR, 'klee_out')
-AFL_IN_DIR = os.path.join(RESULTS_DIR, 'afl_in')
-os.makedirs(AFL_IN_DIR, exist_ok=True)
+import config
+import formal_common as fc
 
-def prep_seeds_for_program(program_id: str) -> int:
-    prog_afl_in = os.path.join(AFL_IN_DIR, program_id)
-    os.makedirs(prog_afl_in, exist_ok=True)
-    
-    klee_run_dir = os.path.join(KLEE_DIR, program_id, "klee_run")
-    ktests = glob.glob(os.path.join(klee_run_dir, "*.ktest")) if os.path.exists(klee_run_dir) else []
-    
-    has_ktest_tool = shutil.which("ktest-tool") is not None
-    seeds_created = 0
-    
-    if ktests and has_ktest_tool:
-        for idx, kt in enumerate(ktests):
-            out_bin = os.path.join(prog_afl_in, f"seed_klee_{idx}.bin")
-            res = subprocess.run(["ktest-tool", "--extract", kt], capture_output=True)
-            if res.stdout:
-                with open(out_bin, "wb") as f:
-                    f.write(res.stdout)
-                seeds_created += 1
-                
-    if seeds_created == 0:
-        # Create standard boundary test seeds (null, 0xFF, overflow buffer, standard ASCII)
-        seed_patterns = [
-            b"A" * 64,
-            b"A" * 256,
-            b"\x00" * 32,
-            b"\xff" * 32,
-            b"-1\n0\n100000\n",
-            b"%s%s%s%s%n",
-            b"admin=1&user=test\n"
-        ]
-        for idx, pat in enumerate(seed_patterns):
-            out_bin = os.path.join(prog_afl_in, f"seed_synth_{idx}.bin")
-            with open(out_bin, "wb") as f:
-                f.write(pat)
-            seeds_created += 1
-            
-    return seeds_created
+# Used only when KLEE gave no stdin test case; always recorded as seed_type 'default'.
+DEFAULT_SEEDS = (b"A" * 64, b"A" * 256, b"\x00" * 32, b"\xff" * 32, b"-1\n0\n100000\n",
+                 b"%s%s%s%s%n", b"admin=1&user=test\n")
+STDIN_OBJECT = "stdin"
 
-def run(limit: int = None):
-    conn = connect()
-    cursor = conn.cursor()
-    
-    query = """
-        SELECT program_id
-        FROM formal_results
-        WHERE klee_seeding = 1 OR cbmc_result IN ('SAT', 'INCONCLUSIVE')
+
+class KTestError(ValueError):
+    pass
+
+
+def read_ktest(data):
+    """Decode a KLEE .ktest file (magic KTEST or BOUT\\n, big-endian fields).
+
+    Returns {'version', 'args', 'sym_argvs', 'sym_argv_len', 'objects': [(name, bytes)]}.
     """
-    if limit:
-        query += f" LIMIT {limit}"
-        
-    cursor.execute(query)
-    rows = cursor.fetchall()
-    print(f"Preparing AFL++ seed corpuses for {len(rows)} programs...")
-    
-    total_seeds = 0
-    for idx, (pid,) in enumerate(rows, 1):
-        num_seeds = prep_seeds_for_program(pid)
-        total_seeds += num_seeds
-        if idx % 20 == 0 or idx == len(rows):
-            print(f"  Seed prep: {idx}/{len(rows)} programs processed ({total_seeds} seeds total)")
-            
+    pos = 0
+
+    def take(n):
+        nonlocal pos
+        if pos + n > len(data):
+            raise KTestError("truncated .ktest file")
+        chunk = data[pos:pos + n]
+        pos += n
+        return chunk
+
+    def u32():
+        return struct.unpack(">I", take(4))[0]
+
+    magic = take(5)
+    if magic not in (b"KTEST", b"BOUT\n"):
+        raise KTestError(f"not a .ktest file (magic {magic!r})")
+    version = u32()
+    args = [take(u32()).decode("utf-8", "replace") for _ in range(u32())]
+    sym_argvs = sym_argv_len = None
+    if version >= 2:
+        sym_argvs, sym_argv_len = u32(), u32()
+    objects = []
+    for _ in range(u32()):
+        name = take(u32()).decode("utf-8", "replace")
+        objects.append((name, take(u32())))
+    return {"version": version, "args": args, "sym_argvs": sym_argvs, "sym_argv_len": sym_argv_len,
+            "objects": objects}
+
+
+def seeds_for(run_id, pid, entry, status):
+    """(seed_type, [bytes], ktests_read, problems)."""
+    seeds, problems, ktests = [], [], []
+    if entry == "posix" and status == "OK":
+        ktests = sorted(glob.glob(os.path.join(config.klee_output_dir(run_id, pid), "*.ktest")))
+        for kt in ktests:
+            with open(kt, "rb") as f:
+                try:
+                    obj = dict(read_ktest(f.read())["objects"])
+                except KTestError as e:
+                    problems.append(f"{os.path.basename(kt)}: {e}")
+                    continue
+            if STDIN_OBJECT in obj and obj[STDIN_OBJECT] not in seeds:
+                seeds.append(obj[STDIN_OBJECT])
+    if seeds:
+        return "klee", seeds, len(ktests), problems
+    return "default", list(DEFAULT_SEEDS), len(ktests), problems
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=config.CORPUS_DB)
+    ap.add_argument("--limit", type=int)
+    ap.add_argument("--replace", action="store_true", help="discard seeds written earlier for this run")
+    a = ap.parse_args(argv)
+
+    conn = config.connect(a.db, read_only=True)
+    run_id = fc.current_run(conn)
+    rows = conn.execute("SELECT program_id, klee_entry, klee_status FROM formal_results WHERE run_id=? "
+                        "AND cbmc_status != 'NOT_RUN' ORDER BY program_id", (run_id,)).fetchall()
     conn.close()
-    print(f"\nAFL++ seed preparation complete! Generated {total_seeds} seeds in {AFL_IN_DIR}")
+    if a.limit:
+        rows = rows[:a.limit]
+    root = os.path.join(config.formal_run_dir(run_id), "afl_seeds")
+    if os.path.exists(root):
+        if not a.replace:
+            sys.exit(f"ERROR: {root} exists; use --replace to write the seeds again.")
+        shutil.rmtree(root)
+    index, bad = {}, 0
+    for pid, entry, status in rows:
+        seed_type, seeds, n_kt, problems = seeds_for(run_id, pid, entry, status)
+        d = os.path.join(root, pid)
+        os.makedirs(d)
+        files = []
+        for i, s in enumerate(seeds):
+            name = f"{seed_type}_{i:03d}_{hashlib.sha256(s).hexdigest()[:8]}.bin"
+            with open(os.path.join(d, name), "wb") as f:
+                f.write(s)
+            files.append(name)
+        meta = {"program_id": pid, "seed_type": seed_type, "files": files, "ktests_read": n_kt,
+                "klee_entry": entry, "klee_status": status, "problems": problems}
+        with open(os.path.join(d, "seeds.json"), "w") as f:
+            json.dump(meta, f, indent=2)
+        index[pid] = {"seed_type": seed_type, "seeds": len(files), "problems": len(problems)}
+        bad += bool(problems)
+    with open(os.path.join(root, "index.json"), "w") as f:
+        json.dump({"run_id": run_id, "programs": index}, f, indent=2)
+    n_klee = sum(1 for v in index.values() if v["seed_type"] == "klee")
+    print(f"Seeds for {len(index)} programs of formal run {run_id}: klee={n_klee}, "
+          f"default={len(index) - n_klee}. Written to {root}")
+    if bad:
+        print(f"ERROR: unreadable .ktest files for {bad} program(s); see seeds.json 'problems'.", file=sys.stderr)
+        return 1
+    return 0
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Convert KLEE test cases to AFL++ seed corpuses")
-    parser.add_argument("--limit", type=int, default=None, help="Limit number of programs to process")
-    args = parser.parse_args()
-    run(limit=args.limit)
+    sys.exit(main())

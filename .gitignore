@@ -32,3 +32,5 @@ results/afl_in/
 results/asan_harnesses/
 node_modules/
 results/static/
+results/formal/
+results/calibration/
