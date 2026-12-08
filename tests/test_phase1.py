@@ -130,6 +130,11 @@ def test_kappa_report_uses_human_ratings_and_does_not_change_them(tmp_path):
 def test_final_result_doc_has_no_typed_figures(tmp_path):
     db = tmp_path / "t.db"
     make_db(db).close()
+    # without a run manifest the report refuses to run (it cannot tell which files are this run's)
+    res = run_script("generate_final_result_doc.py", db, tmp_path)
+    assert res.returncode != 0 and "run_manifest.json" in res.stderr
+    (tmp_path / "run_manifest.json").write_text(json.dumps(
+        {"matrix_run_id": "M1", "input_runs": {"static": None, "formal": None, "dynamic": None}}))
     res = run_script("generate_final_result_doc.py", db, tmp_path)
     assert res.returncode == 0, res.stderr
     text = open(tmp_path / "FINAL_RESULT.TXT").read()
@@ -153,6 +158,6 @@ def test_cwe_from_tool_metadata_only():
 
 
 def test_headline_rate_is_none_for_zero_denominator():
-    from compute_headline_metrics import rate
+    from metrics import rate
     assert rate(0, 0) is None
     assert rate(1, 4) == 25.0

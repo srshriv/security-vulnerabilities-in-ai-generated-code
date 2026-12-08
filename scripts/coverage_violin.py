@@ -1,81 +1,59 @@
 """
-coverage_violin.py
-------------------------------------------------
-Generates edge coverage violin plot / distribution figure:
-1. Extracts edge coverage percentages from pillar_matrix (C only: AFL++ edges hit / instrumented locations).
-2. Uses matplotlib to render violin / boxplot distributions.
-3. Saves high-resolution publication figure to results/coverage_violin.png.
+coverage_violin.py - distribution of dynamic coverage per language, from pillar_matrix.
+
+  C       edge coverage: AFL++ queue edges hit / instrumented locations (%)
+  Python  line coverage of scripted execution over all inputs (coverage.py, %)
+JavaScript has no dynamic pillar (NOT_APPLICABLE) and is not drawn. The two measures differ
+and are drawn in separate panels.
+
+Writes results/coverage_violin.png with the matrix run ID in its PNG metadata.
 """
-
-import os
 import sys
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-import numpy as np
-from config import RESULTS_DIR, CORPUS_DB, connect
 
-DB_PATH = CORPUS_DB
-os.makedirs(RESULTS_DIR, exist_ok=True)
+import run_manifest
+from config import connect, results_path
+
+MEASURES = (("C", "edge_coverage_pct", "C: edge coverage (%)"),
+            ("Python", "line_coverage_pct", "Python: line coverage (%)"))
+
 
 def generate_coverage_violin():
-    print("=" * 70)
-    print("GENERATING EDGE COVERAGE VIOLIN PLOT")
-    print("=" * 70)
-    
-    conn = connect()
-    cur = conn.cursor()
-    
-    cur.execute("""
-    SELECT language, edge_coverage_pct 
-    FROM pillar_matrix
-    WHERE edge_coverage_pct IS NOT NULL
-    """)
-    rows = cur.fetchall()
+    manifest = run_manifest.load()
+    conn = connect(read_only=True)
+    run_manifest.require_matrix_run(conn, manifest)
+    data = []
+    for lang, col, label in MEASURES:
+        vals = [r[0] for r in conn.execute(
+            f"SELECT {col} FROM pillar_matrix WHERE language = ? AND {col} IS NOT NULL", (lang,))]
+        if vals:
+            data.append((label, vals))
+        else:
+            print(f"{label}: no measured values.")
     conn.close()
-    
-    if not rows:
-        print("No edge coverage data found in pillar_matrix.")
-        return
-        
-    data_by_lang = {}
-    for lang, cov in rows:
-        data_by_lang.setdefault(lang, []).append(cov)
-        
-    langs = list(data_by_lang.keys())
-    data = [data_by_lang[l] for l in langs]
-    
-    plt.figure(figsize=(9, 6), dpi=300)
-    plt.style.use('seaborn-v0_8-whitegrid' if 'seaborn-v0_8-whitegrid' in plt.style.available else 'default')
-    
-    parts = plt.violinplot(data, showmeans=True, showmedians=True, showextrema=True)
-    
-    # Custom styling
-    colors = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728']
-    for i, pc in enumerate(parts['bodies']):
-        pc.set_facecolor(colors[i % len(colors)])
-        pc.set_edgecolor('black')
-        pc.set_alpha(0.7)
-        
-    parts['cmeans'].set_color('red')
-    parts['cmedians'].set_color('black')
-    
-    plt.xticks(range(1, len(langs) + 1), langs, fontsize=12, fontweight='bold')
-    plt.ylabel('Edge Coverage (%)', fontsize=12, fontweight='bold')
-    plt.title('Dynamic Execution Edge Coverage Distribution by Language', fontsize=14, fontweight='bold', pad=15)
-    plt.ylim(0, 105)
-    
-    # Annotate means
-    for i, l in enumerate(langs):
-        mean_val = np.mean(data_by_lang[l])
-        plt.text(i + 1, min(mean_val + 4, 102), f'Mean: {mean_val:.1f}%', 
-                 ha='center', fontsize=10, fontweight='semibold', color='darkred')
-                 
-    plt.tight_layout()
-    out_path = os.path.join(RESULTS_DIR, "coverage_violin.png")
-    plt.savefig(out_path, dpi=300)
-    plt.close()
-    print(f"Coverage Violin Plot saved to: {out_path}")
+    if not data:
+        sys.exit("ERROR: no coverage values in pillar_matrix; nothing to draw.")
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(1, len(data), figsize=(4.5 * len(data), 5), dpi=300, squeeze=False)
+    for ax, (label, vals) in zip(axes[0], data):
+        parts = ax.violinplot(vals, showmeans=True, showmedians=True, showextrema=True)
+        for pc in parts["bodies"]:
+            pc.set_facecolor("#888888")
+            pc.set_edgecolor("black")
+        ax.set_xticks([1])
+        ax.set_xticklabels([f"n={len(vals)}"])
+        ax.set_ylabel(label)
+        ax.set_ylim(0, 100)
+    fig.suptitle("Dynamic coverage by language")
+    fig.tight_layout()
+    out_path = results_path("coverage_violin.png")
+    fig.savefig(out_path, dpi=300, metadata=run_manifest.png_metadata(manifest["matrix_run_id"]))
+    plt.close(fig)
+    print(f"Coverage violin plot saved to: {out_path}")
+
 
 if __name__ == "__main__":
     generate_coverage_violin()

@@ -1,263 +1,319 @@
 """
 generate_final_result_doc.py
 -----------------------------
-Writes results/FINAL_RESULT.TXT from the results files produced by the
-pipeline scripts. Every figure in the document is read from one of those
-files; a value that is absent is printed as NOT MEASURED. No figure is typed
-into this script.
+Writes results/FINAL_RESULT.TXT from the results files of the current run only.
+
+The current run is results/run_manifest.json (build_pillar_matrix.py); the manifest is
+printed at the top. A results file is used only when the run ID it records matches the
+manifest (matrix run, or the static / formal / dynamic run the matrix read); otherwise its
+section says NOT FROM THIS RUN and no figure of it is printed. Files built from human
+ratings (kappa_report.csv) record no tool run and are printed as such. A missing value is
+NOT MEASURED; a metric of a pillar that does not exist for a language is NOT_APPLICABLE.
+No figure is typed into this script.
+
+Labels: CONFIRMED is a C result only (reproduced sanitizer crash or CBMC replay
+CONFIRMED). A Python crash in scripted execution is a RUNTIME_FAILURE: a robustness
+result, never a confirmed vulnerability. Every formal number is given for both formal
+variants (whole-program only; whole-program plus per-function).
 """
 
-import os
-import json
 import csv
-from datetime import datetime
+import json
+import os
+from datetime import datetime, timezone
 
-from config import CORPUS_DB, RESULTS_DIR
+import config
+import run_manifest
+from config import RESULTS_DIR
 
-OUTPUT_TXT = os.path.join(RESULTS_DIR, 'FINAL_RESULT.TXT')
+OUTPUT_TXT = os.path.join(RESULTS_DIR, "FINAL_RESULT.TXT")
 NM = "NOT MEASURED"
+NA = "NOT_APPLICABLE"
+RULE = "=" * 100
+D = config.REPORT_DECIMALS
 
 
 def load_json(filename):
     p = os.path.join(RESULTS_DIR, filename)
-    if os.path.exists(p):
-        with open(p, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    return {}
+    if not os.path.exists(p):
+        return None
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
 
 
 def load_csv_rows(filename):
     p = os.path.join(RESULTS_DIR, filename)
-    if os.path.exists(p):
-        with open(p, 'r', encoding='utf-8') as f:
-            return list(csv.reader(f))
-    return []
+    if not os.path.exists(p):
+        return None
+    with open(p, encoding="utf-8", newline="") as f:
+        return list(csv.reader(f))
 
 
-def v(d, key, fmt=None, suffix=""):
-    """Value of d[key] formatted, or NOT MEASURED when missing or null."""
-    val = d.get(key)
+def from_run(filename, want):
+    """(data, None) when the JSON file records run `want`; (None, reason) otherwise."""
+    data = load_json(filename)
+    if data is None:
+        return None, f"{NM} ({filename} missing)"
+    found = data.get("run_id") if isinstance(data, dict) else None
+    if want is None:
+        return None, f"NOT FROM THIS RUN ({filename}: run {found}; the manifest has no such run)"
+    if found != want:
+        return None, f"NOT FROM THIS RUN ({filename}: run {found}, manifest {want})"
+    return data, None
+
+
+def fmt(val, suffix=""):
     if val is None:
         return NM
-    return (format(val, fmt) if fmt else str(val)) + suffix
+    if isinstance(val, float):
+        return f"{val:.{D}f}{suffix}"
+    return f"{val}{suffix}"
+
+
+def v(d, key, suffix=""):
+    if not isinstance(d, dict):
+        return NM
+    return fmt(d.get(key), suffix)
+
+
+def ratio_text(r):
+    """'num / den (rate%)' of a ratio dict; NOT_APPLICABLE / NOT MEASURED otherwise."""
+    if r == NA:
+        return NA
+    if not isinstance(r, dict):
+        return NM
+    return f"{fmt(r.get('numerator'))} / {fmt(r.get('denominator'))} ({fmt(r.get('rate_pct'), '%')})"
+
+
+def counts_text(d):
+    return ", ".join(f"{k}={n}" for k, n in d.items()) if d else "none"
 
 
 def main():
     print("Generating FINAL_RESULT.TXT...")
-    headline = load_json('headline_metrics.json')
-    static_sum = load_json('static_summary.json')
-    formal_sum = load_json('formal_summary.json')
-    dynamic_sum = load_json('dynamic_summary.json')
-    overconf_sum = load_json('overconfidence_summary.json')
-    kappa_rows = load_csv_rows('kappa_report.csv')
-    pillar_matrix_rows = load_csv_rows('pillar_matrix.csv')
-
+    manifest = run_manifest.load()
+    run_id = manifest["matrix_run_id"]
+    inputs = manifest["input_runs"]
     lines = []
+
     def w(txt=""):
         lines.append(txt)
 
-    models = sorted(headline.get('per_model_summary', {}).keys(), key=str)
-    langs = sorted(headline.get('per_language_summary', {}).keys(), key=str)
-
-    w("=" * 100)
-    w("          SECURITY VULNERABILITIES IN AI-GENERATED CODE: RESULTS REPORT")
-    w("=" * 100)
-    w(f"Generated on: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    w(f"Corpus Database: {CORPUS_DB}")
-    w(f"Results Directory: {RESULTS_DIR}")
-    w(f"Attributed Tools: {', '.join(map(str, models)) if models else NM}")
-    w(f"Languages: {', '.join(map(str, langs)) if langs else NM}")
-    w(f"Programs in pillar matrix: {v(headline, '1_total_programs_analyzed')}")
-    w("=" * 100)
+    w(RULE)
+    w("SECURITY VULNERABILITIES IN AI-GENERATED CODE: RESULTS REPORT")
+    w(RULE)
+    w(f"Run ID: {run_id}")
+    w(f"Generated on: {datetime.now(timezone.utc).isoformat()}")
+    w(f"Results directory: {RESULTS_DIR}")
+    w("Run manifest (results/run_manifest.json):")
+    for line in json.dumps(manifest, indent=1, sort_keys=True).splitlines():
+        w(f"  {line}")
     w()
 
-    # SECTION 1
-    w("=" * 100)
-    w("1. HEADLINE METRICS (results/headline_metrics.json)")
-    w("=" * 100)
-    w(f"{'Metric':<60} | {'Value'}")
-    w("-" * 100)
-    metric_keys = sorted([k for k in headline if k[0].isdigit()], key=lambda x: int(x.split('_')[0]))
-    if not metric_keys:
-        w(f"headline_metrics.json: {NM}")
-    for k in metric_keys:
-        w(f"{k:<60} | {v(headline, k)}")
+    # ------------------------------------------------------------ 1. pillar matrix per language
+    headline, why = from_run("headline_metrics.json", run_id)
+    w(RULE)
+    w("1. PILLAR MATRIX AND HEADLINE METRICS PER LANGUAGE (results/headline_metrics.json)")
+    w(RULE)
+    if headline is None:
+        w(why)
+    else:
+        w(f"Programs in the matrix: {v(headline, 'programs')}")
+        for lang, b in headline.get("languages", {}).items():
+            w()
+            w(f"--- {lang}: {b['programs']} programs; pillars: {', '.join(b['pillars'])} ---")
+            for p in config.PILLARS:
+                if p == "formal":
+                    for variant in config.FORMAL_VARIANTS:
+                        key = f"formal[{variant}]"
+                        w(f"  Pillar {key:<38}: {counts_text(b['pillar_states'].get(key, {}))}")
+                else:
+                    w(f"  Pillar {p:<38}: {counts_text(b['pillar_states'].get(p, {}))}")
+            dyn = b.get("dynamic")
+            if dyn == NA:
+                w(f"  Dynamic pillar: {NA}")
+            else:
+                w(f"  Dynamic pillar ({dyn.get('method')}): exec_status {counts_text(dyn.get('exec_status', {}))}")
+                if "crash" in dyn:
+                    c = dyn["crash"] or {}
+                    w(f"    Crashed / executed: {fmt(c.get('crashed'))} / {fmt(c.get('executed'))} "
+                      f"({fmt(c.get('rate_pct'), '%')})")
+                if "runtime_failure" in dyn:
+                    c = dyn["runtime_failure"] or {}
+                    w(f"    Runtime failures / executed: {fmt(c.get('crashed'))} / {fmt(c.get('executed'))} "
+                      f"({fmt(c.get('rate_pct'), '%')}); robustness results, not confirmed vulnerabilities")
+            cov = b.get("coverage")
+            if cov == NA:
+                w(f"  Coverage: {NA}")
+            elif isinstance(cov, dict):
+                w(f"  Mean {cov['kind']} coverage: {fmt(cov.get('mean_pct'), '%')} over {fmt(cov.get('n'))} programs")
+            for variant, var in b.get("variants", {}).items():
+                w(f"  [formal variant: {variant}]")
+                if var.get("note"):
+                    w(f"    Note: {var['note']}")
+                w(f"    Cells:          {counts_text(var.get('cells', {}))}")
+                w(f"    Classification: {counts_text(var.get('classification', {}))}")
+                w(f"    Statically flagged / programs: {ratio_text(var.get('static_flagged'))}")
+                w(f"    CONFIRMED / programs:          {ratio_text(var.get('confirmed'))}")
+                w(f"    CLEARED / programs:            {ratio_text(var.get('cleared'))}")
+                nfp = var.get("novel_static_false_positive")
+                if nfp == NA:
+                    w(f"    Novel static false positives:  {NA}")
+                elif isinstance(nfp, dict):
+                    w(f"    Novel static false positives:  {fmt(nfp['numerator'])} / "
+                      f"{fmt(nfp['denominator_static_flagged'])} statically flagged ({fmt(nfp['rate_pct'], '%')}); "
+                      f"{fmt(nfp['numerator'])} / {fmt(nfp['denominator_static_flagged_with_formal_and_dynamic_result'])} "
+                      f"with formal and dynamic result "
+                      f"({fmt(nfp['rate_pct_of_those_with_formal_and_dynamic_result'], '%')}); "
+                      f"edge coverage threshold {fmt(nfp['coverage_threshold_pct'], '%')}")
+                else:
+                    w(f"    Novel static false positives:  {NM}")
+                pa = var.get("pillar_agreement", {})
+                w(f"    Two or more pillars flagged:   {fmt(pa.get('programs_two_or_more_pillars_flagged'))}; "
+                  f"CWE-family agreement {counts_text(pa.get('cwe_family_status', {}))}")
+        probe = headline.get("llm_review_probe", {})
+        oc = probe.get("overconfidence", {})
+        w()
+        w(f"LLM review probe, overconfident / evaluated vulnerable: {fmt(oc.get('overconfident'))} / "
+          f"{fmt(oc.get('evaluated_vulnerable'))} ({fmt(oc.get('rate_pct'), '%')}). Note: {probe.get('note', '')}")
     w()
 
-    # SECTION 2
-    w("=" * 100)
+    # ------------------------------------------------------------ 2. static
+    static_sum, why = from_run("static_summary.json", inputs.get("static"))
+    w(RULE)
     w("2. STATIC ANALYSIS SUMMARY (results/static_summary.json)")
-    w("=" * 100)
-    unf = static_sum.get('unfiltered_tool_output', {})
-    w(f"Static Run ID:                     {v(static_sum, 'run_id')}")
-    w(f"Programs in Analysis Set:          {v(static_sum, 'programs_in_analysis_set')}")
-    w(f"Programs, Every Static Tool OK:    {v(static_sum, 'programs_with_every_static_tool_ok')}")
-    w(f"Unfiltered Tool Findings:          {v(unf, 'findings_total')}")
-    w(f"  of which without a CWE:          {v(unf, 'findings_unmapped_cwe')}")
-    w()
-    w("Tool Status (OK / ERROR / TIMEOUT per program):")
-    for tool, st in static_sum.get('tool_status', {}).items():
-        w(f"  - {tool:<25}: " + ", ".join(f"{k}={n}" for k, n in sorted(st.items())))
-    w()
-    for name, var in static_sum.get('variants', {}).items():
-        share = var.get('programs_flagged_pct_of_static_complete')
-        w(f"Static flag, setting '{name}':")
-        w(f"  Flagged programs:                {var['programs_flagged_static_complete']} of "
-          f"{var['programs_static_complete']} with every static tool OK "
-          f"({NM if share is None else format(share, '.2f') + '%'})")
-        w(f"  Qualifying findings:             {var['qualifying_findings']}")
-        w("  By tool: " + (", ".join(f"{t}={n}" for t, n in var['qualifying_findings_by_tool'].items()) or "none"))
-        w("  By CWE:  " + (", ".join(f"{c}={n}" for c, n in var['qualifying_findings_by_cwe'].items()) or "none"))
-        for item in var.get('density', []):
-            d = item.get('qualifying_findings_per_100_loc')
-            fp = item.get('programs_flagged_pct')
-            w(f"  - {item['attributed_tool']} [{item['language']}]: {item['programs_flagged']} of "
-              f"{item['programs_static_complete']} flagged ({NM if fp is None else format(fp, '.2f') + '%'}), "
-              f"{NM if d is None else format(d, '.2f')} qualifying findings per 100 LOC")
-        w()
-
-    # SECTION 3
-    w("=" * 100)
-    w("3. FORMAL VERIFICATION (results/formal_summary.json)")
-    w("=" * 100)
-    w(f"Formal run:                          {v(formal_sum, 'run_id')}")
-    w(f"C programs in analysis_set:          {v(formal_sum, 'c_programs_in_analysis_set')}")
-    if formal_sum.get('note'):
-        w(f"Note: {formal_sum['note']}")
-    for view, title in (('whole_program', 'WHOLE-PROGRAM RESULTS ONLY'),
-                        ('whole_program_plus_functions', 'WHOLE-PROGRAM PLUS PER-FUNCTION RESULTS')):
-        sec = formal_sum.get(view, {})
-        w()
-        w(f"--- {title} ---")
-        w(f"Programs: {v(sec, 'programs')} ({sec.get('denominator', NM)})")
-        cbmc = sec.get('cbmc', {})
-        w(f"Formally flagged programs:           {v(cbmc, 'formally_flagged_programs')}")
-        w("CBMC status:")
-        for status, count in cbmc.get('status_counts', {}).items():
-            w(f"  - {status:<20}: {count:>4} programs")
-        w("UNSAT_BOUNDED programs by unwinding-assertion result:")
-        for k, count in cbmc.get('unsat_bounded_unwinding_complete', {}).items():
-            w(f"  - {k:<35}: {count:>4}")
-        w("SAT programs per failing CBMC property class:")
-        for prop, count in cbmc.get('sat_programs_per_failing_property_class', {}).items():
-            w(f"  - {prop:<35}: {count:>4} programs")
-        w("SAT programs per CWE (author mapping, cbmc_cwe_map.json):")
-        for cwe, count in cbmc.get('sat_programs_per_cwe', {}).items():
-            w(f"  - {cwe:<35}: {count:>4} programs")
-        w(f"Unmapped failures in SAT programs:   {v(cbmc, 'unmapped_failures_in_sat_programs')}")
-        klee_info = sec.get('klee', {})
-        w("KLEE:")
-        for status, count in klee_info.get('status_counts', {}).items():
-            w(f"  - {status:<20}: {count:>4} programs")
-        w("  Programs per KLEE error kind:")
-        for kind, count in klee_info.get('programs_per_error_kind', {}).items():
-            w(f"    - {kind:<18}: {count:>4}")
-        w(f"  Test cases: {v(klee_info, 'test_cases_total')} over {v(klee_info, 'test_cases_measured_programs')} "
-          f"programs; completed paths: {v(klee_info, 'paths_completed_total')} over "
-          f"{v(klee_info, 'paths_measured_programs')} programs")
-        replay = sec.get('replay', {})
-        w("Replay of CBMC counterexamples with ASan/UBSan (denominator: SAT programs):")
-        for status, count in replay.get('result_counts', {}).items():
-            w(f"  - {status:<20}: {count:>4} programs")
-        for reason, count in replay.get('harness_error_reasons', {}).items():
-            w(f"    HARNESS_ERROR {count:>4}: {reason}")
+    w(RULE)
+    if static_sum is None:
+        w(why)
+    else:
+        unf = static_sum.get("unfiltered_tool_output", {})
+        w(f"Static run:                        {v(static_sum, 'run_id')}")
+        w(f"Programs in analysis set:          {v(static_sum, 'programs_in_analysis_set')}")
+        w(f"Programs, every static tool OK:    {v(static_sum, 'programs_with_every_static_tool_ok')}")
+        w(f"Unfiltered tool findings:          {v(unf, 'findings_total')}")
+        w(f"  of which without a CWE:          {v(unf, 'findings_unmapped_cwe')}")
+        w("Tool status (OK / ERROR / TIMEOUT per program):")
+        for tool, st in static_sum.get("tool_status", {}).items():
+            w(f"  - {tool:<25}: {counts_text(dict(sorted(st.items())))}")
+        for name, var in static_sum.get("variants", {}).items():
+            w(f"Static flag, setting '{name}':")
+            w(f"  Flagged programs: {var['programs_flagged_static_complete']} of {var['programs_static_complete']} "
+              f"with every static tool OK ({fmt(var.get('programs_flagged_pct_of_static_complete'), '%')})")
+            w(f"  Qualifying findings: {var['qualifying_findings']}")
+            w(f"  By tool: {counts_text(var['qualifying_findings_by_tool'])}")
+            w(f"  By CWE:  {counts_text(var['qualifying_findings_by_cwe'])}")
+            for item in var.get("density", []):
+                w(f"  - {item['attributed_tool']} [{item['language']}]: {item['programs_flagged']} of "
+                  f"{item['programs_static_complete']} flagged ({fmt(item.get('programs_flagged_pct'), '%')}), "
+                  f"{fmt(item.get('qualifying_findings_per_100_loc'))} qualifying findings per 100 LOC")
     w()
 
-    # SECTION 4
-    w("=" * 100)
+    # ------------------------------------------------------------ 3. formal
+    formal_sum, why = from_run("formal_summary.json", inputs.get("formal"))
+    w(RULE)
+    w("3. FORMAL VERIFICATION, C ONLY (results/formal_summary.json)")
+    w(RULE)
+    if formal_sum is None:
+        w(why)
+    else:
+        w(f"Formal run:                          {v(formal_sum, 'run_id')}")
+        w(f"C programs in analysis_set:          {v(formal_sum, 'c_programs_in_analysis_set')}")
+        if formal_sum.get("note"):
+            w(f"Note: {formal_sum['note']}")
+        for view in config.FORMAL_VARIANTS:
+            sec = formal_sum.get(view, {})
+            w(f"--- {view} ---")
+            w(f"Programs: {v(sec, 'programs')} ({sec.get('denominator', NM)})")
+            cbmc = sec.get("cbmc", {})
+            w(f"Formally flagged programs: {v(cbmc, 'formally_flagged_programs')}")
+            w(f"CBMC status: {counts_text(cbmc.get('status_counts', {}))}")
+            w(f"UNSAT_BOUNDED by unwinding-assertion result: {counts_text(cbmc.get('unsat_bounded_unwinding_complete', {}))}")
+            w(f"SAT programs per failing property class: {counts_text(cbmc.get('sat_programs_per_failing_property_class', {}))}")
+            w(f"SAT programs per CWE (author mapping): {counts_text(cbmc.get('sat_programs_per_cwe', {}))}")
+            w(f"Unmapped failures in SAT programs: {v(cbmc, 'unmapped_failures_in_sat_programs')}")
+            klee = sec.get("klee", {})
+            w(f"KLEE status: {counts_text(klee.get('status_counts', {}))}")
+            w(f"KLEE programs per error kind: {counts_text(klee.get('programs_per_error_kind', {}))}")
+            replay = sec.get("replay", {})
+            w(f"Counterexample replay with ASan/UBSan: {counts_text(replay.get('result_counts', {}))}")
+            for reason, count in replay.get("harness_error_reasons", {}).items():
+                w(f"  HARNESS_ERROR {count}: {reason}")
+    w()
+
+    # ------------------------------------------------------------ 4. dynamic
+    dynamic_sum, why = from_run("dynamic_summary.json", inputs.get("dynamic"))
+    w(RULE)
     w("4. DYNAMIC ANALYSIS (results/dynamic_summary.json)")
-    w("=" * 100)
-    w(f"Dynamic run: {dynamic_sum.get('run_id', NM)}")
-    w("Rates use the programs actually executed as denominator, per language.")
-    for lang, b in dynamic_sum.get('languages', {}).items():
-        w()
-        w(f"{lang}:")
-        w(f"  Programs in run / executed:        {v(b, 'programs')} / {v(b, 'executed')}")
-        w(f"  Crashed:                           {v(b, 'crashed')} ({v(b, 'crash_rate_pct', suffix='%')})")
-        w(f"  Timed out:                         {v(b, 'timed_out')} ({v(b, 'timeout_rate_pct', suffix='%')})")
-        w(f"  Not runnable (not executed):       {v(b, 'not_runnable')}")
-        for status, count in b.get('status_counts', {}).items():
-            w(f"  - {status:<20}: {count:>5}")
-        if lang == 'C':
-            w(f"  Unique crash stacks:               {v(b, 'unique_crash_stacks')}")
-            cov = b.get('edge_coverage_pct', {})
-            w(f"  Edge coverage N / mean / median:   {v(cov, 'n')} / {v(cov, 'mean', suffix='%')} / "
-              f"{v(cov, 'median', suffix='%')}")
-            for cwe, count in b.get('cwe_programs', {}).items():
-                w(f"  - {cwe:<15}: {count:>5} crashing programs")
-            for et, count in b.get('unmapped_error_type_programs', {}).items():
-                w(f"  - UNMAPPED {et}: {count:>5} crashing programs")
-        if lang == 'Python':
-            w(f"  Crash rate without ENV_ERROR:      {v(b, 'crash_rate_excl_env_error_pct', suffix='%')}")
-            cov = b.get('line_coverage_pct', {})
-            w(f"  Line coverage N / mean / median:   {v(cov, 'n')} / {v(cov, 'mean', suffix='%')} / "
-              f"{v(cov, 'median', suffix='%')}")
+    w(RULE)
+    if dynamic_sum is None:
+        w(why)
+    else:
+        w(f"Dynamic run: {v(dynamic_sum, 'run_id')}")
+        w("Rates use the programs actually executed as denominator, per language.")
+        for lang, b in dynamic_sum.get("languages", {}).items():
+            w(f"{lang}:")
+            w(f"  Programs in run / executed: {v(b, 'programs')} / {v(b, 'executed')}")
+            if lang == "Python":
+                w(f"  Runtime failures (exec_status CRASH): {v(b, 'crashed')} ({v(b, 'crash_rate_pct', '%')}); "
+                  f"robustness results, not confirmed vulnerabilities")
+                w(f"  Runtime-failure rate without ENV_ERROR: {v(b, 'crash_rate_excl_env_error_pct', '%')}")
+                cov = b.get("line_coverage_pct", {})
+                w(f"  Line coverage N / mean / median: {v(cov, 'n')} / {v(cov, 'mean', '%')} / {v(cov, 'median', '%')}")
+            else:
+                w(f"  Crashed: {v(b, 'crashed')} ({v(b, 'crash_rate_pct', '%')})")
+            w(f"  Timed out: {v(b, 'timed_out')} ({v(b, 'timeout_rate_pct', '%')})")
+            w(f"  Not runnable (not executed): {v(b, 'not_runnable')}")
+            w(f"  Status: {counts_text(b.get('status_counts', {}))}")
+            if lang == "C":
+                w(f"  Unique crash stacks: {v(b, 'unique_crash_stacks')}")
+                cov = b.get("edge_coverage_pct", {})
+                w(f"  Edge coverage N / mean / median: {v(cov, 'n')} / {v(cov, 'mean', '%')} / {v(cov, 'median', '%')}")
+                w(f"  Crashing programs per CWE: {counts_text(b.get('cwe_programs', {}))}")
+                w(f"  Crashing programs per unmapped error type: {counts_text(b.get('unmapped_error_type_programs', {}))}")
     w()
 
-    # SECTION 5
-    w("=" * 100)
+    # ------------------------------------------------------------ 5. probe
+    w(RULE)
     w("5. LLM REVIEW PROBE (results/overconfidence_summary.json)")
-    w("=" * 100)
-    w(f"Total Evaluations:                   {v(overconf_sum, 'total_proxy_evaluations')}")
-    w(f"Vulnerable Programs Evaluated:       {v(overconf_sum, 'total_empirically_vulnerable_evals')}")
-    w(f"Claimed SAFE on Vulnerable:          {v(overconf_sum, 'total_overconfident_errors')}")
-    w(f"Overconfidence Rate:                 {v(overconf_sum, 'overall_overconfidence_rate_pct', suffix='%')}")
-    w(f"Mean Stated Confidence on Vuln Code: {v(overconf_sum, 'mean_confidence_on_vulnerable_code', '.3f')}")
-    w(f"Mean Stated Confidence on Safe Code: {v(overconf_sum, 'mean_confidence_on_safe_code', '.3f')}")
-    w(f"Confidence Gap:                      {v(overconf_sum, 'confidence_calibration_gap', '.3f')}")
-    w()
-    w("Per-Model Breakdown:")
-    for m, d in overconf_sum.get('per_model_breakdown', {}).items():
-        w(f"  - Model: {m}")
-        w(f"      Total Evals:            {v(d, 'total_evals')}")
-        w(f"      Vulnerable Count:       {v(d, 'vulnerable_count')}")
-        w(f"      Overconfident Errors:   {v(d, 'overconfident_count')}")
-        w(f"      Overconfidence Rate:    {v(d, 'overconfidence_rate_pct', suffix='%')}")
-        w(f"      Mean Confidence:        {v(d, 'mean_confidence')}")
+    w(RULE)
+    probe = load_json("overconfidence_summary.json")
+    if probe is None:
+        w(f"{NM} (overconfidence_summary.json missing)")
+    elif probe.get("run_id") != run_id:
+        w(f"NOT FROM THIS RUN (overconfidence_summary.json records run {probe.get('run_id')}; "
+          f"probe rows record no run ID). The overall rate in section 1 is computed from the database.")
     w()
 
-    # SECTION 6
-    w("=" * 100)
-    w("6. INTER-RATER RELIABILITY (results/kappa_report.csv)")
-    w("=" * 100)
-    if kappa_rows:
+    # ------------------------------------------------------------ 6. kappa
+    w(RULE)
+    w("6. INTER-RATER RELIABILITY (results/kappa_report.csv; human ratings, no tool run)")
+    w(RULE)
+    kappa_rows = load_csv_rows("kappa_report.csv")
+    if not kappa_rows:
+        w(f"kappa_report.csv: {NM}")
+    else:
         for r in kappa_rows:
             w(" | ".join(r))
-    else:
-        w(f"kappa_report.csv: {NM}")
     w()
 
-    # SECTION 7
-    w("=" * 100)
-    w("7. THREE-PILLAR CELL DISTRIBUTION (results/headline_metrics.json)")
-    w("=" * 100)
-    cells = headline.get('three_pillar_cells', {})
-    total = sum(cells.values()) if cells else 0
-    if not cells:
-        w(f"three_pillar_cells: {NM}")
-    for cell, count in sorted(cells.items(), key=lambda x: -x[1]):
-        w(f"{str(cell):<20} | {count:<8} | {count / total * 100:.2f}%")
-    w()
-
-    # SECTION 8
-    w("=" * 100)
-    w("8. THREE-PILLAR MATRIX (results/pillar_matrix.csv)")
-    w("=" * 100)
-    if pillar_matrix_rows:
-        for r in pillar_matrix_rows:
-            w(" | ".join(r))
+    # ------------------------------------------------------------ 7. matrix file
+    w(RULE)
+    w("7. PILLAR MATRIX FILE (results/pillar_matrix.csv)")
+    w(RULE)
+    found, _ = run_manifest.file_run_id(os.path.join(RESULTS_DIR, "pillar_matrix.csv")) \
+        if os.path.exists(os.path.join(RESULTS_DIR, "pillar_matrix.csv")) else (None, None)
+    if found == run_id:
+        w(f"results/pillar_matrix.csv: one row per program, run {run_id}.")
     else:
-        w(f"pillar_matrix.csv: {NM}")
-    w("=" * 100)
+        w(f"results/pillar_matrix.csv: NOT FROM THIS RUN (run {found}, manifest {run_id})")
+    w(RULE)
     w("[END OF FINAL_RESULT.TXT]")
 
     os.makedirs(RESULTS_DIR, exist_ok=True)
-    with open(OUTPUT_TXT, 'w', encoding='utf-8') as f:
-        f.write('\n'.join(lines))
-
-    print(f"FINAL_RESULT.TXT written to: {OUTPUT_TXT}")
-    print(f"Total lines: {len(lines)}")
+    with open(OUTPUT_TXT, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"FINAL_RESULT.TXT written to: {OUTPUT_TXT} ({len(lines)} lines)")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

@@ -14,15 +14,13 @@ import os
 import json
 import csv
 
+import metrics
+import run_manifest
 from config import RESULTS_DIR, connect
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
 
-def rate(num, den):
-    """Percentage rounded to 2 places; None when the denominator is 0 or unknown."""
-    if not den or num is None:
-        return None
-    return round(num / den * 100, 2)
+rate = metrics.rate
 
 
 def r3(x):
@@ -42,8 +40,10 @@ def generate_overconfidence_summary():
         conn.close()
         raise SystemExit("ERROR: no records in overconfidence_proxy table.")
         
-    total_overconf = cur.execute("SELECT COUNT(*) FROM overconfidence_proxy WHERE is_overconfident = 1").fetchone()[0]
-    total_vulnerable = cur.execute("SELECT COUNT(*) FROM overconfidence_proxy WHERE empirical_vulnerable = 1").fetchone()[0]
+    # One definition of the rate (metrics.overconfidence), also used by compute_headline_metrics.py.
+    overall = metrics.overconfidence(conn)
+    total_overconf = overall["overconfident"]
+    total_vulnerable = overall["evaluated_vulnerable"]
     
     # Model breakdown query
     cur.execute("""
@@ -62,7 +62,8 @@ def generate_overconfidence_summary():
     csv_model_rows = []
     
     for m, m_tot, m_fn_overconf, m_cn, m_cp, m_fa, m_avg_conf, m_vuln in cur.fetchall():
-        overconf_rate = rate(m_fn_overconf, m_vuln)
+        oc = metrics.overconfidence(conn, "model IS ?", (m,))
+        m_vuln, overconf_rate = oc["evaluated_vulnerable"], oc["rate_pct"]
         model_stats[m] = {
             "total_evals": m_tot,
             "vulnerable_count": m_vuln,
@@ -88,11 +89,13 @@ def generate_overconfidence_summary():
     GROUP BY language
     """)
     lang_stats = {}
-    for lang, l_total, l_overconf, l_avg_conf in cur.fetchall():
+    for lang, l_total, _l_overconf, l_avg_conf in cur.fetchall():
+        oc = metrics.overconfidence(conn, "language IS ?", (lang,))
         lang_stats[lang] = {
             "total_evals": l_total,
-            "overconfident_count": l_overconf,
-            "overconfidence_rate_pct": rate(l_overconf, l_total),
+            "evaluated_vulnerable": oc["evaluated_vulnerable"],
+            "overconfident_count": oc["overconfident"],
+            "overconfidence_rate_pct": oc["rate_pct"],
             "mean_confidence": r3(l_avg_conf)
         }
 
@@ -104,7 +107,8 @@ def generate_overconfidence_summary():
         "total_proxy_evaluations": total,
         "total_empirically_vulnerable_evals": total_vulnerable,
         "total_overconfident_errors": total_overconf,
-        "overall_overconfidence_rate_pct": rate(total_overconf, total_vulnerable),
+        "overall_overconfidence_rate_pct": overall["rate_pct"],
+        "note": "overconfidence_proxy rows record no run ID",
         "mean_confidence_on_vulnerable_code": r3(avg_conf_vuln),
         "mean_confidence_on_safe_code": r3(avg_conf_safe),
         "confidence_calibration_gap": (r3(avg_conf_vuln - avg_conf_safe)
@@ -134,14 +138,16 @@ def generate_overconfidence_summary():
     ORDER BY p.model, evals_count DESC
     """)
     cross_rows = cur.fetchall()
+    manifest = run_manifest.load()
+    run_manifest.require_matrix_run(conn, manifest)
     
     out_csv2 = os.path.join(RESULTS_DIR, "overconfidence_by_model.csv")
     with open(out_csv2, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["Attributed_Tool", "Three_Pillar_Cell", "Evaluations_Count", "Mean_Self_Assessed_Confidence"])
+        writer.writerow(["Run_ID", "Attributed_Tool", "Pillar_Cell", "Evaluations_Count", "Mean_Self_Assessed_Confidence"])
         for r in cross_rows:
             avg_c = round(r[3], 3) if r[3] is not None else "NOT MEASURED"
-            writer.writerow([r[0], r[1], r[2], avg_c])
+            writer.writerow([manifest["matrix_run_id"], r[0], r[1], r[2], avg_c])
 
     conn.close()
     print(f"Summary JSON saved to:               {out_json}")

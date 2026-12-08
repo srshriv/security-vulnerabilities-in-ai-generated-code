@@ -262,18 +262,25 @@ CREATE TABLE IF NOT EXISTS dynamic_runs (
     manifest_path TEXT
 );
 
--- cbmc_sat: whole-program runs only: 1 for SAT, 0 for UNSAT_BOUNDED, NULL otherwise
--- (including programs analysed per function). formal_function_flag as in formal_results.
--- cell_label uses the whole-program formal flag; cell_label_incl_functions uses
--- formal_flag OR formal_function_flag. klee_error: KLEE error kinds (JSON list).
+-- One row per program of analysis_set, from one run of build_pillar_matrix.py (run_id =
+-- matrix_run_id of results/run_manifest.json). Pillars per language: config.PILLARS_BY_LANGUAGE.
+-- *_state: FLAGGED, NOT_FLAGGED, NOT_RUN, NOT_APPLICABLE (config.PILLAR_STATES); a pillar that
+-- does not exist for the language is NOT_APPLICABLE, never 0. Columns without suffix use the
+-- whole-program formal variant, *_incl_functions also counts --function SAT (config.FORMAL_VARIANTS).
+-- static_flagged / afl_crashed / cbmc_sat: 1 / 0, NULL when not run or not applicable
+-- (afl_crashed: C only; cbmc_sat: whole-program runs only). asan_confirmed: CBMC replay CONFIRMED
+-- (never the dynamic flag). *_cwes / dynamic_cwe: JSON lists of every CWE of a flagged pillar.
+-- cell_label: flagged pillars of the language, INCOMPLETE when a pillar of it is NOT_RUN.
+-- classification: config.CLASSIFICATIONS. cwe_family_agreement_status: AGREE, PARTIAL,
+-- DISAGREE, NO_CWE, FEWER_THAN_TWO_FLAGGED (cwe_families.json); cwe_family_agreement: JSON detail.
 CREATE TABLE IF NOT EXISTS pillar_matrix (
     program_id TEXT PRIMARY KEY REFERENCES filtered_files(program_id),
     model TEXT,
     language TEXT,
-    static_flagged INTEGER DEFAULT 0,
-    cbmc_sat INTEGER DEFAULT 0,
-    asan_confirmed INTEGER DEFAULT 0,
-    afl_crashed INTEGER DEFAULT 0,
+    static_flagged INTEGER,
+    cbmc_sat INTEGER,
+    asan_confirmed INTEGER,
+    afl_crashed INTEGER,
     dynamic_cwe TEXT,
     edge_coverage_pct REAL,
     classification TEXT,
@@ -281,7 +288,29 @@ CREATE TABLE IF NOT EXISTS pillar_matrix (
     cbmc_status TEXT,
     klee_error TEXT,
     formal_function_flag INTEGER,
-    cell_label_incl_functions TEXT
+    cell_label_incl_functions TEXT,
+    run_id TEXT,
+    static_state TEXT,
+    static_cwes TEXT,
+    formal_state TEXT,
+    formal_state_incl_functions TEXT,
+    cbmc_entry TEXT,
+    formal_cwes TEXT,
+    formal_cwes_incl_functions TEXT,
+    cbmc_replay_result TEXT,
+    asan_confirmed_incl_functions INTEGER,
+    dynamic_state TEXT,
+    dynamic_method TEXT,
+    dynamic_exec_status TEXT,
+    sanitizer_crash INTEGER,
+    line_coverage_pct REAL,
+    classification_incl_functions TEXT,
+    pillars_flagged INTEGER,
+    pillars_flagged_incl_functions INTEGER,
+    cwe_family_agreement_status TEXT,
+    cwe_family_agreement TEXT,
+    cwe_family_agreement_status_incl_functions TEXT,
+    cwe_family_agreement_incl_functions TEXT
 );
 
 CREATE TABLE IF NOT EXISTS rater_decisions (

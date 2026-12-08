@@ -1,178 +1,358 @@
 """
 build_pillar_matrix.py
 ----------------------
-Reconstructs the Three-Pillar Matrix (Static, Formal, Dynamic) across all analyzed programs:
-1. Performs three-way LEFT JOIN:
-   - analysis_set (view built by build_analysis_set.py)
-   - static_results, through static_flag.flagged_programs (main setting of
-     config.STATIC_FLAG_SETTINGS)
-   - formal_results (CBMC status; KLEE errors kept in their own column)
-   - dynamic_results of the newest complete dynamic run (dynamic_common.select_run):
-     Dynamic=1 when exec_status = 'CRASH' (AFL++ crash on C, unhandled exception or
-     signal in scripted Python execution). dynamic_cwe = JSON list of mapped CWEs.
-     edge_coverage_pct: C edge coverage only. Without a complete dynamic run every
-     program has Dynamic=0 and a warning is printed (three-state pillars: Phase 6).
-2. Classifies each program into one of 8 mutually exclusive cells:
-   (Formal=1 means formal_results.formal_flag = 1: a whole-program CBMC run is SAT.
-   cell_label_incl_functions also counts formal_function_flag, SAT of --function runs
-   on files without main. KLEE errors do not count.)
-   - ALL_THREE        (Static=1, Formal=1, Dynamic=1)
-   - STATIC_FORMAL    (Static=1, Formal=1, Dynamic=0)
-   - STATIC_DYNAMIC   (Static=1, Formal=0, Dynamic=1)
-   - FORMAL_DYNAMIC   (Static=0, Formal=1, Dynamic=1)
-   - STATIC_ONLY      (Static=1, Formal=0, Dynamic=0) -> Candidate Static FP
-   - FORMAL_ONLY      (Static=0, Formal=1, Dynamic=0)
-   - DYNAMIC_ONLY     (Static=0, Formal=0, Dynamic=1) -> Dynamic-only discovery
-   - NONE             (Static=0, Formal=0, Dynamic=0)
-3. Assigns definitive research classification label:
-   - CONFIRMED_VULNERABLE (>= 2 pillars agree or dynamic crash confirmed)
-   - STATIC_FP_RISK (Static only, formal UNSAT and dynamic clean)
-   - PROVEN_SAFE (No tool flagged, formal verified, dynamic clean)
-   - DYNAMIC_DISCOVERY (Dynamic finding without static signature)
-4. Populates `pillar_matrix` table in `corpus.db`.
+Builds the pillar matrix: one row per program of analysis_set, per language.
+
+Pillars per language (config.PILLARS_BY_LANGUAGE): C static, formal, dynamic; Python
+static and dynamic (scripted execution); JavaScript static only. A pillar that does not
+exist for a language is NOT_APPLICABLE, never 0.
+
+Inputs (each from one run; the run IDs go into the manifest):
+  static   static_program_flags / static_results of the stored run of run_static.py:
+           FLAGGED = a qualifying finding under the main setting (static_flag.py);
+           NOT_FLAGGED = every required static tool OK and no qualifying finding;
+           NOT_RUN otherwise. static_cwes = CWEs of the qualifying findings.
+  formal   formal_results of the stored run of run_cbmc_batch.py (C only), two variants
+           (config.FORMAL_VARIANTS): FLAGGED = formal_flag (whole-program SAT), or also
+           formal_function_flag (incl. functions); NOT_FLAGGED = cbmc_status UNSAT_BOUNDED or
+           ASSERTION_ONLY (whole-program variant: whole-program runs only); NOT_RUN
+           otherwise. formal_cwes = cbmc_cwes of a flagged program.
+  dynamic  dynamic_results of the newest complete dynamic run (C, Python): FLAGGED =
+           exec_status CRASH; NOT_FLAGGED = another status of config.DYNAMIC_EXECUTED;
+           NOT_RUN otherwise. dynamic_cwe = JSON list of every mapped CWE of the crash
+           stacks (C). sanitizer_crash (C) = a crash stack carries a sanitizer error type.
+
+Per program and formal variant:
+  cell_label       the flagged pillars of the language (ALL_THREE, STATIC_FORMAL, ...,
+                   STATIC_ONLY, NONE) when every pillar of the language ran;
+                   INCOMPLETE when one of them is NOT_RUN
+  classification   config.CLASSIFICATIONS (CONFIRMED only for C, RUNTIME_FAILURE for a
+                   Python crash, CLEARED only for C)
+  pillars_flagged  number of pillars FLAGGED
+  cwe_family_agreement / _status: whether the flagged pillars agree on a CWE family
+                   (cwe_families.json): AGREE (one family shared by every flagged pillar),
+                   PARTIAL (only some pairs share one), DISAGREE, NO_CWE (a flagged pillar
+                   has no mapped CWE), FEWER_THAN_TWO_FLAGGED
+Columns without suffix use the whole-program variant; *_incl_functions the other.
+asan_confirmed = CBMC replay CONFIRMED (whole-program runs); never the dynamic flag.
+afl_crashed = C dynamic crash only (NULL for other languages and C programs not executed).
+
+Writes pillar_matrix (rows of this run only), results/pillar_matrix.csv (Run_ID column) and
+the run manifest (results/run_manifest.json, results/matrix/<run_id>/manifest.json).
 """
 
 import csv
+import json
+import sys
+from datetime import datetime, timezone
 
-from config import connect, results_path
+import config
+import cwe_families
 import dynamic_common
+import formal_common as fc
+import run_manifest
 import static_flag
+from config import connect, results_path
 
-def cell_of(s, f, d):
-    """One of the 8 Venn / UpSet cells from the static, formal and dynamic flags."""
-    name = "_".join(n for n, flag in (("STATIC", s), ("FORMAL", f), ("DYNAMIC", d)) if flag)
-    return {"STATIC_FORMAL_DYNAMIC": "ALL_THREE", "STATIC": "STATIC_ONLY", "FORMAL": "FORMAL_ONLY",
-            "DYNAMIC": "DYNAMIC_ONLY", "": "NONE"}.get(name, name)
+VARIANT_SUFFIX = {"whole_program": "", "whole_program_plus_functions": "_incl_functions"}
+SHORT = {"static": "S", "formal": "F", "dynamic": "D"}
 
 
-def classify_cell(cell):
-    if cell in ('ALL_THREE', 'STATIC_FORMAL', 'STATIC_DYNAMIC', 'FORMAL_DYNAMIC'):
-        return 'CONFIRMED_VULNERABLE'
-    return {'STATIC_ONLY': 'STATIC_FP_RISK', 'DYNAMIC_ONLY': 'DYNAMIC_DISCOVERY',
-            'FORMAL_ONLY': 'FORMAL_SAT_UNFLAGGED'}.get(cell, 'PROVEN_SAFE')
+# ---------------------------------------------------------------- pillar states
+
+def static_state(flagged, complete):
+    if flagged:
+        return "FLAGGED"
+    return "NOT_FLAGGED" if complete else "NOT_RUN"
 
 
-def build_matrix():
-    print("=" * 70)
-    print("BUILDING THREE-PILLAR MATRIX")
-    print("=" * 70)
-    
-    conn = connect()
-    cur = conn.cursor()
-    
-    # Statically flagged = at least one security finding under the main setting
-    # (static_flag.py, config.STATIC_FLAG_SETTINGS).
-    flagged = static_flag.flagged_programs(conn)
+def formal_state(language, variant, cbmc_status, cbmc_entry, formal_flag, formal_function_flag):
+    if "formal" not in config.PILLARS_BY_LANGUAGE.get(language, ()):
+        return "NOT_APPLICABLE"
+    whole = variant == "whole_program"
+    if formal_flag == 1 or (not whole and formal_function_flag == 1):
+        return "FLAGGED"
+    if cbmc_status in config.FORMAL_NOT_FLAGGED_STATUSES and (cbmc_entry == "main" or not whole):
+        return "NOT_FLAGGED"
+    return "NOT_RUN"
 
-    cur.execute("DELETE FROM pillar_matrix")
-    conn.commit()
-    
-    query = """
-    SELECT 
-        f.program_id, f.model, f.language,
-        fr.cbmc_status as cbmc_status,
-        fr.cbmc_entry as cbmc_entry,
-        fr.formal_flag as formal_flag,
-        fr.formal_function_flag as formal_function_flag,
-        fr.klee_error as klee_error,
-        COALESCE(d.dynamic_flagged, 0) as dynamic_flagged,
-        d.dynamic_cwe as dynamic_cwe,
-        d.edge_coverage_pct as edge_coverage_pct
 
-    FROM analysis_set f
-    LEFT JOIN formal_results fr ON f.program_id = fr.program_id
-    LEFT JOIN (
-        SELECT
-            program_id,
-            CASE WHEN exec_status = 'CRASH' THEN 1 ELSE 0 END as dynamic_flagged,
-            dynamic_cwes as dynamic_cwe,
-            edge_coverage_pct
-        FROM dynamic_results
-        WHERE run_id = ?
-    ) d ON f.program_id = d.program_id
-    GROUP BY f.program_id
-    ORDER BY f.id ASC
+def dynamic_state(language, exec_status):
+    if "dynamic" not in config.PILLARS_BY_LANGUAGE.get(language, ()):
+        return "NOT_APPLICABLE"
+    if exec_status == "CRASH":
+        return "FLAGGED"
+    if exec_status in config.DYNAMIC_EXECUTED.get(language, ()):
+        return "NOT_FLAGGED"
+    return "NOT_RUN"
+
+
+def cell_of(language, states):
+    """Cell of a program: flagged pillars of the language, or INCOMPLETE. states: {pillar: state}."""
+    pillars = config.PILLARS_BY_LANGUAGE[language]
+    if any(states[p] == "NOT_RUN" for p in pillars):
+        return "INCOMPLETE"
+    flagged = [p for p in pillars if states[p] == "FLAGGED"]
+    if not flagged:
+        return "NONE"
+    if len(flagged) == len(config.PILLARS):
+        return "ALL_THREE"
+    if len(flagged) == 1:
+        return f"{flagged[0].upper()}_ONLY"
+    return "_".join(p.upper() for p in flagged)
+
+
+def sanitizer_crash(crash_stacks):
+    """1 when a crash stack carries a sanitizer error type (not only 'signal:N'), 0 when there
+    are stacks but none does, None without stacks."""
+    if not crash_stacks:
+        return None
+    types = [t for s in crash_stacks for t in s.get("error_types", [])]
+    return int(any(t and not t.startswith("signal:") for t in types))
+
+
+def classify(language, states, rec, variant):
+    """Classification label of one program for one formal variant (see config.CLASSIFICATIONS)."""
+    pillars = config.PILLARS_BY_LANGUAGE[language]
+    any_flag = any(states[p] == "FLAGGED" for p in pillars)
+    whole = variant == "whole_program"
+    if language == "C":
+        replay_ok = rec["cbmc_replay_result"] == "CONFIRMED" and (rec["cbmc_entry"] == "main" or not whole)
+        if (states["dynamic"] == "FLAGGED" and rec["sanitizer_crash"] == 1) or replay_ok:
+            return "CONFIRMED"
+        unsat = rec["cbmc_status"] == "UNSAT_BOUNDED" and (rec["cbmc_entry"] == "main" or not whole)
+        cov = rec["edge_coverage_pct"]
+        if unsat and rec["exec_status"] == "NO_CRASH" and cov is not None \
+                and cov >= config.CLEARED_MIN_EDGE_COVERAGE_PCT:
+            return "CLEARED"
+    if language == "Python":
+        s, d = states["static"] == "FLAGGED", states["dynamic"] == "FLAGGED"
+        if s and d:
+            return "FLAGGED_AND_RUNTIME_FAILURE"
+        if d:
+            return "RUNTIME_FAILURE"
+    if any_flag:
+        return "FLAGGED"
+    if all(states[p] == "NOT_FLAGGED" for p in pillars):
+        return "NOT_FLAGGED"
+    return "INCOMPLETE"
+
+
+def cwe_agreement(language, states, cwes):
+    """(status, detail) of CWE-family agreement among the flagged pillars.
+    cwes: {pillar: [CWE, ...]}. detail: {"S-F": [families], ..., "all": [families]} or None."""
+    flagged = [p for p in config.PILLARS_BY_LANGUAGE[language] if states[p] == "FLAGGED"]
+    if len(flagged) < 2:
+        return "FEWER_THAN_TWO_FLAGGED", None
+    fams = {p: cwe_families.families(cwes.get(p)) for p in flagged}
+    if any(not fams[p] for p in flagged):
+        return "NO_CWE", {"pillars_without_cwe": [p for p in flagged if not fams[p]]}
+    detail = {}
+    for i, a in enumerate(flagged):
+        for b in flagged[i + 1:]:
+            detail[f"{SHORT[a]}-{SHORT[b]}"] = sorted(fams[a] & fams[b])
+    common = frozenset.intersection(*fams.values())
+    detail["all"] = sorted(common)
+    if common:
+        return "AGREE", detail
+    if any(v for k, v in detail.items() if k != "all"):
+        return "PARTIAL", detail
+    return "DISAGREE", detail
+
+
+# ---------------------------------------------------------------- inputs
+
+def static_run(conn):
+    runs = [r[0] for r in conn.execute("SELECT DISTINCT run_id FROM static_tool_runs")]
+    if len(runs) > 1:
+        sys.exit(f"ERROR: static_tool_runs holds several runs {runs}; expected one.")
+    return runs[0] if runs else None
+
+
+def formal_run(conn):
+    fc.require_columns(conn)
+    runs = [r[0] for r in conn.execute("SELECT DISTINCT run_id FROM formal_results")]
+    if not runs:
+        return None
+    return fc.current_run(conn)
+
+
+def load_records(conn, dyn_run):
+    q = f"""
+    SELECT a.program_id, a.attributed_tool, a.language,
+           fr.cbmc_status, fr.cbmc_entry, fr.formal_flag, fr.formal_function_flag, fr.klee_error,
+           fr.cbmc_cwes, fr.asan_harness_result,
+           d.exec_status, d.exec_method, d.crash_stacks, d.dynamic_cwes, d.edge_coverage_pct,
+           d.line_coverage_pct
+    FROM {config.ANALYSIS_SET} a
+    LEFT JOIN formal_results fr ON fr.program_id = a.program_id
+    LEFT JOIN dynamic_results d ON d.program_id = a.program_id AND d.run_id = ?
+    ORDER BY a.program_id
     """
-    
-    dyn_run = dynamic_common.select_run(conn, required=False)
-    if dyn_run is None:
-        print("WARNING: no complete dynamic run in dynamic_runs; Dynamic = 0 for every program.")
-    else:
-        print(f"Dynamic run: {dyn_run}")
-    cur.execute(query, (dyn_run,))
-    rows = cur.fetchall()
-    print(f"Classifying {len(rows)} passed programs across 3 pillars...")
-    
-    cell_counts = {}
-    classification_counts = {}
-    
-    cell_counts_incl_functions = {}
+    cols = ("program_id", "attributed_tool", "language", "cbmc_status", "cbmc_entry", "formal_flag",
+            "formal_function_flag", "klee_error", "cbmc_cwes", "cbmc_replay_result", "exec_status",
+            "exec_method", "crash_stacks", "dynamic_cwes", "edge_coverage_pct", "line_coverage_pct")
+    out = []
+    for row in conn.execute(q, (dyn_run,)):
+        r = dict(zip(cols, row))
+        r["crash_stacks"] = fc.loads(r["crash_stacks"]) or []
+        r["cbmc_cwes"] = fc.loads(r["cbmc_cwes"]) or []
+        r["dynamic_cwes"] = fc.loads(r["dynamic_cwes"]) or []
+        r["sanitizer_crash"] = sanitizer_crash(r["crash_stacks"]) if r["language"] == "C" else None
+        out.append(r)
+    return out
 
-    for row in rows:
-        pid, model, lang, cbmc_status, cbmc_entry, formal_flag, formal_function_flag, klee_error, d, dyn_cwe, edge = row
-        s = 1 if pid in flagged else 0
-        # Formal flag = CBMC SAT of a whole-program run only (FIX_PLAN 4.12; Phase 4
-        # decision 3). SAT from --function runs sets formal_function_flag and counts
-        # only in cell_label_incl_functions. KLEE errors (klee_error) never set either.
-        # cbmc_sat: whole-program runs: 1 SAT, 0 UNSAT_BOUNDED, NULL otherwise.
-        f_sat = 1 if formal_flag == 1 else 0
-        f_any = 1 if (formal_flag == 1 or formal_function_flag == 1) else 0
-        cbmc_sat = {'SAT': 1, 'UNSAT_BOUNDED': 0}.get(cbmc_status) if cbmc_entry == 'main' else None
-        cell = cell_of(s, f_sat, d)
-        cell_incl = cell_of(s, f_any, d)
-        cell_counts_incl_functions[cell_incl] = cell_counts_incl_functions.get(cell_incl, 0) + 1
-        classification = classify_cell(cell)
 
-        cell_counts[cell] = cell_counts.get(cell, 0) + 1
-        classification_counts[classification] = classification_counts.get(classification, 0) + 1
-        
-        cur.execute("""
-            INSERT INTO pillar_matrix
-            (program_id, model, language, static_flagged, cbmc_sat, cbmc_status, klee_error, formal_function_flag, asan_confirmed, afl_crashed, dynamic_cwe, edge_coverage_pct, classification, cell_label, cell_label_incl_functions)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(program_id) DO UPDATE SET
-                model = excluded.model, language = excluded.language,
-                static_flagged = excluded.static_flagged, cbmc_sat = excluded.cbmc_sat,
-                cbmc_status = excluded.cbmc_status, klee_error = excluded.klee_error,
-                formal_function_flag = excluded.formal_function_flag,
-                cell_label_incl_functions = excluded.cell_label_incl_functions,
-                asan_confirmed = excluded.asan_confirmed, afl_crashed = excluded.afl_crashed,
-                dynamic_cwe = excluded.dynamic_cwe, edge_coverage_pct = excluded.edge_coverage_pct,
-                classification = excluded.classification, cell_label = excluded.cell_label
-        """, (pid, model, lang, s, cbmc_sat, cbmc_status, klee_error, formal_function_flag, d, d, dyn_cwe, edge, classification, cell, cell_incl))
-        
-    conn.commit()
-    
-    # Export pillar_matrix.csv
-    csv_matrix_path = results_path("pillar_matrix.csv")
-    
-    cur.execute("""
-    SELECT program_id, model, language, static_flagged, cbmc_status, klee_error, formal_function_flag, afl_crashed, dynamic_cwe, edge_coverage_pct, classification, cell_label, cell_label_incl_functions
-    FROM pillar_matrix
-    ORDER BY program_id ASC
-    """)
-    matrix_export_rows = cur.fetchall()
-    
-    with open(csv_matrix_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["Program_ID", "Attributed_Tool", "Language", "Static_Flagged", "CBMC_Status", "KLEE_Error", "Formal_Function_Flag", "Dynamic_Crashed", "Dynamic_CWE", "Edge_Coverage_Pct", "Classification", "Cell_Label", "Cell_Label_Incl_Functions"])
-        writer.writerows(matrix_export_rows)
+def build_row(rec, flagged, static_cwes, complete):
+    """pillar_matrix row (dict) of one program."""
+    lang = rec["language"]
+    if lang not in config.PILLARS_BY_LANGUAGE:
+        sys.exit(f"ERROR: {rec['program_id']}: language {lang!r} has no entry in config.PILLARS_BY_LANGUAGE.")
+    pid = rec["program_id"]
+    s_state = static_state(pid in flagged, complete.get(pid, False))
+    d_state = dynamic_state(lang, rec["exec_status"])
+    is_c = lang == "C"
+    row = {
+        "program_id": pid, "model": rec["attributed_tool"], "language": lang,
+        "static_state": s_state, "dynamic_state": d_state,
+        "static_flagged": {"FLAGGED": 1, "NOT_FLAGGED": 0}.get(s_state),
+        "static_cwes": json.dumps(sorted(static_cwes.get(pid, ()))) if s_state == "FLAGGED" else None,
+        "cbmc_status": rec["cbmc_status"] if is_c else None,
+        "cbmc_entry": rec["cbmc_entry"] if is_c else None,
+        "cbmc_sat": ({"SAT": 1, "UNSAT_BOUNDED": 0}.get(rec["cbmc_status"])
+                     if is_c and rec["cbmc_entry"] == "main" else None),
+        "klee_error": rec["klee_error"] if is_c else None,
+        "formal_function_flag": rec["formal_function_flag"] if is_c else None,
+        "cbmc_replay_result": rec["cbmc_replay_result"] if is_c else None,
+        "asan_confirmed": (int(rec["cbmc_replay_result"] == "CONFIRMED")
+                           if is_c and rec["cbmc_entry"] == "main" and rec["cbmc_replay_result"] else None),
+        "asan_confirmed_incl_functions": (int(rec["cbmc_replay_result"] == "CONFIRMED")
+                                          if is_c and rec["cbmc_replay_result"] else None),
+        "dynamic_exec_status": rec["exec_status"],
+        "dynamic_method": config.DYNAMIC_METHOD_BY_LANGUAGE.get(lang) if d_state != "NOT_APPLICABLE" else None,
+        "afl_crashed": ({"FLAGGED": 1, "NOT_FLAGGED": 0}.get(d_state) if is_c else None),
+        "sanitizer_crash": rec["sanitizer_crash"],
+        "dynamic_cwe": json.dumps(rec["dynamic_cwes"]) if d_state == "FLAGGED" else None,
+        "edge_coverage_pct": rec["edge_coverage_pct"] if is_c else None,
+        "line_coverage_pct": rec["line_coverage_pct"] if lang == "Python" else None,
+    }
+    for variant in config.FORMAL_VARIANTS:
+        sfx = VARIANT_SUFFIX[variant]
+        f_state = formal_state(lang, variant, rec["cbmc_status"], rec["cbmc_entry"], rec["formal_flag"],
+                               rec["formal_function_flag"])
+        states = {"static": s_state, "formal": f_state, "dynamic": d_state}
+        f_cwes = rec["cbmc_cwes"] if f_state == "FLAGGED" else []
+        cwes = {"static": static_cwes.get(pid, ()), "formal": f_cwes, "dynamic": rec["dynamic_cwes"]}
+        status, detail = cwe_agreement(lang, states, cwes)
+        row[f"formal_state{sfx}"] = f_state
+        row[f"formal_cwes{sfx}"] = json.dumps(sorted(f_cwes)) if f_state == "FLAGGED" else None
+        row[f"cell_label{sfx}"] = cell_of(lang, states)
+        row[f"classification{sfx}"] = classify(lang, states, rec, variant)
+        row[f"pillars_flagged{sfx}"] = sum(1 for p in config.PILLARS_BY_LANGUAGE[lang] if states[p] == "FLAGGED")
+        row[f"cwe_family_agreement_status{sfx}"] = status
+        row[f"cwe_family_agreement{sfx}"] = json.dumps(detail) if detail is not None else None
+    return row
 
-    print(f"Pillar Matrix CSV saved to: {csv_matrix_path}")
-    print("\n" + "=" * 70)
-    print("PILLAR MATRIX RECONSTRUCTION COMPLETE:")
-    print("  8-Cell Matrix Distribution:")
-    for c, cnt in sorted(cell_counts.items(), key=lambda x: x[1], reverse=True):
-        print(f"    - {c:<16}: {cnt:>5} ({cnt/max(len(rows),1)*100:.1f}%)")
-    print("  8-Cell Matrix Distribution, formal flag incl. per-function SAT:")
-    for c, cnt in sorted(cell_counts_incl_functions.items(), key=lambda x: x[1], reverse=True):
-        print(f"    - {c:<16}: {cnt:>5} ({cnt/max(len(rows),1)*100:.1f}%)")
-    print("\n  Research Classifications:")
-    for cl, cnt in sorted(classification_counts.items(), key=lambda x: x[1], reverse=True):
-        print(f"    - {cl:<22}: {cnt:>5} ({cnt/max(len(rows),1)*100:.1f}%)")
+
+MATRIX_COLUMNS = (
+    "program_id", "model", "language", "static_state", "static_flagged", "static_cwes",
+    "formal_state", "formal_state_incl_functions", "cbmc_status", "cbmc_entry", "cbmc_sat",
+    "formal_function_flag", "formal_cwes", "formal_cwes_incl_functions", "klee_error",
+    "cbmc_replay_result", "asan_confirmed", "asan_confirmed_incl_functions",
+    "dynamic_state", "dynamic_method", "dynamic_exec_status", "afl_crashed", "sanitizer_crash",
+    "dynamic_cwe", "edge_coverage_pct", "line_coverage_pct",
+    "cell_label", "cell_label_incl_functions", "classification", "classification_incl_functions",
+    "pillars_flagged", "pillars_flagged_incl_functions",
+    "cwe_family_agreement_status", "cwe_family_agreement",
+    "cwe_family_agreement_status_incl_functions", "cwe_family_agreement_incl_functions",
+)
+
+
+def build_matrix(run_id=None):
     print("=" * 70)
-    
-    conn.close()
+    print("BUILDING PILLAR MATRIX (per language)")
+    print("=" * 70)
+    conn = connect()
+    fc.require_view(conn, config.ANALYSIS_SET)
+    started = datetime.now(timezone.utc)
+    run_id = run_id or "matrix-" + started.strftime("%Y%m%dT%H%M%S%fZ")
+
+    s_run = static_run(conn)
+    f_run = formal_run(conn)
+    d_run = dynamic_common.select_run(conn, required=False)
+    for name, rid in (("static", s_run), ("formal", f_run), ("dynamic", d_run)):
+        print(f"{name:<8} run: {rid if rid else 'none (pillar NOT_RUN for every program)'}")
+
+    qualified = static_flag.qualifying(static_flag.load_findings(conn), config.STATIC_FLAG_MAIN_SETTING)
+    flagged = set(static_flag.program_counts(qualified))
+    static_cwes = {}
+    for f in qualified:
+        static_cwes.setdefault(f["program_id"], set()).add(f["cwe"])
+    complete = static_flag.static_ran(conn)
+
+    rows = [build_row(rec, flagged, static_cwes, complete) for rec in load_records(conn, d_run)]
+
+    conn.isolation_level = None
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("DELETE FROM pillar_matrix")
+        cols = ("run_id",) + MATRIX_COLUMNS
+        conn.executemany(f"INSERT INTO pillar_matrix ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                         [(run_id,) + tuple(r[c] for c in MATRIX_COLUMNS) for r in rows])
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+    csv_path = results_path("pillar_matrix.csv")
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["Run_ID"] + ["attributed_tool" if c == "model" else c for c in MATRIX_COLUMNS])
+        for r in rows:
+            w.writerow([run_id] + ["" if r[c] is None else r[c] for c in MATRIX_COLUMNS])
+
+    languages = sorted({r["language"] for r in rows})
+    manifest = {
+        "matrix_run_id": run_id,
+        "created_at": started.isoformat(),
+        "database": config.CORPUS_DB,
+        "languages": languages,
+        "programs": len(rows),
+        "input_runs": {"static": s_run, "formal": f_run, "dynamic": d_run},
+        "config": {
+            "PILLARS_BY_LANGUAGE": config.PILLARS_BY_LANGUAGE,
+            "FORMAL_VARIANTS": list(config.FORMAL_VARIANTS),
+            "STATIC_FLAG_MAIN_SETTING": config.STATIC_FLAG_MAIN_SETTING,
+            "CLEARED_MIN_EDGE_COVERAGE_PCT": config.CLEARED_MIN_EDGE_COVERAGE_PCT,
+            "CWE_FAMILIES_FILE": config.CWE_FAMILIES_FILE,
+        },
+        "outputs": {"pillar_matrix.csv": run_id},
+    }
+    run_manifest.write(manifest)
+
+    print(f"\nPillar matrix: {len(rows)} programs, run {run_id}")
+    for lang in languages:
+        lrows = [r for r in rows if r["language"] == lang]
+        print(f"\n  {lang} ({len(lrows)} programs; pillars: {', '.join(config.PILLARS_BY_LANGUAGE[lang])})")
+        for variant in config.FORMAL_VARIANTS:
+            sfx = VARIANT_SUFFIX[variant]
+            cells = _count(r[f"cell_label{sfx}"] for r in lrows)
+            cls = _count(r[f"classification{sfx}"] for r in lrows)
+            print(f"    [{variant}] cells: {cells}")
+            print(f"    [{variant}] classification: {cls}")
+    print(f"\nCSV: {csv_path}\nManifest: {config.RUN_MANIFEST}")
+    print("=" * 70)
+    return run_id
+
+
+def _count(values):
+    out = {}
+    for v in values:
+        out[v] = out.get(v, 0) + 1
+    return dict(sorted(out.items()))
+
 
 if __name__ == "__main__":
     build_matrix()

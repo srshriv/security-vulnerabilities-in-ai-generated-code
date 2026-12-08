@@ -614,16 +614,20 @@ def test_pillar_matrix_formal_columns(formal_db, results_dir, monkeypatch):
     c.commit()
     c.close()
     monkeypatch.setattr(config, "CORPUS_DB", str(formal_db))
+    monkeypatch.setattr(config, "RUN_MANIFEST", str(results_dir / "run_manifest.json"))
+    monkeypatch.setattr(config, "MATRIX_RUNS_DIR", str(results_dir / "matrix"))
     build_pillar_matrix.build_matrix()
     c = sqlite3.connect(formal_db)
     rows = {r[0]: r[1:] for r in c.execute(
-        "SELECT program_id, cbmc_status, cbmc_sat, formal_function_flag, klee_error, cell_label, "
-        "cell_label_incl_functions FROM pillar_matrix")}
+        "SELECT program_id, cbmc_status, cbmc_sat, formal_function_flag, klee_error, formal_state, "
+        "formal_state_incl_functions, cell_label, cell_label_incl_functions FROM pillar_matrix")}
     c.close()
-    assert rows["prog_000001"] == ("SAT", 1, 0, '["ptr"]', "FORMAL_ONLY", "FORMAL_ONLY")
-    # per-function SAT: only in the second cell label; cbmc_sat is for whole-program runs only
-    assert rows["prog_000002"] == ("SAT", None, 1, None, "NONE", "FORMAL_ONLY")
+    # no static and no dynamic run: those pillars are NOT_RUN, so every cell is INCOMPLETE
+    assert rows["prog_000001"] == ("SAT", 1, 0, '["ptr"]', "FLAGGED", "FLAGGED", "INCOMPLETE", "INCOMPLETE")
+    # per-function SAT: flagged only in the second variant; no whole-program run -> NOT_RUN there
+    assert rows["prog_000002"] == ("SAT", None, 1, None, "NOT_RUN", "FLAGGED", "INCOMPLETE", "INCOMPLETE")
     assert rows["prog_000003"][:3] == ("NOT_RUN", None, None)
+    assert rows["prog_000003"][4:6] == ("NOT_RUN", "NOT_RUN")
     # a KLEE error alone never sets a formal flag
     c = sqlite3.connect(formal_db)
     c.execute("UPDATE formal_results SET cbmc_status='UNSAT_BOUNDED', formal_flag=0 WHERE program_id='prog_000001'")
@@ -631,8 +635,8 @@ def test_pillar_matrix_formal_columns(formal_db, results_dir, monkeypatch):
     c.close()
     build_pillar_matrix.build_matrix()
     c = sqlite3.connect(formal_db)
-    assert c.execute("SELECT cbmc_sat, cell_label FROM pillar_matrix WHERE program_id='prog_000001'").fetchone() \
-        == (0, "NONE")
+    assert c.execute("SELECT cbmc_sat, formal_state FROM pillar_matrix WHERE program_id='prog_000001'").fetchone() \
+        == (0, "NOT_FLAGGED")
     c.close()
 
 
@@ -735,9 +739,11 @@ def test_formal_flags():
 
 def test_pillar_cells():
     import build_pillar_matrix as b
-    assert b.cell_of(1, 1, 1) == "ALL_THREE" and b.cell_of(0, 0, 0) == "NONE"
-    assert b.cell_of(1, 0, 1) == "STATIC_DYNAMIC" and b.cell_of(0, 1, 0) == "FORMAL_ONLY"
-    assert b.classify_cell("FORMAL_DYNAMIC") == "CONFIRMED_VULNERABLE"
+    F, N = "FLAGGED", "NOT_FLAGGED"
+    assert b.cell_of("C", {"static": F, "formal": F, "dynamic": F}) == "ALL_THREE"
+    assert b.cell_of("C", {"static": N, "formal": N, "dynamic": N}) == "NONE"
+    assert b.cell_of("C", {"static": F, "formal": N, "dynamic": F}) == "STATIC_DYNAMIC"
+    assert b.cell_of("C", {"static": N, "formal": F, "dynamic": N}) == "FORMAL_ONLY"
 
 
 def test_assertion_only_program_stored_without_flag(formal_db, monkeypatch):
@@ -791,6 +797,9 @@ def test_calibration_runs_cbmc_like_the_corpus(tmp_path, results_dir, monkeypatc
     import csv
     row = list(csv.DictReader(open(results_dir / "calibration" / "C1" / "results.csv")))[0]
     assert row["mapped_cwes"] == '["CWE-119"]' and row["manifest_cwe_among_mapped"] == "0"   # manifest says 787
+    assert row["manifest_cwe_family_match"] == "1"           # CWE-787 is in the CWE-119 family
+    assert s["flagged_files_matching_manifest_cwe"] == {
+        "whole_program": {"exact": 0, "family": 1}, "whole_program_plus_functions": {"exact": 0, "family": 1}}
 
 
 def test_shipped_calibration_set_reports_not_run(capsys):

@@ -17,7 +17,9 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import seaborn as sns
 from config import RESULTS_DIR, CORPUS_DB, connect
+import run_manifest
 import static_flag
+from build_pillar_matrix import static_run
 
 DB_PATH = CORPUS_DB
 os.makedirs(RESULTS_DIR, exist_ok=True)
@@ -29,6 +31,7 @@ def generate_static_tool_overlap_figure(variant, setting, include_author_mapping
 
     conn = connect(read_only=True)
     q = static_flag.qualifying(static_flag.load_findings(conn), setting, include_author_mapping)
+    s_run = static_run(conn)
     conn.close()
     per_tool = {}
     for f in q:
@@ -72,8 +75,8 @@ def generate_static_tool_overlap_figure(variant, setting, include_author_mapping
     
     png_path = os.path.join(RESULTS_DIR, f"static_tool_overlap_{variant}.png")
     pdf_path = os.path.join(RESULTS_DIR, f"static_tool_overlap_{variant}.pdf")
-    plt.savefig(png_path, dpi=300, bbox_inches='tight')
-    plt.savefig(pdf_path, dpi=300, bbox_inches='tight')
+    plt.savefig(png_path, dpi=300, bbox_inches='tight', metadata=run_manifest.png_metadata(s_run))
+    plt.savefig(pdf_path, dpi=300, bbox_inches='tight', metadata={"Subject": f"run_id {s_run}"})
     plt.close()
     
     print(f"Figure 4 PNG saved to: {png_path}")

@@ -38,6 +38,7 @@ import sys
 import config
 import dynamic_common as dc
 import formal_common as fc
+import metrics
 
 STATUS_ORDER = ("CRASH", "TIMEOUT", "NO_CRASH", "ENV_ERROR", "INPUT_ERROR", "EXIT_NONZERO", "FUZZ_ERROR",
                 "BUILD_FAILED", "NO_ENTRY_POINT", "NOT_RUNNABLE", "NOT_SUPPORTED", "SANDBOX_ERROR")
@@ -47,8 +48,7 @@ def _status_key(status):
     return (STATUS_ORDER.index(status) if status in STATUS_ORDER else len(STATUS_ORDER), status)
 
 
-def rate(num, den):
-    return round(100.0 * num / den, 2) if den else None
+rate = metrics.rate
 
 
 def percentile(sorted_vals, p):
@@ -72,14 +72,15 @@ def block(rows, language):
     status = {}
     for r in rows:
         status[r["exec_status"]] = status.get(r["exec_status"], 0) + 1
-    executed = sum(status.get(s, 0) for s in config.DYNAMIC_EXECUTED.get(language, ()))
+    cr = metrics.crash_rate([r["exec_status"] for r in rows], language)
+    executed = cr["executed"] if cr else 0
     crash = status.get("CRASH", 0)
     out = {
         "programs": len(rows),
         "status_counts": {s: status[s] for s in sorted(status, key=_status_key)},
         "executed": executed,
         "crashed": crash,
-        "crash_rate_pct": rate(crash, executed),
+        "crash_rate_pct": cr["rate_pct"] if cr else None,
         "timed_out": status.get("TIMEOUT", 0),
         "timeout_rate_pct": rate(status.get("TIMEOUT", 0), executed),
         "not_runnable": status.get("NOT_RUNNABLE", 0),

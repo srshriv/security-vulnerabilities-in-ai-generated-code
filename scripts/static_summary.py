@@ -148,9 +148,9 @@ def compute_summary(db_path=None):
         json.dump(summary, f, indent=2)
     csv_path = results_path("static_density.csv")
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(density_rows[0].keys()) if density_rows else ["variant"])
+        w = csv.DictWriter(f, fieldnames=["Run_ID"] + (list(density_rows[0].keys()) if density_rows else ["variant"]))
         w.writeheader()
-        w.writerows(density_rows)
+        w.writerows([dict(r, Run_ID=run_id) for r in density_rows])
 
     print(f"Static run {run_id}: {len(programs)} programs, {n_complete} with every static tool OK")
     for tool, st in sorted(status.items()):

@@ -38,16 +38,17 @@ def run_all(limit=None):
     run_step("run_dynamic.py", "Dynamic pillar: AFL++ (C), scripted execution (Python), in the sandbox",
              limit_args)
     run_step("dynamic_summary.py", "Dynamic summary & CSV exports (newest complete dynamic run)")
+    run_step("build_pillar_matrix.py", "Pillar matrix per language & CSV; run manifest")
     run_step("run_overconfidence_proxy.py", "LLM review probe")
     run_step("overconfidence_summary.py", "LLM review probe summary & CSV exports")
-    run_step("build_pillar_matrix.py", "Three-pillar matrix & CSV")
-    run_step("compute_headline_metrics.py", "Headline metrics")
+    run_step("compute_headline_metrics.py", "Headline metrics per language and formal variant")
     run_step("kappa_report.py", "Kappa report from human ratings")
     run_step("coverage_violin.py", "Figure: coverage violin plot")
-    run_step("upset_plot.py", "Figure: pillar overlap bar chart")
-    run_step("cwe_heatmap.py", "Figure: CWE heatmap")
+    run_step("upset_plot.py", "Figure: UpSet plots of pillar agreement per language")
+    run_step("cwe_heatmap.py", "Figure: CWE heatmap per 100 programs")
     run_step("static_overlap.py", "Figure: static tool overlap")
-    run_step("list_all_outputs.py", "Check that output files exist")
+    run_step("generate_final_result_doc.py", "FINAL_RESULT.TXT from this run's files")
+    run_step("list_all_outputs.py", "Check outputs exist and match the run manifest")
 
     print("\nAll steps finished.")
 

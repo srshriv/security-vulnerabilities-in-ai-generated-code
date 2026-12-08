@@ -13,9 +13,12 @@ same CBMC flags, unwind bound, time limit and sandbox; files without main are an
 per function). Output, under results/calibration/<run_id>/:
   cbmc/          raw CBMC XML
   results.csv    file, cve, cwe, cbmc_status, entry, functions, failing property classes,
-                 mapped CWEs (cbmc_cwe_map.json), whether the manifest CWE is among them, error
+                 mapped CWEs (cbmc_cwe_map.json), whether the manifest CWE is among them
+                 (exact), whether it shares a CWE family with one of them (cwe_families.json,
+                 author mapping: a manifest CWE-787 matches a CBMC CWE-119), error
   summary.json   counts per status; formally flagged files whole-program only and
-                 whole-program plus per-function (Big-Vul files often have no main)
+                 whole-program plus per-function (Big-Vul files often have no main); files
+                 whose manifest CWE matches a mapped CBMC CWE, exact and by family, for both
 Nothing is written to the database.
 
 With no .c files and no manifest rows it prints "NOT RUN: add files" and exits 0.
@@ -30,6 +33,7 @@ import sys
 from datetime import datetime, timezone
 
 import config
+import cwe_families
 import run_cbmc_batch
 
 
@@ -55,6 +59,17 @@ def read_manifest(directory):
     problems += [f"listed more than once: {f}" for f in sorted({f for f in listed if listed.count(f) > 1})]
     problems += [f"manifest row for {r['file'] or '?'} lacks cve or cwe" for r in rows if not (r["cve"] and r["cwe"])]
     return rows, problems
+
+
+def cwe_match(manifest_cwe, mapped):
+    """(exact, family): 1 when the manifest CWE is among the mapped CBMC CWEs / shares a CWE
+    family with one of them (cwe_families.json). The manifest cell may list several CWEs
+    separated by ';' or ','; any of them counts."""
+    wanted = [c.strip() for c in manifest_cwe.replace(",", ";").split(";") if c.strip()]
+    mapped = mapped or []
+    exact = int(any(c in mapped for c in wanted))
+    family = int(any(cwe_families.same_family(c, m) for c in wanted for m in mapped))
+    return exact, family
 
 
 def main(argv=None):
@@ -83,6 +98,7 @@ def main(argv=None):
 
     table, counts, sandbox_errors = [], {}, 0
     flags = {"whole_program": 0, "whole_program_plus_functions": 0}
+    matched = {v: {"exact": 0, "family": 0} for v in config.FORMAL_VARIANTS}
     for r in rows:
         with open(os.path.join(a.dir, r["file"]), encoding="utf-8", errors="replace") as f:
             source = f.read()
@@ -90,25 +106,32 @@ def main(argv=None):
         p = res["program"]
         sandbox_errors += res["sandbox_errors"]
         counts[p["cbmc_status"]] = counts.get(p["cbmc_status"], 0) + 1
+        exact, family = cwe_match(r["cwe"], p["cwes"])
         table.append([r["file"], r["cve"], r["cwe"], p["cbmc_status"], p["cbmc_entry"],
                       p["cbmc_functions_total"], p["cbmc_functions_sat"],
                       json.dumps(p["property_type"]) if p["property_type"] else "",
                       json.dumps(p["cwes"]) if p["cwes"] else "",
-                      int(r["cwe"] in (p["cwes"] or [])),
+                      exact, family,
                       (p["cbmc_error"] or "")[:300]])
         flag, fn_flag = run_cbmc_batch.formal_flags(p["cbmc_status"], p["cbmc_entry"])
         flags["whole_program"] += flag
         flags["whole_program_plus_functions"] += flag or fn_flag
+        for variant, on in (("whole_program", flag), ("whole_program_plus_functions", flag or fn_flag)):
+            if on:
+                matched[variant]["exact"] += exact
+                matched[variant]["family"] += family
         print(f"  {r['file']:<50} {p['cbmc_status']}")
 
     with open(os.path.join(out, "results.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["file", "cve", "cwe", "cbmc_status", "cbmc_entry", "functions_total", "functions_sat",
-                    "failing_property_classes", "mapped_cwes", "manifest_cwe_among_mapped", "error"])
+                    "failing_property_classes", "mapped_cwes", "manifest_cwe_among_mapped", "manifest_cwe_family_match", "error"])
         w.writerows(table)
     summary = {"run_id": run_id, "directory": os.path.abspath(a.dir), "files": len(rows),
                "status_counts": counts, "sat_files": counts.get("SAT", 0),
-               "formally_flagged_files": flags, "tools": tools,
+               "formally_flagged_files": flags,
+               "flagged_files_matching_manifest_cwe": matched,
+               "cwe_families_file": config.CWE_FAMILIES_FILE, "tools": tools,
                "sandbox_errors": sandbox_errors,
                "config": {"CBMC_UNWIND": config.CBMC_UNWIND, "CBMC_TIMEOUT_SECONDS": config.CBMC_TIMEOUT_SECONDS,
                           "command": run_cbmc_batch.cbmc_command()},
@@ -118,6 +141,8 @@ def main(argv=None):
     print(f"Formally flagged: {flags['whole_program']} of {len(rows)} files whole-program only, "
           f"{flags['whole_program_plus_functions']} of {len(rows)} including per-function SAT; "
           + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+    for variant, m in matched.items():
+        print(f"  [{variant}] flagged files whose manifest CWE matches: exact {m['exact']}, family {m['family']}")
     print(f"Results: {out}")
     return 1 if sandbox_errors else 0
 

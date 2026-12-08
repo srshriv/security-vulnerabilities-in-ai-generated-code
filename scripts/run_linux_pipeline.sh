@@ -33,7 +33,7 @@ python3 scripts/dynamic_summary.py
 echo "==========================================================================="
 echo "STEP 4: Pillar Matrix & Headline Metrics Calculation"
 echo "==========================================================================="
-echo "[4a] Building 3-Pillar Matrix..."
+echo "[4a] Building the pillar matrix per language (writes results/run_manifest.json)..."
 python3 scripts/build_pillar_matrix.py
 
 echo "[4b] Computing Headline Metrics..."
@@ -48,17 +48,20 @@ python3 scripts/kappa_report.py
 echo "[5b] Coverage violin plot..."
 python3 scripts/coverage_violin.py
 
-echo "[5c] Pillar overlap bar chart..."
+echo "[5c] UpSet plots of pillar agreement per language..."
 python3 scripts/upset_plot.py
 
-echo "[5d] CWE heatmap..."
+echo "[5d] CWE heatmap (findings per 100 programs)..."
 python3 scripts/cwe_heatmap.py
 
 echo "[5e] Static overlap plot..."
 python3 scripts/static_overlap.py
 
+echo "[5f] FINAL_RESULT.TXT from this run's files..."
+python3 scripts/generate_final_result_doc.py
+
 echo "==========================================================================="
-echo "STEP 6: Check that output files exist"
+echo "STEP 6: Check that outputs exist and match the run manifest"
 echo "==========================================================================="
 python3 scripts/list_all_outputs.py
 

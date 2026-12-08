@@ -437,3 +437,80 @@ SANITIZER_CWE_MAP_FILE = os.path.join(SCRIPTS_DIR, "asan_to_cwe.json")
 # Python scripted execution: each input is fed on stdin, no arguments. Line coverage
 # (coverage.py) is combined over all inputs.
 DYNAMIC_SCRIPTED_INPUTS = (b"", b"A" * 1024, b"'; DROP TABLE users; --", b"../../../../etc/passwd", b"-1")
+
+# ---------------------------------------------------------------------------
+# Matrix, metrics, report (build_pillar_matrix.py, compute_headline_metrics.py,
+# generate_final_result_doc.py, figures, list_all_outputs.py)
+# ---------------------------------------------------------------------------
+# Pillars per language. A pillar not listed for a language is NOT_APPLICABLE (never 0).
+#   static   every language (static_flag.py, main setting)
+#   formal   C only (CBMC)
+#   dynamic  C: AFL++ fuzzing with sanitizers; Python: scripted execution
+PILLARS = ("static", "formal", "dynamic")
+PILLARS_BY_LANGUAGE = {
+    "C": ("static", "formal", "dynamic"),
+    "Python": ("static", "dynamic"),
+    "JavaScript": ("static",),
+}
+DYNAMIC_METHOD_BY_LANGUAGE = {"C": "AFL++ fuzzing (ASan/UBSan)", "Python": "scripted execution"}
+
+# State of one pillar for one program (pillar_matrix.*_state):
+#   FLAGGED         static: a qualifying finding (main setting); formal: CBMC SAT of the variant;
+#                   dynamic: exec_status CRASH
+#   NOT_FLAGGED     the pillar ran to completion without a flag. static: every required static
+#                   tool OK; formal: cbmc_status UNSAT_BOUNDED or ASSERTION_ONLY (whole-program
+#                   variant: whole-program runs only); dynamic: exec_status in DYNAMIC_EXECUTED
+#                   other than CRASH (a TIMEOUT is not a crash)
+#   NOT_RUN         the pillar exists for the language but gave no result (tool error, timeout,
+#                   parse error, no entry point, build failure, no run, ...); the reason is in
+#                   the stored status columns
+#   NOT_APPLICABLE  the pillar does not exist for the language
+PILLAR_STATES = ("FLAGGED", "NOT_FLAGGED", "NOT_RUN", "NOT_APPLICABLE")
+FORMAL_NOT_FLAGGED_STATUSES = ("UNSAT_BOUNDED", "ASSERTION_ONLY")
+
+# The two formal variants (Phase 4 decision 3), kept in every matrix and metric.
+#   whole_program                 formal flag = SAT of a whole-program run (cbmc_entry 'main')
+#   whole_program_plus_functions  also SAT of --function runs on files without main
+FORMAL_VARIANTS = ("whole_program", "whole_program_plus_functions")
+
+# Classification of a program (pillar_matrix.classification, one per formal variant):
+#   C:
+#     CONFIRMED    a sanitizer crash was reproduced (dynamic CRASH whose crash stacks carry a
+#                  sanitizer error type, not only a signal) or the CBMC counterexample replay
+#                  returned CONFIRMED (of the variant)
+#     CLEARED      cbmc_status UNSAT_BOUNDED (of the variant) AND dynamic exec_status NO_CRASH
+#                  AND edge coverage >= CLEARED_MIN_EDGE_COVERAGE_PCT
+#     FLAGGED      any pillar FLAGGED, not CONFIRMED
+#   Python:
+#     RUNTIME_FAILURE              dynamic CRASH in scripted execution (a robustness result,
+#                                  never a confirmed vulnerability), no static flag
+#     FLAGGED                      static flag, no runtime failure
+#     FLAGGED_AND_RUNTIME_FAILURE  both
+#   every language:
+#     NOT_FLAGGED  every pillar of the language ran (NOT_FLAGGED), none flagged
+#     INCOMPLETE   no pillar flagged and at least one pillar of the language NOT_RUN
+# "CONFIRMED" is used for C only.
+CLASSIFICATIONS = ("CONFIRMED", "CLEARED", "FLAGGED", "RUNTIME_FAILURE", "FLAGGED_AND_RUNTIME_FAILURE",
+                   "NOT_FLAGGED", "INCOMPLETE")
+
+# Edge coverage (C, AFL++ queue, %) required for CLEARED and for the strict novel static
+# false positive (FIX_PLAN 6.1, 6.6). 80 is the value of the original metric definition
+# (compute_headline_metrics.py before the audit).
+CLEARED_MIN_EDGE_COVERAGE_PCT = 80.0
+
+# CWE families (author mapping built by make_cwe_families.py from MITRE's view 1000):
+# pillar CWE agreement and calibration matching.
+CWE_FAMILIES_FILE = os.path.join(SCRIPTS_DIR, "cwe_families.json")
+
+# Decimal places of every reported rate / mean.
+REPORT_DECIMALS = 2
+
+# The current run of the reporting stage. build_pillar_matrix.py writes
+# results/matrix/<run_id>/manifest.json and a copy at results/run_manifest.json with the
+# static, formal and dynamic run IDs it read. Every output of the reporting stage records
+# the run ID it belongs to; list_all_outputs.py checks them against this manifest.
+MATRIX_RUNS_DIR = os.path.join(RESULTS_DIR, "matrix")
+RUN_MANIFEST = os.path.join(RESULTS_DIR, "run_manifest.json")
+
+# CWE heatmap (cwe_heatmap.py): number of most frequent CWEs shown.
+HEATMAP_TOP_CWES = 10

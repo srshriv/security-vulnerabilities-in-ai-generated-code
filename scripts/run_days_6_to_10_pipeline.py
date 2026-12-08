@@ -37,7 +37,7 @@ def run_all(limit=None):
     run_step("klee_seed_prep.py", "KLEE to AFL seed preparation", limit=limit)
     run_step("static_summary.py", "Static summary & CWE density")
     run_step("formal_summary.py", "Formal verification summary")
-    run_step("build_pillar_matrix.py", "Three-pillar matrix")
+    run_step("build_pillar_matrix.py", "Pillar matrix per language; run manifest")
     run_step("compute_headline_metrics.py", "Headline metrics")
     run_step("final_corpus_table_pure.py", "Corpus table from database")
 
