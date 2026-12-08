@@ -4,6 +4,9 @@ run_manifest.py - the manifest of the current reporting run (config.RUN_MANIFEST
 build_pillar_matrix.py writes it (write()); every later script of the reporting stage
 reads it (load()), records its matrix_run_id in each output, and refuses to mix runs.
 
+full_run_status() decides whether the report reads the results of one full pipeline run
+(config.PIPELINE_STAGES; author decision, Phase 8).
+
 Manifest fields: matrix_run_id, created_at, database, languages, input_runs {static,
 formal, dynamic} (run IDs read by the matrix; null when that pillar has no run),
 config (values the matrix used), outputs (written by the matrix step).
@@ -49,6 +52,54 @@ def require_matrix_run(conn, manifest):
     if runs != [manifest["matrix_run_id"]]:
         sys.exit(f"ERROR: pillar_matrix holds run(s) {runs}, the manifest names "
                  f"{manifest['matrix_run_id']}. Re-run scripts/build_pillar_matrix.py.")
+
+
+def pipeline_manifest_path(run_id):
+    """results/<run_id>/manifest.json of a run_pipeline.py run."""
+    return os.path.join(config.RESULTS_DIR, run_id, "manifest.json")
+
+
+def full_run_status(manifest, review_run_id):
+    """(full_run, pipeline_run_id or None, [reasons it is not a full run]) of the results the
+    report reads: the matrix run of `manifest`, its static / formal / dynamic input runs and
+    the LLM review run `review_run_id` (None when the report has none).
+
+    Full run (author decision, Phase 8): all five carry one run ID R, and
+    results/R/manifest.json shows a run_pipeline.py run of every stage (config.PIPELINE_STAGES)
+    without --limit and without a failed step, finished OK, or still RUNNING when the caller
+    is a step of that very run (config.PIPELINE_RUN_ID_ENV)."""
+    ids = {"matrix": manifest.get("matrix_run_id"), **{k: (manifest.get("input_runs") or {}).get(k)
+                                                        for k in ("static", "formal", "dynamic")},
+           "llm_review": review_run_id}
+    reasons = [f"no {k} run" for k, rid in ids.items() if rid is None]
+    distinct = sorted({rid for rid in ids.values() if rid is not None})
+    if len(distinct) > 1:
+        reasons.append("mixed run IDs: " + ", ".join(f"{k}={rid}" for k, rid in ids.items() if rid is not None))
+    if reasons:
+        return False, None, reasons
+    rid = distinct[0]
+    path = pipeline_manifest_path(rid)
+    if not os.path.exists(path):
+        return False, None, [f"run {rid} was not made by run_pipeline.py ({path} missing)"]
+    with open(path, encoding="utf-8") as f:
+        pm = json.load(f)
+    if list(pm.get("stages") or []) != list(config.PIPELINE_STAGES):
+        reasons.append(f"run {rid} ran stages {pm.get('stages')}, not every stage (--stage all)")
+    if pm.get("limit") is not None:
+        reasons.append(f"run {rid} is a limited run (--limit {pm['limit']})")
+    if pm.get("failed_step") or any(s.get("exit_code") != 0 for s in pm.get("steps", [])):
+        reasons.append(f"run {rid} has a failed step ({pm.get('failed_step')})")
+    status = pm.get("status")
+    own_run = os.environ.get(config.PIPELINE_RUN_ID_ENV) == rid
+    if not (status == "OK" or (status == "RUNNING" and own_run)):
+        reasons.append(f"run {rid} has status {status}")
+    return not reasons, rid, reasons
+
+
+def full_run_warning(reasons):
+    return ("WARNING: NOT A FULL RUN. Numbers for the paper may only come from a full run "
+            "(one run_pipeline.py --stage all run, no --limit, every stage succeeded, all results of that run). "
+            "Reasons: " + "; ".join(reasons))
 
 
 def png_metadata(run_id):

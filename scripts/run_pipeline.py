@@ -15,6 +15,12 @@ process; the first step that exits non-zero stops the pipeline with exit status 
            coverage_violin.py, upset_plot.py, cwe_heatmap.py, static_overlap.py,
            generate_final_result_doc.py, list_all_outputs.py
 
+Full run (author decision, Phase 8): the manifest records "full_run": true only when
+--stage all ran every stage in this one run, without --limit, every step succeeded, and the
+report read only this run's results; otherwise false with "full_run_reasons". The report
+scripts print a warning and write "full_run": false when they read a limited run or mixed
+run IDs. Numbers for the paper may only come from a full run.
+
 Every run gets one run ID (--run-id, default the UTC start time). The static, formal,
 dynamic, matrix and probe runs it starts all carry that ID, and the pipeline writes
 results/<run_id>/manifest.json: git commit, database SHA-256 (at start and at end), tool
@@ -58,7 +64,7 @@ from datetime import datetime, timezone
 import config
 import sandbox
 
-STAGES = ("static", "formal", "dynamic", "matrix", "probe", "report")
+STAGES = config.PIPELINE_STAGES
 README = "README.md"
 
 
@@ -364,6 +370,44 @@ def seed_run_for_dynamic(db_path, stages, run_id):
     return None
 
 
+def report_inputs_status():
+    """{"full_run", "pipeline_run", "reasons"} of the results the report stage read: the current
+    matrix run manifest and the LLM review run named in headline_metrics.json."""
+    import run_manifest
+    manifest = run_manifest.load(required=False)
+    if manifest is None:
+        return {"full_run": False, "pipeline_run": None, "reasons": ["no run manifest"]}
+    path = os.path.join(config.RESULTS_DIR, "headline_metrics.json")
+    review = None
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            review = json.load(f).get("llm_review")
+    review_run = review.get("review_run_id") if isinstance(review, dict) else None
+    ok, source, reasons = run_manifest.full_run_status(manifest, review_run)
+    return {"full_run": ok, "pipeline_run": source, "reasons": reasons}
+
+
+def full_run_record(stages, limit, status, run_id):
+    """(full_run, reasons, report_inputs) of a finished pipeline run (author decision, Phase 8):
+    a full run is --stage all, no --limit, every step succeeded, and the report read only this
+    run's results."""
+    reasons = []
+    if list(stages) != list(STAGES):
+        reasons.append(f"stages {', '.join(stages)}, not --stage all")
+    if limit is not None:
+        reasons.append(f"limited run (--limit {limit})")
+    if status != "OK":
+        reasons.append(f"status {status}")
+    report_inputs = None
+    if "report" in stages and status == "OK":
+        report_inputs = report_inputs_status()
+        if not report_inputs["full_run"]:
+            reasons.append("the report read other results: " + "; ".join(report_inputs["reasons"]))
+        elif report_inputs["pipeline_run"] != run_id:
+            reasons.append(f"the report read run {report_inputs['pipeline_run']}, not this run")
+    return not reasons, reasons, report_inputs
+
+
 def run(db_path, stages, limit=None, run_id=None):
     db_path = os.path.abspath(db_path)
     problems = preflight(db_path, stages)
@@ -381,7 +425,8 @@ def run(db_path, stages, limit=None, run_id=None):
         return 2
     os.makedirs(run_dir)
     manifest_path = os.path.join(run_dir, "manifest.json")
-    env = dict(os.environ, CORPUS_DB=db_path, RESULTS_DIR=config.RESULTS_DIR, PYTHONUNBUFFERED="1")
+    env = dict(os.environ, CORPUS_DB=db_path, RESULTS_DIR=config.RESULTS_DIR, PYTHONUNBUFFERED="1",
+               **{config.PIPELINE_RUN_ID_ENV: run_id})
 
     print(f"Pipeline run {run_id}: stages {', '.join(stages)}" + (f", --limit {limit}" if limit else ""))
     print(f"Database: {db_path}")
@@ -389,6 +434,7 @@ def run(db_path, stages, limit=None, run_id=None):
     manifest = {
         "run_id": run_id, "status": "RUNNING", "started_at": started.isoformat(timespec="seconds"),
         "finished_at": None, "stages": stages, "limit": limit, "complete": limit is None,
+        "full_run": False, "full_run_reasons": ["run not finished"], "report_inputs": None,
         "database": {"path": db_path, "sha256_at_start": file_sha256(db_path), "sha256_at_end": None},
         "git": git_state(), "seed": {"REVIEW_SEED": config.REVIEW_SEED},
         "tools": {"host": host_tool_versions(), "images": image_versions(stages)},
@@ -427,14 +473,19 @@ def run(db_path, stages, limit=None, run_id=None):
 
     manifest["status"] = status
     manifest["finished_at"] = now()
+    manifest["full_run"], manifest["full_run_reasons"], manifest["report_inputs"] = full_run_record(
+        stages, limit, status, run_id)
     manifest["database"]["sha256_at_end"] = file_sha256(db_path)
     manifest["stage_manifests"] = stage_manifest_paths(stages, run_id)
     write_manifest(manifest_path, manifest)
     print(f"\n{'=' * 75}")
     if status == "OK":
         print(f"PIPELINE FINISHED: run {run_id}. Manifest: {manifest_path}")
-        if limit:
-            print(f"Note: --limit {limit} was given; this run is a smoke test and incomplete.")
+        if manifest["full_run"]:
+            print(f"FULL RUN: yes. Numbers for the paper may be taken from this run ({run_id}).")
+        else:
+            print("FULL RUN: no (" + "; ".join(manifest["full_run_reasons"]) + "). "
+                  "Numbers for the paper may only come from a full run.")
         return 0
     print(f"PIPELINE FAILED at {manifest['failed_step']}. Manifest: {manifest_path}", file=sys.stderr)
     return 1

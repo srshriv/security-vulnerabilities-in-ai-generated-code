@@ -11,6 +11,10 @@ ratings (kappa_report.csv) record no tool run and are printed as such. A missing
 NOT MEASURED; a metric of a pillar that does not exist for a language is NOT_APPLICABLE.
 No figure is typed into this script.
 
+The header says whether the report reads one full pipeline run (run_manifest.full_run_status);
+when it does not, it says so with the reasons and a warning is printed: numbers for the
+paper may only come from a full run.
+
 Labels: CONFIRMED is a C result only (reproduced sanitizer crash or CBMC replay
 CONFIRMED). A Python crash in scripted execution is a RUNTIME_FAILURE: a robustness
 result, never a confirmed vulnerability. Every formal number is given for both formal
@@ -20,6 +24,7 @@ variants (whole-program only; whole-program plus per-function).
 import csv
 import json
 import os
+import sys
 from datetime import datetime, timezone
 
 import config
@@ -103,6 +108,17 @@ def main():
     w("SECURITY VULNERABILITIES IN AI-GENERATED CODE: RESULTS REPORT")
     w(RULE)
     w(f"Run ID: {run_id}")
+    headline_for_review, _ = from_run("headline_metrics.json", run_id)
+    review_block = (headline_for_review or {}).get("llm_review")
+    review_run = review_block.get("review_run_id") if isinstance(review_block, dict) else None
+    full_run, full_run_source, full_run_reasons = run_manifest.full_run_status(manifest, review_run)
+    if full_run:
+        w(f"Full run: YES (pipeline run {full_run_source}; results/{full_run_source}/manifest.json)")
+    else:
+        warning = run_manifest.full_run_warning(full_run_reasons)
+        print(warning, file=sys.stderr)
+        w("Full run: NO. NOT A SOURCE OF NUMBERS FOR THE PAPER.")
+        w(warning)
     w(f"Generated on: {datetime.now(timezone.utc).isoformat()}")
     w(f"Results directory: {RESULTS_DIR}")
     w("Run manifest (results/run_manifest.json):")

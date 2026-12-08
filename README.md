@@ -145,6 +145,15 @@ after every step, so a failed run is recorded too. Each stage also writes its ow
 (`results/static/<run_id>/`, `results/formal/<run_id>/`, `results/dynamic/<run_id>/`,
 `results/matrix/<run_id>/`, `results/llm_review/<run_id>/`).
 
+**Full run.** Numbers for the paper may only come from a *full run*: one
+`run_pipeline.py --stage all` run, without `--limit`, in which every step succeeded and the
+report read only that run's results (the matrix, static, formal, dynamic and LLM review runs
+all carry its run ID). The run manifest records `"full_run": true` only then (otherwise
+`false` with `full_run_reasons`). When the report stage reads a limited run or mixed run IDs,
+it prints `WARNING: NOT A FULL RUN` and writes `"full_run": false` with the reasons into
+`headline_metrics.json` and `per_model_summary.json`; `FINAL_RESULT.TXT` then starts with
+`Full run: NO. NOT A SOURCE OF NUMBERS FOR THE PAPER.`
+
 **Clearing results.** `static`, `formal` and `matrix` replace their tables on every run;
 dynamic and probe runs are kept per run ID. To clear the result tables before a fresh run:
 
@@ -203,7 +212,8 @@ database. If a run fails, fix the cause and start a new run with
 `python3 scripts/run_pipeline.py --stage all`; an interrupted LLM review can be continued
 with `python3 scripts/run_llm_review.py --resume RUN_ID`.
 
-After the run: the numbers for the paper come only from `results/` of that run
+After the run: check that `results/<run_id>/manifest.json` says `"full_run": true` and that
+`FINAL_RESULT.TXT` says `Full run: YES`. The numbers for the paper come only from `results/` of that run
 (`results/<run_id>/manifest.json`, `results/FINAL_RESULT.TXT`, `results/*.json|csv|png`).
 `list_all_outputs.py` reports `taint_review_kappa.json` as NOT DONE until two people have
 labelled the taint candidates of the run (`scripts/taint_review.py`); then re-run
@@ -222,6 +232,15 @@ python3 scripts/attrib.py finalize --resolved disagreements.csv
 
 The codebook is printed by `attrib.py` and kept in its source. `kappa_report.py` reports
 every inter-rater agreement from stored human ratings only.
+
+### Synthetic samples
+
+`scripts/synthetic_generate.py` refuses to run until `config.SYNTHETIC_DEEPSEEK_MODEL` (the
+exact API model ID) and `config.SYNTHETIC_DEEPSEEK_PROVIDER` (`deepseek` or `openrouter`)
+are set; neither has a default, and there is no fallback between providers. Every generated
+file stores the model ID requested and the model ID the API reply names
+(`raw_files.generator_model_requested`, `generator_model_reported`; run `scripts/migrate.py`
+first on an existing database). A reply that names no model is not stored.
 
 ### Calibration set
 

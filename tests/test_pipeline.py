@@ -172,6 +172,7 @@ def test_matrix_stage_writes_manifest_with_counts(ready):
     assert rp.run(str(db), ["matrix"], run_id="P1") == 0
     m = json.load(open(results / "P1" / "manifest.json"))
     assert m["status"] == "OK" and m["run_id"] == "P1" and m["stages"] == ["matrix"]
+    assert m["full_run"] is False and any("not --stage all" in r for r in m["full_run_reasons"])
     # the matrix stage writes pillar_matrix: start and end hashes differ
     assert m["database"]["sha256_at_start"] == sha_before
     assert m["database"]["sha256_at_end"] == rp.file_sha256(str(db)) != sha_before

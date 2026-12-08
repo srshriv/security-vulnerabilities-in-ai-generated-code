@@ -519,6 +519,18 @@ REPORT_DECIMALS = 2
 MATRIX_RUNS_DIR = os.path.join(RESULTS_DIR, "matrix")
 RUN_MANIFEST = os.path.join(RESULTS_DIR, "run_manifest.json")
 
+# Stages of scripts/run_pipeline.py, in run order. A pipeline run writes
+# results/<run_id>/manifest.json. Author decision (Phase 8): numbers for the paper may only
+# come from a FULL RUN: one run_pipeline.py --stage all run, without --limit, that ran every
+# stage without a failed step, and whose report read only that run's results (matrix,
+# static, formal, dynamic and LLM review runs all carry its run ID). The pipeline manifest
+# records "full_run"; the report outputs record "full_run" with the reasons when it is false
+# and print a warning (run_manifest.full_run_status()).
+PIPELINE_STAGES = ("static", "formal", "dynamic", "matrix", "probe", "report")
+# Set by run_pipeline.py for its steps: the report may then accept its own pipeline run
+# while that run is still RUNNING (the report is its last stage).
+PIPELINE_RUN_ID_ENV = "VULN_STUDY_PIPELINE_RUN_ID"
+
 # CWE heatmap (cwe_heatmap.py): number of most frequent CWEs shown.
 HEATMAP_TOP_CWES = 10
 
@@ -628,3 +640,20 @@ REVIEW_GROUND_TRUTH_LEVELS = ("strong[whole_program]", "strong[whole_program_plu
 REVIEW_OVERCONFIDENT_MIN_CONFIDENCE = 0.8
 REVIEW_ECE_BINS = 10
 REVIEW_METRIC_DECIMALS = 4            # ECE and Brier
+
+# ---------------------------------------------------------------------------
+# Synthetic generation (synthetic_generate.py)
+# ---------------------------------------------------------------------------
+# Author decision (Phase 8): the DeepSeek model is not chosen in code. Both values are
+# required and have no default; synthetic_generate.py refuses to run while either is None.
+#   SYNTHETIC_DEEPSEEK_MODEL     exact API model ID sent with every DeepSeek request
+#                                (DeepSeek API IDs look like "deepseek-chat"; OpenRouter IDs
+#                                like "deepseek/deepseek-chat")
+#   SYNTHETIC_DEEPSEEK_PROVIDER  where it is sent: "deepseek" (api.deepseek.com,
+#                                DEEPSEEK_API_KEY) or "openrouter" (openrouter.ai,
+#                                OPENROUTER_API_KEY). No fallback from one to the other.
+# Every generated file stores the model ID requested (raw_files.generator_model_requested)
+# and the model ID the API reply names (raw_files.generator_model_reported).
+SYNTHETIC_DEEPSEEK_MODEL = None
+SYNTHETIC_DEEPSEEK_PROVIDER = None
+SYNTHETIC_DEEPSEEK_PROVIDERS = ("deepseek", "openrouter")

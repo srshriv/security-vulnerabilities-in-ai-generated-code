@@ -12,6 +12,9 @@ CREATE TABLE IF NOT EXISTS raw_files (
     file_content TEXT,
     keyword_in_comment INTEGER DEFAULT NULL,
     collected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    -- synthetic_generate.py only: model ID sent to the API and model ID its reply names
+    generator_model_requested TEXT,
+    generator_model_reported TEXT,
     UNIQUE(repo_name, file_path, commit_sha)
 );
 

@@ -35,6 +35,10 @@ answered / parsed, and per ground-truth level overconfidence, ECE and Brier, ove
 vendor relation (metrics.review_by_reviewer, the same definitions as llm_review_summary.py).
 "NOT RUN" when there is no complete review run.
 
+full_run (headline_metrics.json, per_model_summary.json): true only when every input comes from
+one full pipeline run (run_manifest.full_run_status); otherwise false with the reasons, and a
+warning is printed. Numbers for the paper may only come from a full run.
+
 Outputs (each records the matrix run ID): results/headline_metrics.json,
 results/per_model_summary.json, results/per_model_table.csv.
 """
@@ -42,6 +46,7 @@ results/per_model_summary.json, results/per_model_table.csv.
 import csv
 import json
 import os
+import sys
 
 import config
 import metrics
@@ -217,9 +222,15 @@ def compute_headline_metrics():
                "by_reviewer": metrics.review_by_reviewer(metrics.load_review_rows(conn, review_run))}
               if review_run else "NOT RUN")
     conn.close()
+    full_run, full_run_source, full_run_reasons = run_manifest.full_run_status(manifest, review_run)
+    if not full_run:
+        print(run_manifest.full_run_warning(full_run_reasons), file=sys.stderr)
 
     headline = {
         "run_id": run_id,
+        "full_run": full_run,
+        "full_run_pipeline_run": full_run_source,
+        "full_run_reasons": full_run_reasons,
         "input_runs": manifest["input_runs"],
         "programs": len(rows),
         "formal_variants": list(config.FORMAL_VARIANTS),
@@ -227,7 +238,7 @@ def compute_headline_metrics():
         "languages": languages,
         "llm_review": review,
     }
-    per_model = {"run_id": run_id,
+    per_model = {"run_id": run_id, "full_run": full_run, "full_run_reasons": full_run_reasons,
                  "by_language": {lang: b["by_attributed_tool"] for lang, b in languages.items()}}
 
     json_path = os.path.join(RESULTS_DIR, "headline_metrics.json")
@@ -244,7 +255,7 @@ def compute_headline_metrics():
                     "Runtime_Failures_Python", "Incomplete"])
         w.writerows(table_rows(run_id, languages))
 
-    print(f"Run {run_id}: {len(rows)} programs")
+    print(f"Run {run_id}: {len(rows)} programs; full run: {'YES' if full_run else 'NO (see warning)'}")
     for lang, b in languages.items():
         print(f"\n{lang}: {b['programs']} programs, pillars {', '.join(b['pillars'])}")
         for variant, v in b["variants"].items():
