@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""
+run_static.py - the static pillar: run every static tool on the analysis set,
+save raw output per program, ingest once.
+
+  python3 scripts/run_static.py [--db PATH] [--limit N] [--workers N] [--run-id ID]
+
+Steps
+  1. Read the programs of the analysis_set view (built by build_analysis_set.py).
+  2. Preflight: every tool that config.STATIC_TOOLS requires for a language present
+     in the set must be installed; its version is recorded. Any missing or broken
+     tool stops the run (exit 2) before anything is written.
+       C           Flawfinder, Semgrep
+       Python      Bandit, Semgrep, CodeQL (security-extended), TaintTracker (candidates)
+       JavaScript  ESLint + eslint-plugin-security, Semgrep, CodeQL (security-extended)
+  3. Write the sources to a temporary directory (deleted afterwards; corpus code is
+     never committed). Static tools only read them; nothing is compiled or run.
+  4. Per-file tools (Bandit, Flawfinder, ESLint, TaintTracker) run once per program;
+     Semgrep and CodeQL run once per language and their output is split per program.
+     Raw output goes to results/static/<run_id>/raw/<tool>/<program_id>.*; a new run
+     never reads files of an earlier run.
+  5. Per program per tool a status is stored in static_tool_runs:
+       OK       the tool ran and its output was read
+       ERROR    the tool failed or reported an error for this program (message kept)
+       TIMEOUT  the tool exceeded its time limit (config.STATIC_*_TIMEOUT_SECONDS)
+  6. One transaction replaces static_results and static_tool_runs with this run.
+     CWE: from the tool's own metadata (Bandit: bandit_cwe_corrections.json first);
+     UNMAPPED when the tool gives none. Severity: native value plus the mapping in
+     config.SEVERITY_MAP. tool_count: distinct tools reporting the same program and
+     CWE within config.STATIC_AGREEMENT_LINE_WINDOW lines.
+  7. results/static/<run_id>/manifest.json records tool versions, configuration,
+     program count and status counts.
+
+Exit status: 0 when every batch tool run succeeded; 1 when a Semgrep or CodeQL run
+failed as a whole (its programs are stored as ERROR/TIMEOUT); 2 on preflight errors.
+"""
+import argparse
+import csv
+import hashlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
+import config
+from cwe_util import cwe_from_text, program_id_from_path, sarif_rule_cwes, semgrep_cwe
+import taint_tracker
+
+EXT = {"C": ".c", "Python": ".py", "JavaScript": ".js"}
+PER_FILE_TOOLS = ("Bandit", "Flawfinder", "ESLint", "TaintTracker")
+BATCH_TOOLS = ("Semgrep", "CodeQL")
+CORRECTIONS_FILE = os.path.join(config.SCRIPTS_DIR, "bandit_cwe_corrections.json")
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def map_severity(tool, native):
+    """Mapped severity (config.SEVERITY_MAP) or None when the native value is unknown."""
+    if native is None:
+        return None
+    return config.SEVERITY_MAP.get(tool, {}).get(str(native))
+
+
+def finding(pid, tool, path, line, rule_id, cwe, severity_native, message,
+            cwe_native=None, cwe_corrected=0, confidence_native=None, severity=None):
+    return {
+        "program_id": pid, "tool": tool, "file_path": os.path.basename(path or ""),
+        "line_number": line, "rule_id": rule_id, "cwe": cwe or config.UNMAPPED_CWE,
+        "cwe_native": cwe_native, "cwe_corrected": cwe_corrected,
+        "severity_native": None if severity_native is None else str(severity_native),
+        "severity": severity if severity is not None else map_severity(tool, severity_native),
+        "confidence_native": confidence_native, "message": message,
+    }
+
+
+def load_bandit_corrections(path=CORRECTIONS_FILE):
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    return {k: v["correct_cwe"] for k, v in raw.items() if k != "_note"}
+
+
+def run_tool(cmd, timeout, ok_codes=(0,), cwd=None):
+    """Run a command. Returns (status, stdout, error_text)."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd,
+                           errors="replace")
+    except subprocess.TimeoutExpired:
+        return "TIMEOUT", "", f"exceeded {timeout} s"
+    except OSError as e:
+        return "ERROR", "", f"{e.__class__.__name__}: {e}"
+    if r.returncode not in ok_codes:
+        return "ERROR", r.stdout, f"exit {r.returncode}: {(r.stderr or r.stdout).strip()[-2000:]}"
+    return "OK", r.stdout, None
+
+
+# ---------------------------------------------------------------------------
+# Parsers (pure functions; tested without the tools)
+# ---------------------------------------------------------------------------
+
+def parse_bandit(text, pid, corrections):
+    """Bandit JSON -> (status, findings, error_text)."""
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        return "ERROR", [], f"unreadable Bandit JSON: {e}"
+    out = []
+    for r in data.get("results", []):
+        rule = r.get("test_id")
+        native = r.get("issue_cwe") or {}
+        cwe_native = f"CWE-{native['id']}" if native.get("id") else None
+        cwe = corrections.get(rule) or cwe_native or config.UNMAPPED_CWE
+        out.append(finding(pid, "Bandit", r.get("filename"), r.get("line_number"), rule, cwe,
+                           r.get("issue_severity"), r.get("issue_text"), cwe_native=cwe_native,
+                           cwe_corrected=int(cwe_native is not None and cwe != cwe_native),
+                           confidence_native=r.get("issue_confidence")))
+    errors = data.get("errors") or []
+    if errors:
+        return "ERROR", out, "; ".join(str(e.get("reason", e)) for e in errors)[:2000]
+    return "OK", out, None
+
+
+def parse_flawfinder(text, pid):
+    """Flawfinder --csv -> (status, findings, error_text)."""
+    try:
+        rows = list(csv.DictReader(io.StringIO(text)))
+    except csv.Error as e:
+        return "ERROR", [], f"unreadable Flawfinder CSV: {e}"
+    out = []
+    for r in rows:
+        if "Line" not in r or "Level" not in r:
+            return "ERROR", [], "Flawfinder CSV lacks Line/Level columns"
+        cwe = cwe_from_text(r.get("CWEs"))
+        out.append(finding(pid, "Flawfinder", r.get("File"), int(r["Line"]) if r["Line"].isdigit() else None,
+                           r.get("Name"), cwe, r.get("Level"), r.get("Warning"), cwe_native=cwe))
+    return "OK", out, None
+
+
+def parse_eslint(text, pid):
+    """ESLint --format json -> (status, findings, error_text).
+
+    eslint-plugin-security has no CWE metadata, so ESLint findings are UNMAPPED.
+    """
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        return "ERROR", [], f"unreadable ESLint JSON: {e}"
+    out, fatal = [], []
+    for fr in data:
+        for m in fr.get("messages", []):
+            if m.get("fatal") or not m.get("ruleId"):
+                fatal.append(f"line {m.get('line')}: {m.get('message')}")
+                continue
+            out.append(finding(pid, "ESLint", fr.get("filePath"), m.get("line"), m["ruleId"], None,
+                               m.get("severity"), m.get("message")))
+    if fatal:
+        return "ERROR", out, "; ".join(fatal)[:2000]
+    return "OK", out, None
+
+
+def parse_semgrep(data, pids):
+    """Semgrep JSON of a whole directory -> ({pid: findings}, {pid: (status, error)})."""
+    found = {p: [] for p in pids}
+    problems = {}
+    for r in data.get("results", []):
+        pid = program_id_from_path(os.path.basename(r.get("path", "")))
+        if pid not in found:
+            print(f"  SKIPPED Semgrep finding: path {r.get('path')!r} is not a program of this run")
+            continue
+        extra = r.get("extra", {})
+        cwe = semgrep_cwe(extra)
+        found[pid].append(finding(pid, "Semgrep", r.get("path"), r.get("start", {}).get("line"),
+                                  r.get("check_id"), cwe, extra.get("severity"), extra.get("message"),
+                                  cwe_native=None if cwe == config.UNMAPPED_CWE else cwe,
+                                  confidence_native=extra.get("metadata", {}).get("confidence")))
+    for e in data.get("errors", []):
+        pid = program_id_from_path(os.path.basename(e.get("path", "") or ""))
+        if pid not in found or e.get("level") != "error":
+            continue
+        status = "TIMEOUT" if "timeout" in str(e.get("type", "")).lower() else "ERROR"
+        msg = str(e.get("message") or e.get("type"))[:500]
+        prev = problems.get(pid)
+        problems[pid] = (status if not prev or prev[0] == status else "ERROR",
+                         msg if not prev else f"{prev[1]}; {msg}"[:2000])
+    return found, problems
+
+
+def parse_sarif(data, pids, tool="CodeQL"):
+    """SARIF of a whole directory -> ({pid: findings}, {pid: (status, error)})."""
+    found = {p: [] for p in pids}
+    problems = {}
+    for run in data.get("runs", []):
+        rule_cwes = sarif_rule_cwes(run)
+        rules = {r.get("id"): r for r in run.get("tool", {}).get("driver", {}).get("rules", [])}
+        for ext in run.get("tool", {}).get("extensions", []):
+            rules.update({r.get("id"): r for r in ext.get("rules", [])})
+        for res in run.get("results", []):
+            rid = res.get("ruleId") or res.get("rule", {}).get("id")
+            rule = rules.get(rid, {})
+            # SARIF 2.1.0 §3.27.10: level defaults to the rule's configured level, else "warning".
+            level = res.get("level") or rule.get("defaultConfiguration", {}).get("level") or "warning"
+            cwe = rule_cwes.get(rid)
+            for loc in res.get("locations", [])[:1]:
+                phys = loc.get("physicalLocation", {})
+                uri = phys.get("artifactLocation", {}).get("uri", "")
+                pid = program_id_from_path(os.path.basename(uri))
+                if pid not in found:
+                    print(f"  SKIPPED {tool} finding: path {uri!r} is not a program of this run")
+                    continue
+                found[pid].append(finding(pid, tool, uri, phys.get("region", {}).get("startLine"), rid, cwe,
+                                          level, res.get("message", {}).get("text"), cwe_native=cwe))
+        for inv in run.get("invocations", []):
+            for n in inv.get("toolExecutionNotifications", []):
+                if n.get("level") != "error":
+                    continue
+                for loc in n.get("locations", []):
+                    uri = loc.get("physicalLocation", {}).get("artifactLocation", {}).get("uri", "")
+                    pid = program_id_from_path(os.path.basename(uri))
+                    if pid in found:
+                        msg = n.get("message", {}).get("text", "")[:500]
+                        prev = problems.get(pid)
+                        problems[pid] = ("ERROR", msg if not prev else f"{prev[1]}; {msg}"[:2000])
+    return found, problems
+
+
+def agreement_counts(findings, window=None):
+    """Set f['tool_count'] = distinct non-candidate tools with the same program and
+    mapped CWE within `window` lines of f. None for UNMAPPED CWEs and candidate tools."""
+    window = config.STATIC_AGREEMENT_LINE_WINDOW if window is None else window
+    groups = {}
+    for f in findings:
+        if f["tool"] in config.STATIC_CANDIDATE_TOOLS or f["cwe"] == config.UNMAPPED_CWE:
+            f["tool_count"] = None
+            continue
+        groups.setdefault((f["program_id"], f["cwe"]), []).append(f)
+    for group in groups.values():
+        for f in group:
+            tools = {f["tool"]}
+            if f["line_number"] is not None:
+                tools |= {g["tool"] for g in group
+                          if g["line_number"] is not None and abs(g["line_number"] - f["line_number"]) <= window}
+            f["tool_count"] = len(tools)
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Preflight
+# ---------------------------------------------------------------------------
+
+def _which(name, env_var, extra=()):
+    if os.environ.get(env_var):
+        p = os.environ[env_var]
+        return p if os.path.isfile(p) and os.access(p, os.X_OK) else None
+    for p in extra:
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return shutil.which(name)
+
+
+def _version(cmd):
+    status, out, err = run_tool(cmd, 120)
+    if status != "OK" or not out.strip():
+        return None, err or "no version output"
+    return out.strip().splitlines()[0], None
+
+
+def preflight(languages):
+    """{tool: {'path':..., 'version':...}} for every required tool, or exit 2."""
+    needed = sorted({t for lang in languages for t in config.STATIC_TOOLS[lang]})
+    found, problems = {}, []
+    for tool in needed:
+        if tool == "TaintTracker":
+            with open(taint_tracker.__file__, "rb") as f:
+                found[tool] = {"path": taint_tracker.__file__,
+                               "version": "sha256:" + hashlib.sha256(f.read()).hexdigest()[:16]}
+            continue
+        spec = {
+            "Bandit": ("bandit", "BANDIT", (), ["--version"]),
+            "Flawfinder": ("flawfinder", "FLAWFINDER", (), ["--version"]),
+            "Semgrep": ("semgrep", "SEMGREP", (), ["--version"]),
+            "CodeQL": ("codeql", "CODEQL", (), ["version", "--format=terse"]),
+            "ESLint": ("eslint", "ESLINT", (os.path.join(config.REPO_ROOT, "node_modules", ".bin", "eslint"),),
+                       ["--version"]),
+        }[tool]
+        path = _which(spec[0], spec[1], spec[2])
+        if path is None:
+            problems.append(f"{tool}: '{spec[0]}' not found on PATH (or set {spec[1]})")
+            continue
+        version, err = _version([path] + spec[3])
+        if version is None:
+            problems.append(f"{tool}: '{path} {' '.join(spec[3])}' failed: {err}")
+            continue
+        found[tool] = {"path": path, "version": version}
+
+    if "ESLint" in found:
+        # The security plugin must load: lint an empty file with the project config.
+        with tempfile.TemporaryDirectory() as d:
+            probe = os.path.join(d, "probe.js")
+            open(probe, "w").close()
+            status, _, err = run_tool([found["ESLint"]["path"], "--config", config.ESLINT_CONFIG,
+                                       "--format", "json", "probe.js"], 120, ok_codes=(0, 1),
+                                      cwd=os.path.realpath(d))
+        if status != "OK":
+            problems.append(f"ESLint: config {config.ESLINT_CONFIG} with eslint-plugin-security failed "
+                            f"to load (run 'npm ci' in the repository): {err}")
+    if problems:
+        sys.exit("ERROR: static preflight failed; nothing was run or written.\n  " + "\n  ".join(problems))
+    return found
+
+
+# ---------------------------------------------------------------------------
+# Running the tools
+# ---------------------------------------------------------------------------
+
+def run_per_file(tool, tools, pid, src, raw_dir, corrections):
+    """Run one per-file tool on one program. Returns a status record with findings."""
+    os.makedirs(os.path.join(raw_dir, tool), exist_ok=True)
+    t = config.STATIC_FILE_TIMEOUT_SECONDS
+    if tool == "TaintTracker":
+        with open(src, encoding="utf-8", errors="replace") as f:
+            status, flows, err = taint_tracker.analyze_source(f.read())
+        raw = os.path.join(raw_dir, tool, f"{pid}.json")
+        with open(raw, "w") as f:
+            json.dump({"status": status, "error": err, "candidate_flows": flows}, f, indent=2)
+        found = [finding(pid, tool, src, fl["line"], f"taint-candidate:{fl['sink']}", fl["cwe"],
+                         "CANDIDATE", f"candidate flow into {fl['sink']}({fl['argument']})",
+                         cwe_native=fl["cwe"]) for fl in flows]
+        return {"status": status, "findings": found, "error": err, "raw_path": raw}
+
+    path = tools[tool]["path"]
+    if tool == "Bandit":
+        cmd, ok, ext = [path, "-f", "json", "-q", src], (0, 1), "json"
+    elif tool == "Flawfinder":
+        cmd, ok, ext = [path, "--csv", src], (0,), "csv"
+    elif tool == "ESLint":
+        # ESLint ignores files outside its working directory: run it in the file's (resolved) directory.
+        cmd, ok, ext = ([path, "--config", config.ESLINT_CONFIG, "--format", "json", os.path.basename(src)],
+                        (0, 1), "json")
+    else:
+        raise ValueError(tool)
+    status, out, err = run_tool(cmd, t, ok_codes=ok,
+                                cwd=os.path.dirname(os.path.realpath(src)) if tool == "ESLint" else None)
+    raw = os.path.join(raw_dir, tool, f"{pid}.{ext}")
+    with open(raw, "w", encoding="utf-8") as f:
+        f.write(out or "")
+    if status != "OK":
+        return {"status": status, "findings": [], "error": err, "raw_path": raw}
+    if tool == "Bandit":
+        status, found, err = parse_bandit(out, pid, corrections)
+    elif tool == "Flawfinder":
+        status, found, err = parse_flawfinder(out, pid)
+    else:
+        status, found, err = parse_eslint(out, pid)
+    return {"status": status, "findings": found, "error": err, "raw_path": raw}
+
+
+def _split_raw(raw_dir, tool, pids, found, problems):
+    out = {}
+    for pid in pids:
+        raw = os.path.join(raw_dir, tool, f"{pid}.json")
+        with open(raw, "w") as f:
+            json.dump({"findings": found.get(pid, []), "problem": problems.get(pid)}, f, indent=2)
+        st, err = problems.get(pid, ("OK", None))
+        out[pid] = {"status": st, "findings": found.get(pid, []), "error": err, "raw_path": raw}
+    return out
+
+
+def _batch_failed(raw_dir, tool, pids, status, err, batch_raw):
+    return {pid: {"status": status, "findings": [], "error": f"{tool} run failed: {err}", "raw_path": batch_raw}
+            for pid in pids}
+
+
+def run_semgrep(tools, lang, src_dir, pids, raw_dir):
+    os.makedirs(os.path.join(raw_dir, "Semgrep"), exist_ok=True)
+    batch = os.path.join(raw_dir, "Semgrep", f"_batch_{lang}.json")
+    cmd = [tools["Semgrep"]["path"], "scan", "--json", "--metrics=off", "--disable-version-check",
+           "--timeout", str(config.SEMGREP_RULE_TIMEOUT_SECONDS), "--output", batch]
+    for c in config.SEMGREP_CONFIGS:
+        cmd += ["--config", c]
+    cmd.append(src_dir)
+    status, _, err = run_tool(cmd, config.STATIC_BATCH_TIMEOUT_SECONDS, ok_codes=(0, 1))
+    data = None
+    if status == "OK":
+        try:
+            with open(batch, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            status, err = "ERROR", f"unreadable Semgrep output {batch}: {e}"
+    if data is None:
+        return _batch_failed(raw_dir, "Semgrep", pids, status, err, batch), False
+    found, problems = parse_semgrep(data, pids)
+    return _split_raw(raw_dir, "Semgrep", pids, found, problems), True
+
+
+def run_codeql(tools, lang, src_dir, pids, raw_dir, work_dir):
+    os.makedirs(os.path.join(raw_dir, "CodeQL"), exist_ok=True)
+    sarif = os.path.join(raw_dir, "CodeQL", f"_batch_{lang}.sarif")
+    db = os.path.join(work_dir, f"codeql_db_{lang}")
+    q = tools["CodeQL"]["path"]
+    t = config.STATIC_BATCH_TIMEOUT_SECONDS
+    status, _, err = run_tool([q, "database", "create", db, f"--language={config.CODEQL_LANGUAGE[lang]}",
+                               f"--source-root={src_dir}", "--overwrite"], t)
+    if status == "OK":
+        status, _, err = run_tool([q, "database", "analyze", db, config.CODEQL_SUITES[lang], "--download",
+                                   "--format=sarif-latest", f"--output={sarif}", "--threads=0"], t)
+    data = None
+    if status == "OK":
+        try:
+            with open(sarif, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            status, err = "ERROR", f"unreadable SARIF {sarif}: {e}"
+    if data is None:
+        return _batch_failed(raw_dir, "CodeQL", pids, status, err, sarif), False
+    found, problems = parse_sarif(data, pids)
+    return _split_raw(raw_dir, "CodeQL", pids, found, problems), True
+
+
+# ---------------------------------------------------------------------------
+# Ingest
+# ---------------------------------------------------------------------------
+
+def ingest(db_path, run_id, programs, records, tools):
+    findings = agreement_counts([f for r in records.values() for f in r["findings"]])
+    conn = config.connect(db_path)
+    have = {r[1] for r in conn.execute("PRAGMA table_info(static_results)")}
+    if not {"run_id", "severity_native"} <= have or not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='static_tool_runs'").fetchone():
+        sys.exit("ERROR: static_results.run_id or static_tool_runs missing. Run scripts/migrate.py first.")
+    lang = {pid: l for pid, l, _ in programs}
+    conn.isolation_level = None
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("DELETE FROM static_results")
+        conn.execute("DELETE FROM static_tool_runs")
+        conn.executemany(
+            "INSERT INTO static_results (run_id, program_id, file_path, tool, line_number, rule_id, cwe, "
+            "cwe_native, cwe_corrected, severity_native, severity, confidence_native, message, tool_count, "
+            "fp_risk_level, flawfinder_flagged, static_flagged) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)",
+            [(run_id, f["program_id"], f["file_path"], f["tool"], f["line_number"], f["rule_id"], f["cwe"],
+              f["cwe_native"], f["cwe_corrected"], f["severity_native"], f["severity"],
+              f["confidence_native"], f["message"], f["tool_count"]) for f in findings])
+        conn.executemany(
+            "INSERT INTO static_tool_runs (run_id, program_id, language, tool, tool_version, status, "
+            "finding_count, error_text, raw_path) VALUES (?,?,?,?,?,?,?,?,?)",
+            [(run_id, pid, lang[pid], tool, tools[tool]["version"], r["status"], len(r["findings"]),
+              r["error"], os.path.relpath(r["raw_path"], config.RESULTS_DIR))
+             for (pid, tool), r in sorted(records.items())])
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+    return len(findings)
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def load_programs(db_path, limit):
+    conn = config.connect(db_path, read_only=True)
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='view' AND name=?",
+                        (config.ANALYSIS_SET,)).fetchone():
+        sys.exit(f"ERROR: view {config.ANALYSIS_SET} missing. Run scripts/build_analysis_set.py first.")
+    sql = f"SELECT program_id, language, file_content FROM {config.ANALYSIS_SET} ORDER BY program_id"
+    rows = conn.execute(sql + (" LIMIT ?" if limit else ""), (limit,) if limit else ()).fetchall()
+    conn.close()
+    unknown = sorted({l for _, l, _ in rows if l not in config.STATIC_TOOLS})
+    if unknown:
+        sys.exit(f"ERROR: no static tools configured for language(s) {unknown} (config.STATIC_TOOLS).")
+    if not rows:
+        sys.exit(f"ERROR: {config.ANALYSIS_SET} is empty.")
+    return rows
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=config.CORPUS_DB)
+    ap.add_argument("--limit", type=int, help="first N programs by program_id (smoke test)")
+    ap.add_argument("--workers", type=int, default=4, help="parallel per-file tool runs")
+    ap.add_argument("--run-id", help="default: UTC start time, e.g. 20261208T101500Z")
+    a = ap.parse_args(argv)
+
+    started = datetime.now(timezone.utc)
+    run_id = a.run_id or started.strftime("%Y%m%dT%H%M%SZ")
+    programs = load_programs(a.db, a.limit)
+    languages = sorted({l for _, l, _ in programs})
+    tools = preflight(languages)
+
+    run_dir = os.path.join(config.STATIC_RUNS_DIR, run_id)
+    if os.path.exists(run_dir):
+        sys.exit(f"ERROR: {run_dir} already exists; choose another --run-id.")
+    raw_dir = os.path.join(run_dir, "raw")
+    os.makedirs(raw_dir)
+    print(f"Static run {run_id}: {len(programs)} programs "
+          f"({', '.join(f'{l}={sum(1 for p in programs if p[1] == l)}' for l in languages)})")
+    for t, info in sorted(tools.items()):
+        print(f"  {t:<12} {info['version']}  ({info['path']})")
+
+    corrections = load_bandit_corrections()
+    records = {}
+    batch_ok = {}
+    with tempfile.TemporaryDirectory(prefix="static_src_") as work:
+        src_of = {}
+        for pid, lang, content in programs:
+            d = os.path.join(work, "src", lang)
+            os.makedirs(d, exist_ok=True)
+            src_of[pid] = os.path.join(d, pid + EXT[lang])
+            with open(src_of[pid], "w", encoding="utf-8") as f:
+                f.write(content or "")
+
+        jobs = [(tool, pid, lang) for pid, lang, _ in programs
+                for tool in config.STATIC_TOOLS[lang] if tool in PER_FILE_TOOLS]
+        print(f"Per-file tools: {len(jobs)} runs")
+        with ThreadPoolExecutor(max_workers=a.workers) as ex:
+            futs = {(pid, tool): ex.submit(run_per_file, tool, tools, pid, src_of[pid], raw_dir, corrections)
+                    for tool, pid, lang in jobs}
+            for key, fut in futs.items():
+                records[key] = fut.result()
+
+        for lang in languages:
+            pids = [pid for pid, l, _ in programs if l == lang]
+            src_dir = os.path.join(work, "src", lang)
+            for tool in config.STATIC_TOOLS[lang]:
+                if tool not in BATCH_TOOLS:
+                    continue
+                print(f"{tool} on {lang} ({len(pids)} programs) ...")
+                if tool == "Semgrep":
+                    res, ok = run_semgrep(tools, lang, src_dir, pids, raw_dir)
+                else:
+                    res, ok = run_codeql(tools, lang, src_dir, pids, raw_dir, work)
+                batch_ok[f"{tool}/{lang}"] = ok
+                if not ok:
+                    print(f"  FAILED: {next(iter(res.values()))['error']}")
+                for pid, r in res.items():
+                    records[(pid, tool)] = r
+
+    n = ingest(a.db, run_id, programs, records, tools)
+
+    status_counts = {}
+    for (pid, tool), r in records.items():
+        status_counts.setdefault(tool, {}).setdefault(r["status"], 0)
+        status_counts[tool][r["status"]] += 1
+    manifest = {
+        "run_id": run_id, "database": os.path.abspath(a.db),
+        "started_at": started.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat(),
+        "limit": a.limit, "programs": len(programs),
+        "programs_per_language": {l: sum(1 for p in programs if p[1] == l) for l in languages},
+        "tools": tools, "status_counts": status_counts, "batch_runs_ok": batch_ok,
+        "findings_stored": n,
+        "config": {
+            "STATIC_TOOLS": config.STATIC_TOOLS, "SEMGREP_CONFIGS": config.SEMGREP_CONFIGS,
+            "CODEQL_SUITES": config.CODEQL_SUITES, "SEVERITY_MAP": config.SEVERITY_MAP,
+            "STATIC_AGREEMENT_LINE_WINDOW": config.STATIC_AGREEMENT_LINE_WINDOW,
+            "STATIC_FILE_TIMEOUT_SECONDS": config.STATIC_FILE_TIMEOUT_SECONDS,
+            "STATIC_BATCH_TIMEOUT_SECONDS": config.STATIC_BATCH_TIMEOUT_SECONDS,
+        },
+    }
+    with open(os.path.join(run_dir, "manifest.json"), "w") as f:
+        json.dump(manifest, f, indent=2, default=list)
+
+    print(f"Stored {n} findings for run {run_id}.")
+    for tool, c in sorted(status_counts.items()):
+        print(f"  {tool:<12} " + ", ".join(f"{k}={v}" for k, v in sorted(c.items())))
+    print(f"Manifest: {os.path.join(run_dir, 'manifest.json')}")
+    failed = [k for k, ok in batch_ok.items() if not ok]
+    if failed:
+        print(f"ERROR: batch tool run(s) failed: {', '.join(failed)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,9 @@
+{
+  "name": "static-pillar-js-tools",
+  "private": true,
+  "description": "ESLint and eslint-plugin-security for scripts/run_static.py. Install with: npm ci",
+  "devDependencies": {
+    "eslint": "10.16.0",
+    "eslint-plugin-security": "4.2.1"
+  }
+}

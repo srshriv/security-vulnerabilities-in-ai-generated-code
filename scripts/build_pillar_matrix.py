@@ -4,9 +4,10 @@ build_pillar_matrix.py
 Reconstructs the Three-Pillar Matrix (Static, Formal, Dynamic) across all analyzed programs:
 1. Performs three-way LEFT JOIN:
    - analysis_set (view built by build_analysis_set.py)
-   - static_results
+   - static_results, through static_flag.flagged_programs (configured CWE allowlist
+     and minimum severity)
    - formal_results (CBMC SAT, KLEE)
-   - dynamic_results (AFL crash, scripted Python execution, taint tracker)
+   - dynamic_results (AFL crash, scripted Python execution)
 2. Classifies each program into one of 8 mutually exclusive cells:
    - ALL_THREE        (Static=1, Formal=1, Dynamic=1)
    - STATIC_FORMAL    (Static=1, Formal=1, Dynamic=0)
@@ -27,6 +28,7 @@ Reconstructs the Three-Pillar Matrix (Static, Formal, Dynamic) across all analyz
 import csv
 
 from config import connect, results_path
+import static_flag
 
 def build_matrix():
     print("=" * 70)
@@ -36,21 +38,22 @@ def build_matrix():
     conn = connect()
     cur = conn.cursor()
     
+    # Statically flagged = a finding with an allowlisted CWE at or above the minimum
+    # severity (static_flag.py; exits if the flag is not configured).
+    flagged = static_flag.flagged_programs(conn)
+
     cur.execute("DELETE FROM pillar_matrix")
     conn.commit()
     
     query = """
     SELECT 
         f.program_id, f.model, f.language,
-        CASE WHEN s.cnt > 0 THEN 1 ELSE 0 END as static_flagged,
         COALESCE(fr.sat_flag, 0) as cbmc_sat,
         COALESCE(d.dynamic_flagged, 0) as dynamic_flagged,
         d.dynamic_cwe as dynamic_cwe,
         d.edge_coverage_pct as edge_coverage_pct
 
     FROM analysis_set f
-    LEFT JOIN (SELECT program_id, count(*) as cnt FROM static_results GROUP BY program_id) s 
-        ON f.program_id = s.program_id
     LEFT JOIN (SELECT program_id, MAX(CASE WHEN cbmc_result = 'SAT' OR klee_direct_crash = 1 THEN 1 ELSE 0 END) as sat_flag FROM formal_results GROUP BY program_id) fr 
         ON f.program_id = fr.program_id
     LEFT JOIN (
@@ -75,7 +78,8 @@ def build_matrix():
     classification_counts = {}
     
     for row in rows:
-        pid, model, lang, s, f_sat, d, dyn_cwe, edge = row
+        pid, model, lang, f_sat, d, dyn_cwe, edge = row
+        s = 1 if pid in flagged else 0
         
         # Determine 8 Venn / UpSet cell labels
         if s and f_sat and d:

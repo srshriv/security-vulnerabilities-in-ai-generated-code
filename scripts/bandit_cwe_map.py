@@ -1,7 +1,12 @@
+"""
+bandit_cwe_map.py - print the Bandit rule -> CWE table (bandit_cwe_corrections.json).
+
+Read-only. run_static.py applies the table when it ingests Bandit output.
+"""
 import json
 import os
 
-from config import SCRIPTS_DIR, connect
+from config import SCRIPTS_DIR
 
 def run_bandit_audit():
     # Load the corrections file
@@ -57,33 +62,6 @@ def run_bandit_audit():
     else:
         print("  None — all rules have CWE assignments")
 
-    print("\n--- APPLYING TO DATABASE ---")
-    conn = connect()
-    c = conn.cursor()
-
-    existing = c.execute(
-        'SELECT COUNT(*) FROM static_results WHERE tool = "bandit"'
-    ).fetchone()[0]
-
-    if existing == 0:
-        print("  No Bandit results in database yet")
-        print("  This script will re-apply corrections when Bandit runs")
-    else:
-        updated = 0
-        for rule_id, data in corrections.items():
-            if rule_id == '_note':
-                continue
-            if data.get('corrected'):
-                result = c.execute('''
-                    UPDATE static_results
-                    SET cwe = ?, cwe_corrected = 1
-                    WHERE tool = 'bandit' AND rule_id = ?
-                ''', (data['correct_cwe'], rule_id))
-                updated += result.rowcount
-        conn.commit()
-        print(f"  Updated {updated} Bandit findings with corrected CWEs")
-
-    conn.close()
     print("\nAudit complete.")
 
 if __name__ == '__main__':

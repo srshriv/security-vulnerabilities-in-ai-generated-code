@@ -2,7 +2,8 @@
 """
 taint_review.py - two-human review of taint-tracker flows.
 
-The taint tracker reports candidate source-to-sink flows. Two people label a
+The taint tracker (run_static.py tool TaintTracker) stores candidate
+source-to-sink flows in static_results. Two people label a
 sample of them independently; this script only moves data between the
 database, CSV files and a results JSON. It never writes to the database.
 
@@ -33,13 +34,17 @@ FIELDS = ["program_id", "language", "taint_flows", "label", "note"]
 
 
 def cmd_export(a):
-    c = connect()
-    rows = c.execute(
-        "SELECT d.program_id, f.language, d.taint_flows FROM dynamic_results d "
-        "JOIN filtered_files f ON f.program_id = d.program_id "
-        "WHERE d.taint_flows IS NOT NULL ORDER BY d.program_id").fetchall()
-    if not rows:
-        sys.exit("ERROR: no programs with taint flows in dynamic_results.")
+    c = connect(read_only=True)
+    found = c.execute(
+        "SELECT s.program_id, a.language, s.line_number, s.rule_id, s.cwe, s.message "
+        "FROM static_results s JOIN analysis_set a ON a.program_id = s.program_id "
+        "WHERE s.tool = 'TaintTracker' ORDER BY s.program_id, s.line_number").fetchall()
+    if not found:
+        sys.exit("ERROR: no TaintTracker candidates in static_results. Run run_static.py first.")
+    progs = {}
+    for pid, lang, line, rule, cwe, msg in found:
+        progs.setdefault((pid, lang), []).append({"line": line, "rule": rule, "cwe": cwe, "message": msg})
+    rows = [(pid, lang, json.dumps(flows)) for (pid, lang), flows in sorted(progs.items())]
     n = min(a.n, len(rows))
     sample = sorted(random.Random(a.seed).sample(rows, n))
     with open(a.out, "w", newline="", encoding="utf-8") as f:

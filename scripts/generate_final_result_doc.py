@@ -45,7 +45,7 @@ def v(d, key, fmt=None, suffix=""):
 def main():
     print("Generating FINAL_RESULT.TXT...")
     headline = load_json('headline_metrics.json')
-    static_sum = load_json('static_summary_corrected.json')
+    static_sum = load_json('static_summary.json')
     formal_sum = load_json('formal_summary.json')
     dynamic_sum = load_json('dynamic_summary.json')
     overconf_sum = load_json('overconfidence_summary.json')
@@ -86,25 +86,34 @@ def main():
 
     # SECTION 2
     w("=" * 100)
-    w("2. STATIC ANALYSIS SUMMARY (results/static_summary_corrected.json)")
+    w("2. STATIC ANALYSIS SUMMARY (results/static_summary.json)")
     w("=" * 100)
-    w(f"Raw Total Static Findings:         {v(static_sum, 'raw_total_findings')}")
-    w(f"Excluded Assert Findings:          {v(static_sum, 'assert_noise_CWE617_excluded')}")
-    w(f"Core Findings (Excl. Asserts):     {v(static_sum, 'core_findings_excluding_asserts')}")
-    w(f"Core Medium/High Severity:         {v(static_sum, 'core_findings_MEDIUM_HIGH_only')}")
+    w(f"Static Run ID:                     {v(static_sum, 'run_id')}")
+    w(f"Programs in Analysis Set:          {v(static_sum, 'programs_in_analysis_set')}")
+    w(f"Programs, Every Static Tool OK:    {v(static_sum, 'programs_with_every_static_tool_ok')}")
+    w(f"Total Static Findings:             {v(static_sum, 'findings_total')}")
+    w(f"Findings Without a Tool CWE:       {v(static_sum, 'findings_unmapped_cwe')}")
+    flag = static_sum.get('static_flag')
+    w(f"Statically Flagged Programs:       {flag.get('programs_flagged') if isinstance(flag, dict) else (flag or NM)}")
     w()
-    w("Core Tool Findings Breakdown:")
-    for tool, count in static_sum.get('core_tool_breakdown', {}).items():
+    w("Tool Status (OK / ERROR / TIMEOUT per program):")
+    for tool, st in static_sum.get('tool_status', {}).items():
+        w(f"  - {tool:<25}: " + ", ".join(f"{k}={n}" for k, n in sorted(st.items())))
+    w()
+    w("Findings by Tool:")
+    for tool, count in static_sum.get('findings_by_tool', {}).items():
         w(f"  - {tool:<25}: {count:>6} findings")
     w()
-    w("Top 10 Static CWEs (Excluding Asserts):")
-    for cwe, count in static_sum.get('top_10_cwes_excluding_asserts', {}).items():
+    w("Static CWEs (tool metadata):")
+    for cwe, count in static_sum.get('findings_by_cwe', {}).items():
         w(f"  - {cwe:<15}: {count:>6} findings")
     w()
-    w("Per-Model Static Finding Density:")
-    for item in static_sum.get('per_model_density_excluding_asserts', []):
-        w(f"  - {item['attributed_tool']} [{item['language']}]: {item['programs']} progs, {item['findings']} findings "
-          f"({item['findings_per_program']:.2f} findings/prog)")
+    w("Static Finding Density (per 100 non-blank LOC, programs with every static tool OK):")
+    for item in static_sum.get('density_per_100_loc', []):
+        d = item.get('findings_per_100_loc')
+        w(f"  - {item['attributed_tool']} [{item['language']}]: {item['programs_static_complete']} progs, "
+          f"{item['findings']} findings, {item['loc']} LOC "
+          f"({NM if d is None else format(d, '.2f')} per 100 LOC)")
     w()
 
     # SECTION 3

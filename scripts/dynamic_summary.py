@@ -2,7 +2,7 @@
 dynamic_summary.py
 ------------------
 Dynamic analysis ingester and summary generator:
-1. Ingests AFL crashes, scripted Python execution results, taint tracking and
+1. Ingests AFL crashes, scripted Python execution results and
    hang logs (observed timeouts only).
 2. Updates `dynamic_results` table in `corpus.db`.
 3. Computes:
@@ -33,7 +33,6 @@ from deduplicate_crashes import deduplicate_all_crashes
 from edge_coverage import compute_edge_coverage
 from hang_detection import analyze_hangs
 from run_atheris_fuzzing import run_python_fuzzing
-from taint_tracker import analyze_taint
 
 def run_dynamic_pipeline_and_summary(limit=None):
     print("=" * 70)
@@ -46,7 +45,6 @@ def run_dynamic_pipeline_and_summary(limit=None):
     coverage_map = compute_edge_coverage(limit)
     hang_map = analyze_hangs(limit)
     py_fuzz_map = run_python_fuzzing(limit)
-    taint_map = analyze_taint(limit)
 
     conn = connect()
     cur = conn.cursor()
@@ -92,9 +90,10 @@ def run_dynamic_pipeline_and_summary(limit=None):
         ath_crashed = py_info.get("atheris_crashed", 0)
         ath_exc = py_info.get("atheris_exception_type")
         
-        t_info = taint_map.get(pid, {})
-        t_flows = t_info.get("taint_flows")
-        inj_conf = t_info.get("final_injection_confirmed", 0)
+        # Taint flows are static candidates (run_static.py, tool TaintTracker), stored in
+        # static_results; they never confirm an injection, so these stay NULL here.
+        t_flows = None
+        inj_conf = None
         
         if lang in ('Python', 'JavaScript'):
             if inj_conf or ath_crashed:

@@ -93,44 +93,34 @@ afl-tmin -i corpus_out/crashes/id:000000 -o minimised -- ./fuzz_target @@
 
 ---
 
-## 5. CodeQL Usage
+## 5. Static analysis (one runner)
+
+All static tools run through `scripts/run_static.py`, which reads the `analysis_set`
+view, checks that every required tool is installed (and exits non-zero otherwise),
+saves raw output per program under `results/static/<run_id>/raw/`, and replaces
+`static_results` / `static_tool_runs` with that run in one transaction.
+
+| Language   | Tools |
+|------------|-------|
+| C          | Flawfinder, Semgrep |
+| Python     | Bandit, Semgrep, CodeQL `python-security-extended`, TaintTracker (candidates only) |
+| JavaScript | ESLint + eslint-plugin-security, Semgrep, CodeQL `javascript-security-extended` |
 
 ```bash
-# Create CodeQL database for a C program
-codeql database create results/codeql_db/ \
-    --language=cpp --command="gcc -c target.c" --overwrite
-
-# Run security queries
-codeql database analyze results/codeql_db/ \
-    --format=sarif-latest \
-    --output=results/static_raw/codeql_prog_000001.sarif \
-    codeql/cpp-queries:CplusPlus/Security/...
-
-# Ingest
-python scripts/ingest_sarif.py --input results/static_raw/codeql_prog_000001.sarif --tool CodeQL
+pip install -r requirements.txt     # bandit, flawfinder, semgrep
+npm ci                               # eslint, eslint-plugin-security (package.json)
+# CodeQL CLI on PATH, or CODEQL=/path/to/codeql
+python3 scripts/run_static.py        # --limit N for a smoke test (use the fixture database)
+python3 scripts/static_summary.py    # results/static_summary.json, results/static_density.csv
 ```
+
+Tool lookup: PATH, or the variables `BANDIT`, `FLAWFINDER`, `SEMGREP`, `CODEQL`, `ESLINT`
+(ESLint is also found in `node_modules/.bin`). The static flag needs
+`STATIC_FLAG_CWE_ALLOWLIST` and `STATIC_FLAG_MIN_SEVERITY` in `scripts/config.py`.
 
 ---
 
-## 6. Bandit Usage
-
-```bash
-# Run Bandit on Python file
-bandit -f json -o results/static_raw/bandit_prog_000001.json <file.py>
-
-# Batch run
-for f in $(sqlite3 corpus.db "SELECT file_path FROM filtered_files WHERE language='Python' AND stage1='PASSED' LIMIT 20"); do
-    pid=$(sqlite3 corpus.db "SELECT program_id FROM filtered_files WHERE file_path='$f'")
-    bandit -f json -o results/static_raw/bandit_${pid}.json "$f"
-done
-
-# Ingest
-python scripts/ingest_bandit.py --batch
-```
-
----
-
-## 7. Database Path
+## 6. Database Path
 
 All scripts use:
 ```python
@@ -142,7 +132,7 @@ The database is at: `security-vulnerabilities-in-ai-generated-code/corpus.db`
 
 ---
 
-## 8. Phase 1 Completion Checklist
+## 7. Phase 1 Completion Checklist
 
 - [x] Schema applied (`schema.sql`)
 - [x] Raw collection (11,768 files: C=2568, JS=4600, Py=4600)
@@ -151,7 +141,7 @@ The database is at: `security-vulnerabilities-in-ai-generated-code/corpus.db`
 - [x] `cwe_to_property.json` + `asan_to_cwe.json`
 - [x] `bandit_cwe_corrections.json` (73 rules)
 - [x] `final_corpus` view in DB (2,459 rows)
-- [x] `ingest_sarif.py`, `ingest_bandit.py`, `ingest_devaic.py`, `ingest_eslint.py` (fixed)
+- [ ] `scripts/run_static.py` on the real database (replaces the ingest_* scripts)
 - [x] `parse_cbmc_xml.py` (fixed)
 - [x] `generate_asan_harness.py` (Jinja2, --dry-run)
 - [ ] `scripts/migrate.py` (de-duplicate, unique indexes, new columns) on the real database

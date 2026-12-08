@@ -16,6 +16,7 @@ def generate_heatmap():
     FROM static_results s
     JOIN analysis_set f ON s.program_id = f.program_id
     WHERE s.cwe IS NOT NULL AND s.cwe NOT IN ('UNCATEGORIZED', 'UNMAPPED')
+      AND s.tool != 'TaintTracker'  -- candidate flows, not findings
     """
     df = pd.read_sql_query(query, conn)
     

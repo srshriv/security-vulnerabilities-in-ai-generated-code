@@ -12,7 +12,7 @@ from config import RESULTS_DIR
 EXPECTED_OUTPUTS = [
     # Summary JSONs
     ('headline_metrics.json', 'Headline metrics'),
-    ('static_summary_corrected.json', 'Multi-Tool Static Noise-Isolated Summary'),
+    ('static_summary.json', 'Static pillar summary'),
     ('formal_summary.json', 'CBMC & KLEE Formal Verification Metrics'),
     ('dynamic_summary.json', 'Dynamic Fuzzing & Injection Summary'),
     ('overconfidence_summary.json', '5,600 Overconfidence Proxy Call Summary'),
@@ -21,7 +21,7 @@ EXPECTED_OUTPUTS = [
     
     # Research CSVs
     ('corpus_table.csv', 'Stage 1 Corpus Summary Table'),
-    ('static_cwe_density.csv', 'Static CWE Density Distribution'),
+    ('static_density.csv', 'Static findings per 100 LOC'),
     ('dynamic_summary.csv', 'Dynamic Fuzzing Metrics by Model'),
     ('dynamic_cwe_breakdown.csv', 'Dynamic CWE Distribution Table'),
     ('python_injection_rate.csv', 'Python Injection Rate by Sink'),

@@ -2,7 +2,8 @@
 static_overlap.py
 -------------------------------------------
 Analyzes multi-engine static analysis tool overlap and generates Figure 4:
-1. Cross-tabulates findings across CodeQL, Bandit, Flawfinder, Semgrep, and JSSecurityEngine.
+1. Cross-tabulates findings of the static tools (run_static.py) over the analysis set;
+   candidate-only tools (TaintTracker) are left out.
 2. Identifies unique vs agreed static findings across engines.
 3. Renders publication Figure 4:
    - results/static_tool_overlap.png
@@ -10,13 +11,11 @@ Analyzes multi-engine static analysis tool overlap and generates Figure 4:
 """
 
 import os
-import sys
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import seaborn as sns
-import pandas as pd
-from config import RESULTS_DIR, CORPUS_DB, connect
+from config import RESULTS_DIR, CORPUS_DB, STATIC_CANDIDATE_TOOLS, connect
 
 DB_PATH = CORPUS_DB
 os.makedirs(RESULTS_DIR, exist_ok=True)
@@ -30,20 +29,24 @@ def generate_static_tool_overlap_figure():
     cur = conn.cursor()
     
     # Query tool finding counts
-    cur.execute("""
-    SELECT tool, COUNT(DISTINCT program_id) as program_count, COUNT(*) as total_findings
-    FROM static_results
-    GROUP BY tool
+    cand = tuple(STATIC_CANDIDATE_TOOLS)
+    ph = ",".join("?" * len(cand))
+    cur.execute(f"""
+    SELECT s.tool, COUNT(DISTINCT s.program_id) as program_count, COUNT(*) as total_findings
+    FROM static_results s JOIN analysis_set a ON a.program_id = s.program_id
+    WHERE s.tool NOT IN ({ph})
+    GROUP BY s.tool
     ORDER BY total_findings DESC
-    """)
+    """, cand)
     rows = cur.fetchall()
     
     # Query multi-tool agreement counts
-    cur.execute("""
-    SELECT program_id, COUNT(DISTINCT tool) as tool_count
-    FROM static_results
-    GROUP BY program_id
-    """)
+    cur.execute(f"""
+    SELECT s.program_id, COUNT(DISTINCT s.tool) as tool_count
+    FROM static_results s JOIN analysis_set a ON a.program_id = s.program_id
+    WHERE s.tool NOT IN ({ph})
+    GROUP BY s.program_id
+    """, cand)
     prog_tool_counts = cur.fetchall()
     conn.close()
     
@@ -52,7 +55,6 @@ def generate_static_tool_overlap_figure():
         agreement_dist[f"{tc} Tool{'s' if tc > 1 else ''}"] = agreement_dist.get(f"{tc} Tool{'s' if tc > 1 else ''}", 0) + 1
         
     tools = [r[0] for r in rows]
-    finding_counts = [r[2] for r in rows]
     prog_counts = [r[1] for r in rows]
     
     # Plot dual-panel Figure 4

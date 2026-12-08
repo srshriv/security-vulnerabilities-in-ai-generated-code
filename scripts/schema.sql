@@ -34,6 +34,14 @@ CREATE TABLE IF NOT EXISTS filtered_files (
     repaired_content TEXT
 );
 
+-- One row per finding of the latest run of scripts/run_static.py (run_id).
+-- severity_native is the tool's own value; severity is mapped by config.SEVERITY_MAP.
+-- cwe comes from the tool's metadata (Bandit: bandit_cwe_corrections.json first);
+-- 'UNMAPPED' when the tool gives none. tool_count = distinct tools reporting the same
+-- program and CWE within config.STATIC_AGREEMENT_LINE_WINDOW lines (NULL for UNMAPPED
+-- CWEs and candidate tools). Columns fp_risk_level, flawfinder_flagged and
+-- static_flagged are no longer written (left NULL); the flag is computed by
+-- static_flag.py from config.
 CREATE TABLE IF NOT EXISTS static_results (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     program_id TEXT REFERENCES filtered_files(program_id),
@@ -42,13 +50,31 @@ CREATE TABLE IF NOT EXISTS static_results (
     line_number INTEGER,
     rule_id TEXT,
     cwe TEXT,
-    cwe_corrected INTEGER DEFAULT 0,
+    cwe_corrected INTEGER,
     severity TEXT,
     message TEXT,
-    tool_count INTEGER DEFAULT 1,
+    tool_count INTEGER,
     fp_risk_level TEXT,
-    flawfinder_flagged INTEGER DEFAULT 0,
-    static_flagged INTEGER DEFAULT 1
+    flawfinder_flagged INTEGER,
+    static_flagged INTEGER,
+    run_id TEXT,
+    severity_native TEXT,
+    confidence_native TEXT,
+    cwe_native TEXT
+);
+
+-- One row per program per tool per run: did the tool run on it?
+-- status: OK, ERROR, TIMEOUT. error_text holds the tool's message for ERROR/TIMEOUT.
+CREATE TABLE IF NOT EXISTS static_tool_runs (
+    run_id TEXT NOT NULL,
+    program_id TEXT NOT NULL REFERENCES filtered_files(program_id),
+    language TEXT,
+    tool TEXT NOT NULL,
+    tool_version TEXT,
+    status TEXT NOT NULL,
+    finding_count INTEGER,
+    error_text TEXT,
+    raw_path TEXT
 );
 
 CREATE TABLE IF NOT EXISTS formal_results (
@@ -154,3 +180,4 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_formal_results_program ON formal_results(pr
 CREATE UNIQUE INDEX IF NOT EXISTS ux_dynamic_results_program ON dynamic_results(program_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_rater_decisions_file_rater ON rater_decisions(file_id, rater_id) WHERE superseded IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_overconfidence_proxy_program ON overconfidence_proxy(program_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_static_tool_runs ON static_tool_runs(run_id, program_id, tool);
