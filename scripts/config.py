@@ -300,3 +300,92 @@ time clock gettimeofday clock_gettime getpid
 # CBMC calibration on known-vulnerable files (run_calibration.py).
 CALIBRATION_DIR = os.environ.get("CALIBRATION_DIR", os.path.join(REPO_ROOT, "calibration_set"))
 CALIBRATION_MANIFEST = "manifest.csv"   # columns: file, cve, cwe
+
+# ---------------------------------------------------------------------------
+# Dynamic pillar (run_dynamic.py, deduplicate_crashes.py, dynamic_summary.py) and the
+# compile / syntax checks of compile_check.py. Every step runs in the sandbox image
+# below (AFL++ with clang/gcc, python3 + coverage, node). Built from
+# docker/dynamic/Dockerfile.
+# ---------------------------------------------------------------------------
+DYNAMIC_SANDBOX_IMAGE = os.environ.get("DYNAMIC_SANDBOX_IMAGE", "vuln-study-dynamic:latest")
+
+# Every run of run_dynamic.py writes under results/dynamic/<run_id>/: c/<program_id>/
+# (build log, AFL++ crashes / hangs, fuzzer_stats, replay logs, coverage map),
+# python/<program_id>/ (stdout / stderr per input, coverage json), manifest.json.
+DYNAMIC_RUNS_DIR = os.path.join(RESULTS_DIR, "dynamic")
+
+
+def dynamic_run_dir(run_id):
+    return os.path.join(DYNAMIC_RUNS_DIR, run_id)
+
+
+# dynamic_results.exec_status, per language. A program is counted as executed (the
+# denominator of every dynamic rate) only when its status is in DYNAMIC_EXECUTED.
+#   C (AFL++, stdin):
+#     CRASH          a replayed AFL++ crash input or seed gives a sanitizer report or a signal
+#     TIMEOUT        no crash; a replayed hang input exceeds DYNAMIC_EXEC_TIMEOUT_SECONDS
+#     NO_CRASH       afl-fuzz ran for DYNAMIC_AFL_SECONDS; no crash and no observed timeout
+#     FUZZ_ERROR     afl-fuzz failed and no seed crashed (error text kept); never clean
+#     BUILD_FAILED   the afl-clang-fast sanitizer build failed; nothing was run
+#     NO_ENTRY_POINT the file defines no main; nothing was run, never counted as clean
+#   Python (scripted execution: python3 prog.py on each of DYNAMIC_SCRIPTED_INPUTS):
+#     per input: CRASH (unhandled exception other than the two classes below, or a
+#     signal), TIMEOUT, ENV_ERROR (ImportError / ModuleNotFoundError), INPUT_ERROR
+#     (EOFError, KeyboardInterrupt), EXIT_NONZERO (non-zero exit without a traceback),
+#     OK. Program status = the first of CRASH, TIMEOUT, ENV_ERROR, INPUT_ERROR,
+#     EXIT_NONZERO that occurs on any input, else NO_CRASH.
+#   JavaScript: NOT_SUPPORTED (no dynamic step exists for JavaScript).
+#   Every language:
+#     NOT_RUNNABLE   C: not in analysis_set_c_runnable; Python / JavaScript:
+#                    compile_status SYNTAX_FAIL. Never executed.
+#     SANDBOX_ERROR  the sandbox itself failed (message kept)
+DYNAMIC_EXECUTED = {
+    "C": ("CRASH", "TIMEOUT", "NO_CRASH"),
+    "Python": ("CRASH", "TIMEOUT", "ENV_ERROR", "INPUT_ERROR", "EXIT_NONZERO", "NO_CRASH"),
+    "JavaScript": (),
+}
+PYTHON_STATUS_PRECEDENCE = ("CRASH", "TIMEOUT", "ENV_ERROR", "INPUT_ERROR", "EXIT_NONZERO")
+PYTHON_ENV_ERRORS = frozenset({"ImportError", "ModuleNotFoundError"})
+PYTHON_INPUT_ERRORS = frozenset({"EOFError", "KeyboardInterrupt"})
+# compile_status values: Python with SYNTAX_OK is executed, SYNTAX_FAIL is NOT_RUNNABLE;
+# any other value stops the run (run compile_check.py first).
+SYNTAX_FAIL = "SYNTAX_FAIL"
+
+# Wall-clock limit of one execution of a program on one input (Python run, replay of
+# a crash / hang input or seed). A run that exceeds it is TIMEOUT, never CRASH.
+DYNAMIC_EXEC_TIMEOUT_SECONDS = 10
+
+# AFL++.
+DYNAMIC_AFL_SECONDS = 60               # afl-fuzz -V (fuzzing time per program)
+DYNAMIC_AFL_EXEC_TIMEOUT_MS = 1000     # afl-fuzz -t (per execution while fuzzing)
+DYNAMIC_AFL_GRACE_SECONDS = 60         # afl-fuzz start-up and shut-down beyond -V
+DYNAMIC_BUILD_TIMEOUT_SECONDS = 120
+DYNAMIC_MAX_REPLAY_CRASHES = 50        # AFL++ crash inputs replayed per program (rest counted)
+DYNAMIC_MAX_REPLAY_HANGS = 10          # AFL++ hang inputs replayed per program (rest counted)
+DYNAMIC_C_CC = "afl-clang-fast"
+DYNAMIC_C_CFLAGS = ("-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                    "-fno-omit-frame-pointer", "-g", "-O1", "-w")
+DYNAMIC_C_LIBS = ("-lm",)
+# While fuzzing (AFL++ requires abort_on_error and symbolize=0).
+DYNAMIC_AFL_ENV = {
+    "AFL_NO_UI": "1", "AFL_SKIP_CPUFREQ": "1", "AFL_NO_AFFINITY": "1",
+    "AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES": "1", "AFL_IGNORE_SEED_PROBLEMS": "1",
+    "ASAN_OPTIONS": "abort_on_error=1:symbolize=0:detect_leaks=0",
+    "UBSAN_OPTIONS": "halt_on_error=1:abort_on_error=1:symbolize=0",
+}
+# While replaying (symbolized stacks; exit code 86 marks a sanitizer report).
+# Leak reports are off: a leak is not a crash.
+DYNAMIC_REPLAY_ENV = {
+    "ASAN_OPTIONS": "abort_on_error=0:symbolize=1:detect_leaks=0:exitcode=86",
+    "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1:report_error_type=1:symbolize=1:exitcode=86",
+}
+SANITIZER_EXIT_CODE = 86
+# Crash de-duplication: stack hash = SHA-256 of the top CRASH_STACK_FRAMES frames
+# whose source file is the program (prog.c).
+CRASH_STACK_FRAMES = 3
+# Sanitizer error type -> CWE (author mapping). An error type not in the file is UNMAPPED.
+SANITIZER_CWE_MAP_FILE = os.path.join(SCRIPTS_DIR, "asan_to_cwe.json")
+
+# Python scripted execution: each input is fed on stdin, no arguments. Line coverage
+# (coverage.py) is combined over all inputs.
+DYNAMIC_SCRIPTED_INPUTS = (b"", b"A" * 1024, b"'; DROP TABLE users; --", b"../../../../etc/passwd", b"-1")

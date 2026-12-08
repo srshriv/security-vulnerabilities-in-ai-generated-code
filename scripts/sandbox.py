@@ -17,6 +17,17 @@ Input files go in as a tar stream on the container's stdin; requested output fil
 come back as a tar stream on its stdout. No host directory is mounted.
 
 When Docker or the image is not available, require() exits non-zero.
+
+Images (each built from its directory under docker/, see IMAGE_DOCKERFILES):
+  config.FORMAL_SANDBOX_IMAGE   cbmc, klee, clang, gcc (formal pillar)
+  config.DYNAMIC_SANDBOX_IMAGE  AFL++ (afl-clang-fast, afl-fuzz, afl-showmap), clang,
+                                gcc, python3 + coverage, node (dynamic pillar,
+                                compile_check.py)
+
+run_script() runs a driver shell script written by the calling pipeline script
+(trusted) next to the corpus files, for steps that need several commands in one
+container (build, fuzz, replay). The driver runs under the same limits; files the
+corpus program writes in /work are untrusted output and are parsed as data only.
 """
 import io
 import os
@@ -30,6 +41,13 @@ import uuid
 from dataclasses import dataclass, field
 
 import config
+
+# docker build directory of each image, for the error message when an image is missing.
+IMAGE_DOCKERFILES = {
+    config.FORMAL_SANDBOX_IMAGE: "docker/formal",
+    config.DYNAMIC_SANDBOX_IMAGE: "docker/dynamic",
+}
+DRIVER_NAME = "sb_driver.sh"
 
 # Extra wall-clock time, beyond the command's own timeout, for container start,
 # unpacking inputs and packing outputs. Past it the container is killed.
@@ -75,8 +93,8 @@ def check(image):
         return False, f"Docker daemon not reachable: {(r.stderr or r.stdout).strip()[-500:]}"
     r = subprocess.run([docker, "image", "inspect", image], capture_output=True, text=True, timeout=60)
     if r.returncode != 0:
-        return False, (f"image {image} not found; build it with "
-                       f"'docker build -t {image} docker/formal'")
+        where = IMAGE_DOCKERFILES.get(image, "<its docker/ directory>")
+        return False, f"image {image} not found; build it with 'docker build -t {image} {where}'"
     return True, None
 
 
@@ -187,6 +205,15 @@ def run(image, argv, files, timeout, outputs=(), stdin_name=None, env=None, exec
     return Result(rc, meta.get(".sb_stdout", b"").decode("utf-8", "replace"),
                   meta.get(".sb_stderr", b"").decode("utf-8", "replace"),
                   timed_out, elapsed, files_out)
+
+
+def run_script(image, script, files, timeout, outputs=(), env=None, executables=()):
+    """Run a driver shell script (text written by the pipeline, not corpus code) with
+    /bin/sh in /work/in, next to `files`. Same limits and return value as run()."""
+    if DRIVER_NAME in files:
+        raise ValueError(f"{DRIVER_NAME} is reserved for the driver script")
+    return run(image, ["/bin/sh", DRIVER_NAME], dict(files, **{DRIVER_NAME: script}), timeout,
+               outputs=outputs, env=env, executables=executables)
 
 
 def write_outputs(result, dest_dir, prefix=""):

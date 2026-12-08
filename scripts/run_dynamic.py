@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+"""
+run_dynamic.py - dynamic pillar: AFL++ on C programs, scripted execution of Python
+programs. Every compile and execute step runs in the Docker sandbox
+(config.DYNAMIC_SANDBOX_IMAGE, scripts/sandbox.py); nothing runs on the host.
+
+  python3 scripts/run_dynamic.py [--db PATH] [--language C|Python|JavaScript|all]
+                                 [--limit N] [--workers N] [--run-id ID]
+                                 [--fuzz-seconds S] [--seed-run FORMAL_RUN_ID]
+
+Programs: every program of analysis_set in the chosen languages.
+  C, in analysis_set_c_runnable, one container per program:
+    1. afl-clang-fast <config.DYNAMIC_C_CFLAGS> -c prog.c; the build log gives the number
+       of instrumented locations (edges_total). A failed build is BUILD_FAILED and
+       nothing runs (no build without sanitizers).
+    2. No `main` symbol in the object (nm): NO_ENTRY_POINT. Nothing runs; never clean.
+    3. Link, then afl-fuzz -i seeds -o afl -V <fuzz seconds> -t <ms> -m none, input on
+       stdin. Seeds: KLEE seeds of --seed-run (klee_seed_prep.py output, seed_type
+       'klee') when that program has them, else klee_seed_prep.DEFAULT_SEEDS
+       (seed_type 'default').
+    4. Every seed, up to config.DYNAMIC_MAX_REPLAY_CRASHES crash inputs and
+       config.DYNAMIC_MAX_REPLAY_HANGS hang inputs are run again with symbolized
+       sanitizer output and a config.DYNAMIC_EXEC_TIMEOUT_SECONDS limit.
+       deduplicate_crashes.py reads each report: CWE from the sanitizer error type
+       only, crashes grouped by the top program frames. An AFL++ crash input that does
+       not crash again is counted, not reported as a crash.
+    5. afl-showmap -C over the AFL++ queue: edges hit. edge_coverage_pct =
+       edges hit / instrumented locations; NULL (with coverage_status) when either is
+       unknown.
+    Status: CRASH, else TIMEOUT (a replay exceeded the limit), else FUZZ_ERROR
+    (afl-fuzz failed), else NO_CRASH.
+  C not in analysis_set_c_runnable: NOT_RUNNABLE.
+  Python with compile_status SYNTAX_OK, one container per program: python3 prog.py under
+    coverage.py, once per input of config.DYNAMIC_SCRIPTED_INPUTS on stdin, each with a
+    config.DYNAMIC_EXEC_TIMEOUT_SECONDS limit. Each run is OK, CRASH, TIMEOUT, ENV_ERROR,
+    INPUT_ERROR or EXIT_NONZERO (config.py); the program status is the first of
+    config.PYTHON_STATUS_PRECEDENCE seen, else NO_CRASH. Line coverage is combined over
+    all inputs (line_coverage_pct). This is scripted execution, not fuzzing.
+  Python / JavaScript with compile_status SYNTAX_FAIL: NOT_RUNNABLE, never executed.
+  Any other Python compile_status stops the run (run compile_check.py first).
+  JavaScript otherwise: NOT_SUPPORTED (no dynamic step for JavaScript).
+
+Output
+  dynamic_results: one row per program per run (UPSERT on run_id, program_id), written
+  as each program finishes. Old rows are never reused: every run has its own run_id.
+  dynamic_runs: one row per run; complete = 1 only for a run over every language with
+  no --limit and no sandbox failure (readers use the newest complete run).
+  results/dynamic/<run_id>/: c/<program_id>/, python/<program_id>/ (raw output),
+  manifest.json.
+  Smoke tests: run on tests/fixtures/test_corpus.db (or a copy), not on the corpus;
+  a --limit run is never complete.
+
+Exit status: 0; 1 when the sandbox itself failed for some program (SANDBOX_ERROR);
+2 on preflight errors (Docker or image missing).
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
+
+import config
+import deduplicate_crashes as dd
+import dynamic_common as dc
+import formal_common as fc
+import klee_seed_prep
+import sandbox
+
+LANGUAGES = ("C", "Python", "JavaScript")
+INSTRUMENTED_RE = re.compile(r"Instrumented (\d+) locations")
+CRASH_TIME_RE = re.compile(r"time:(\d+)")
+MAP_LINE_RE = re.compile(r"^\d+:\d+$")
+TRACEBACK = "Traceback (most recent call last):"
+EXC_LINE_RE = re.compile(r"([A-Za-z_][\w.]*)(?::|$)")
+SYNTAX_OK = "SYNTAX_OK"
+
+COLUMNS = ("program_id", "run_id", "language", "compile_status", "exec_method", "exec_status", "exec_error",
+           "inputs_run", "outcome_counts", "exception_types", "crash_stacks", "dynamic_cwes",
+           "confirmed_crash_count", "unique_crash_hashes", "afl_crashed", "afl_hang",
+           "time_to_first_crash_seconds", "seed_type", "afl_execs", "edges_hit", "edges_total",
+           "edge_coverage_pct", "lines_covered", "lines_total", "line_coverage_pct", "coverage_status",
+           "exec_details", "raw_path")
+# Columns of earlier versions that are no longer written: always NULL in new rows
+# (several have DEFAULT 0 in schema.sql, which would read as "measured, negative").
+LEGACY_NULL = ("dynamic_cwe", "hang_cwe", "hang_confirmed", "msan_result", "atheris_crashed",
+               "atheris_exception_type", "taint_flows", "final_injection_confirmed",
+               "libfuzzer_differential", "classification")
+
+
+def q(value):
+    return shlex.quote(str(value))
+
+
+def env_words(env):
+    return " ".join(f"{k}={q(v)}" for k, v in sorted(env.items()))
+
+
+def new_row(pid, language, compile_status, run_id):
+    row = {c: None for c in COLUMNS}
+    row.update(program_id=pid, language=language, compile_status=compile_status, run_id=run_id)
+    return row
+
+
+# --------------------------------------------------------------------------- C (AFL++)
+
+def c_wall_timeout(n_seeds, fuzz_seconds):
+    replays = n_seeds + config.DYNAMIC_MAX_REPLAY_CRASHES + config.DYNAMIC_MAX_REPLAY_HANGS
+    return (3 * config.DYNAMIC_BUILD_TIMEOUT_SECONDS + fuzz_seconds + config.DYNAMIC_AFL_GRACE_SECONDS
+            + replays * (config.DYNAMIC_EXEC_TIMEOUT_SECONDS + 3))
+
+
+def c_driver(fuzz_seconds):
+    """Shell script run in the sandbox for one C program (written here, not corpus code)."""
+    cc = q(config.DYNAMIC_C_CC)
+    cflags = " ".join(q(f) for f in config.DYNAMIC_C_CFLAGS)
+    libs = " ".join(q(f) for f in config.DYNAMIC_C_LIBS)
+    afl_env = env_words(config.DYNAMIC_AFL_ENV)
+    replay_env = env_words(config.DYNAMIC_REPLAY_ENV)
+    b = config.DYNAMIC_BUILD_TIMEOUT_SECONDS
+    t = config.DYNAMIC_EXEC_TIMEOUT_SECONDS
+    tms = config.DYNAMIC_AFL_EXEC_TIMEOUT_MS
+    fuzz_wall = int(fuzz_seconds) + config.DYNAMIC_AFL_GRACE_SECONDS
+    return f"""set -u
+R=res
+mkdir -p $R/replay $R/crashes $R/hangs
+cap() {{ head -c 200000 "$1" >"$2"; rm -f "$1"; }}
+replay() {{
+  s=$(date +%s%N)
+  env {replay_env} timeout -k 2 {t} ./prog <"$1" >/dev/null 2>$R/replay/.tmp
+  echo $? >$R/replay/$2.rc
+  echo $(( ($(date +%s%N) - s) / 1000000 )) >$R/replay/$2.ms
+  cap $R/replay/.tmp $R/replay/$2.err
+}}
+timeout -k 5 {b} {cc} {cflags} -c prog.c -o prog.o >$R/.build 2>&1
+echo $? >$R/build_obj.rc
+cap $R/.build $R/build.log
+[ "$(cat $R/build_obj.rc)" = 0 ] || exit 0
+if nm prog.o | grep -Eq ' T main$'; then echo 1 >$R/has_main; else echo 0 >$R/has_main; exit 0; fi
+timeout -k 5 {b} {cc} {cflags} prog.o -o prog {libs} >$R/.link 2>&1
+echo $? >$R/build.rc
+cap $R/.link $R/link.log
+[ "$(cat $R/build.rc)" = 0 ] || exit 0
+env {afl_env} timeout -k 5 {fuzz_wall} afl-fuzz -i seeds -o afl -V {int(fuzz_seconds)} -t {tms} -m none -- ./prog >$R/.fuzz 2>&1
+echo $? >$R/fuzz.rc
+tail -c 100000 $R/.fuzz >$R/fuzz.log; rm -f $R/.fuzz
+[ -f afl/default/fuzzer_stats ] && cp afl/default/fuzzer_stats $R/fuzzer_stats
+for f in seeds/*; do
+  [ -f "$f" ] || continue
+  replay "$f" "seed_$(basename "$f")"
+done
+n=0
+for f in afl/default/crashes/id:*; do
+  [ -f "$f" ] || continue
+  n=$((n+1))
+  if [ $n -le {config.DYNAMIC_MAX_REPLAY_CRASHES} ]; then
+    i=$(printf %03d $n)
+    cp "$f" $R/crashes/crash_$i
+    echo "crash_$i $(basename "$f")" >>$R/crashes/index
+    replay "$f" crash_$i
+  fi
+done
+echo $n >$R/crashes/total
+n=0
+for f in afl/default/hangs/id:*; do
+  [ -f "$f" ] || continue
+  n=$((n+1))
+  if [ $n -le {config.DYNAMIC_MAX_REPLAY_HANGS} ]; then
+    i=$(printf %03d $n)
+    cp "$f" $R/hangs/hang_$i
+    echo "hang_$i $(basename "$f")" >>$R/hangs/index
+    replay "$f" hang_$i
+  fi
+done
+echo $n >$R/hangs/total
+if ls afl/default/queue/id:* >/dev/null 2>&1; then
+  env {afl_env} timeout -k 5 {b} afl-showmap -C -i afl/default/queue -o $R/cov.map -t {tms} -m none -- ./prog >$R/.showmap 2>&1
+  echo $? >$R/showmap.rc
+  tail -c 20000 $R/.showmap >$R/showmap.log; rm -f $R/.showmap
+fi
+exit 0
+"""
+
+
+def _text(files, name):
+    data = files.get(name)
+    return None if data is None else data.decode("utf-8", "replace")
+
+
+def _int(files, name):
+    t = _text(files, name)
+    try:
+        return int(t.strip()) if t is not None else None
+    except ValueError:
+        return None
+
+
+def _replay_timed_out(rc, ms):
+    return rc == 124 or (rc == 137 and ms is not None and ms >= config.DYNAMIC_EXEC_TIMEOUT_SECONDS * 1000)
+
+
+def interpret_c(files, row):
+    """Fill row from the driver's res/ files ({path relative to res/: bytes})."""
+    obj_rc, has_main, build_rc = _int(files, "build_obj.rc"), _int(files, "has_main"), _int(files, "build.rc")
+    build_log = _text(files, "build.log") or ""
+    if obj_rc is None:
+        row.update(exec_status="SANDBOX_ERROR", exec_error="driver did not record the build result")
+        return row
+    if obj_rc != 0:
+        row.update(exec_status="BUILD_FAILED", exec_error=build_log[-4000:], coverage_status="NOT_RUN")
+        return row
+    if has_main == 0:
+        row.update(exec_status="NO_ENTRY_POINT", exec_error="no main symbol in the object file",
+                   coverage_status="NOT_RUN")
+        return row
+    if build_rc != 0:
+        row.update(exec_status="BUILD_FAILED", exec_error=(_text(files, "link.log") or "link step did not finish")[-4000:],
+                   coverage_status="NOT_RUN")
+        return row
+
+    reports = []
+    for name in sorted(files):
+        if name.startswith("replay/") and name.endswith(".rc"):
+            base = name[len("replay/"):-3]
+            rc = _int(files, name)
+            ms = _int(files, f"replay/{base}.ms")
+            rep = dd.parse_report(_text(files, f"replay/{base}.err"), rc, _replay_timed_out(rc, ms))
+            reports.append((base, rep))
+    stacks = dd.group_stacks(reports)
+    crashed = {n for n, r in reports if r["outcome"] == "CRASH"}
+    timeouts = {n for n, r in reports if r["outcome"] == "TIMEOUT"}
+    fuzz_rc = _int(files, "fuzz.rc")
+
+    index = {}
+    for line in (_text(files, "crashes/index") or "").splitlines():
+        parts = line.split(" ", 1)
+        if len(parts) == 2:
+            index[parts[0]] = parts[1]
+    times = [int(m.group(1)) for n, orig in index.items() if n in crashed
+             for m in [CRASH_TIME_RE.search(orig)] if m]
+
+    if stacks:
+        status, err = "CRASH", None
+    elif timeouts:
+        status, err = "TIMEOUT", None
+    elif fuzz_rc != 0:
+        status, err = "FUZZ_ERROR", (_text(files, "fuzz.log") or "afl-fuzz did not finish")[-4000:]
+    else:
+        status, err = "NO_CRASH", None
+
+    stats = {}
+    for line in (_text(files, "fuzzer_stats") or "").splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            stats[k.strip()] = v.strip()
+    try:
+        execs = int(stats["execs_done"]) if "execs_done" in stats else None
+    except ValueError:
+        execs = None
+
+    totals = [int(x) for x in INSTRUMENTED_RE.findall(build_log)]
+    edges_total = sum(totals) if totals else None
+    edges_hit, cov_status = None, None
+    if "cov.map" in files and _int(files, "showmap.rc") == 0:
+        edges_hit = sum(1 for ln in _text(files, "cov.map").splitlines() if MAP_LINE_RE.match(ln.strip()))
+        cov_status = "MEASURED" if edges_total else "EDGES_ONLY"
+    elif "showmap.rc" in files:
+        cov_status = "SHOWMAP_ERROR"
+    else:
+        cov_status = "NO_QUEUE"
+    pct = None
+    if cov_status == "MEASURED":
+        if edges_hit > edges_total:
+            cov_status = "EDGES_EXCEED_TOTAL"
+        else:
+            pct = round(100.0 * edges_hit / edges_total, 2)
+
+    executed = status in config.DYNAMIC_EXECUTED["C"]
+    seeds = [n for n, _ in reports if n.startswith("seed_")]
+    details = {
+        "fuzz_rc": fuzz_rc,
+        "seeds": len(seeds), "seed_crashes": sum(1 for n in seeds if n in crashed),
+        "crash_inputs_total": _int(files, "crashes/total"),
+        "crash_inputs_replayed": sum(1 for n, _ in reports if n.startswith("crash_")),
+        "crash_inputs_reproduced": sum(1 for n in crashed if n.startswith("crash_")),
+        "hang_inputs_total": _int(files, "hangs/total"),
+        "hang_inputs_replayed": sum(1 for n, _ in reports if n.startswith("hang_")),
+        "hang_inputs_timed_out": sum(1 for n in timeouts if n.startswith("hang_")),
+        "replay_timeouts": sorted(timeouts),
+        "unmapped_error_types": sorted({et for s in stacks for et in s["error_types"]
+                                        if config.UNMAPPED_CWE in s["cwes"]}),
+    }
+    row.update(
+        exec_status=status, exec_error=err, inputs_run=len(reports),
+        outcome_counts={o: sum(1 for _, r in reports if r["outcome"] == o) for o in ("CRASH", "TIMEOUT", "NO_CRASH")},
+        crash_stacks=stacks,
+        dynamic_cwes=sorted({c for s in stacks for c in s["cwes"] if c != config.UNMAPPED_CWE}),
+        confirmed_crash_count=len(stacks), unique_crash_hashes=[s["stack_hash"] for s in stacks],
+        afl_crashed=(1 if status == "CRASH" else 0) if executed else None,
+        afl_hang=(1 if timeouts else 0) if executed else None,
+        time_to_first_crash_seconds=(min(times) / 1000.0) if times else None,
+        afl_execs=execs, edges_hit=edges_hit, edges_total=edges_total, edge_coverage_pct=pct,
+        coverage_status=cov_status, exec_details=details)
+    return row
+
+
+def load_seeds(seed_run, pid):
+    """(seed list, seed_type) for one C program."""
+    if seed_run:
+        d = os.path.join(config.formal_run_dir(seed_run), "afl_seeds", pid)
+        meta_path = os.path.join(d, "seeds.json")
+        if os.path.isfile(meta_path):
+            with open(meta_path) as f:
+                meta = json.load(f)
+            seeds = []
+            for name in meta["files"]:
+                with open(os.path.join(d, name), "rb") as f:
+                    seeds.append(f.read())
+            if seeds:
+                return seeds, meta["seed_type"]
+    return list(klee_seed_prep.DEFAULT_SEEDS), "default"
+
+
+def analyse_c(pid, source, row, run_dir, fuzz_seconds, seed_run, image=None):
+    seeds, seed_type = load_seeds(seed_run, pid)
+    files = {"prog.c": source}
+    for i, s in enumerate(seeds):
+        files[f"seeds/s{i:03d}"] = s
+    row.update(exec_method="afl++", seed_type=seed_type)
+    r = sandbox.run_script(image or config.DYNAMIC_SANDBOX_IMAGE, c_driver(fuzz_seconds), files,
+                           timeout=c_wall_timeout(len(seeds), fuzz_seconds), outputs=("res",))
+    if r.error or r.timed_out:
+        row.update(exec_status="SANDBOX_ERROR", exec_error=f"sandbox: {r.error or 'driver exceeded its time limit'}")
+        return row
+    out_dir = os.path.join(run_dir, "c", pid)
+    sandbox.write_outputs(r, out_dir, prefix="res")
+    row["raw_path"] = fc.rel_results(out_dir)
+    files = {k[len("res/"):]: v for k, v in r.files.items() if k.startswith("res/")}
+    return interpret_c(files, row)
+
+
+# --------------------------------------------------------------------------- Python
+
+COVERAGE_RC = """[run]
+data_file = /work/in/.cov/data
+parallel = true
+sigterm = true
+"""
+
+
+def python_wall_timeout(n_inputs):
+    return n_inputs * (config.DYNAMIC_EXEC_TIMEOUT_SECONDS + 3) + 2 * 120 + 30
+
+
+def python_driver(n_inputs):
+    t = config.DYNAMIC_EXEC_TIMEOUT_SECONDS
+    runs = "".join(f"""s=$(date +%s%N)
+timeout -k 2 {t} python3 -m coverage run --rcfile=.covrc prog.py <inputs/in_{i} >$R/.out 2>$R/.err
+echo $? >$R/rc_{i}
+echo $(( ($(date +%s%N) - s) / 1000000 )) >$R/ms_{i}
+cap $R/.out $R/out_{i}; cap $R/.err $R/err_{i}
+""" for i in range(n_inputs))
+    return f"""set -u
+R=res
+mkdir -p $R .cov
+cap() {{ head -c 65536 "$1" >"$2"; rm -f "$1"; }}
+{runs}timeout -k 2 120 python3 -m coverage combine --rcfile=.covrc >$R/cov_combine.log 2>&1
+timeout -k 2 120 python3 -m coverage json --rcfile=.covrc -o $R/cov.json --include=/work/in/prog.py >$R/cov_json.log 2>&1
+echo $? >$R/cov.rc
+exit 0
+"""
+
+
+def exception_type(stderr):
+    """Type of the last unhandled exception in a Python traceback, or None."""
+    if not stderr or TRACEBACK not in stderr:
+        return None
+    tail = stderr.rsplit(TRACEBACK, 1)[1]
+    for line in reversed(tail.splitlines()):
+        if not line.strip() or line[0] in " \t":
+            continue
+        m = EXC_LINE_RE.match(line)
+        if m:
+            return m.group(1)
+    return "UNKNOWN"
+
+
+def classify_python_run(rc, ms, stderr):
+    """(outcome, exception type) of one run of a Python program on one input."""
+    if rc == 124 or (rc == 137 and ms is not None and ms >= config.DYNAMIC_EXEC_TIMEOUT_SECONDS * 1000):
+        return "TIMEOUT", None
+    if rc == 0:
+        return "OK", None
+    exc = exception_type(stderr)
+    if exc is not None:
+        base = exc.rsplit(".", 1)[-1]
+        if base in config.PYTHON_ENV_ERRORS:
+            return "ENV_ERROR", exc
+        if base in config.PYTHON_INPUT_ERRORS:
+            return "INPUT_ERROR", exc
+        return "CRASH", exc
+    if rc is not None and 128 < rc <= 128 + 64:
+        return "CRASH", f"signal:{rc - 128}"
+    return "EXIT_NONZERO", None
+
+
+def python_status(outcomes):
+    for status in config.PYTHON_STATUS_PRECEDENCE:
+        if status in outcomes:
+            return status
+    return "NO_CRASH"
+
+
+def interpret_python(files, row, n_inputs):
+    outcomes, excs, missing = [], {}, []
+    for i in range(n_inputs):
+        rc = _int(files, f"rc_{i}")
+        if rc is None:
+            missing.append(i)
+            continue
+        outcome, exc = classify_python_run(rc, _int(files, f"ms_{i}"), _text(files, f"err_{i}"))
+        outcomes.append(outcome)
+        if exc:
+            excs[str(i)] = exc
+    if missing:
+        row.update(exec_status="SANDBOX_ERROR", exec_error=f"driver recorded no result for input(s) {missing}")
+        return row
+    lines_cov = lines_tot = pct = None
+    cov_status = "NO_DATA"
+    if _int(files, "cov.rc") == 0 and "cov.json" in files:
+        try:
+            totals = json.loads(_text(files, "cov.json"))["totals"]
+            lines_cov, lines_tot = int(totals["covered_lines"]), int(totals["num_statements"])
+        except (ValueError, KeyError, TypeError):
+            cov_status = "UNREADABLE"
+        else:
+            if lines_tot > 0 and 0 <= lines_cov <= lines_tot:
+                pct = round(100.0 * lines_cov / lines_tot, 2)
+                cov_status = "MEASURED"
+            else:
+                lines_cov = lines_tot = None
+                cov_status = "NO_STATEMENTS"
+    row.update(exec_status=python_status(outcomes), inputs_run=n_inputs,
+               outcome_counts={o: outcomes.count(o) for o in sorted(set(outcomes))},
+               exception_types=excs or None, lines_covered=lines_cov, lines_total=lines_tot,
+               line_coverage_pct=pct, coverage_status=cov_status,
+               exec_details={"outcomes": outcomes})
+    return row
+
+
+def analyse_python(pid, source, row, run_dir, image=None):
+    inputs = config.DYNAMIC_SCRIPTED_INPUTS
+    files = {"prog.py": source, ".covrc": COVERAGE_RC}
+    for i, data in enumerate(inputs):
+        files[f"inputs/in_{i}"] = data
+    row["exec_method"] = "scripted_execution"
+    r = sandbox.run_script(image or config.DYNAMIC_SANDBOX_IMAGE, python_driver(len(inputs)), files,
+                           timeout=python_wall_timeout(len(inputs)), outputs=("res",))
+    if r.error or r.timed_out:
+        row.update(exec_status="SANDBOX_ERROR", exec_error=f"sandbox: {r.error or 'driver exceeded its time limit'}")
+        return row
+    out_dir = os.path.join(run_dir, "python", pid)
+    sandbox.write_outputs(r, out_dir, prefix="res")
+    row["raw_path"] = fc.rel_results(out_dir)
+    files = {k[len("res/"):]: v for k, v in r.files.items() if k.startswith("res/")}
+    return interpret_python(files, row, len(inputs))
+
+
+# --------------------------------------------------------------------------- plan, store
+
+def plan_programs(db_path, languages, limit):
+    """[(program_id, language, compile_status, source, action, reason)]; action is 'c',
+    'python', 'NOT_RUNNABLE' or 'NOT_SUPPORTED'. Exits on Python rows that were never
+    syntax-checked."""
+    conn = config.connect(db_path, read_only=True)
+    fc.require_view(conn, config.ANALYSIS_SET)
+    fc.require_view(conn, config.ANALYSIS_SET_C_RUNNABLE)
+    runnable = {r[0] for r in conn.execute(f"SELECT program_id FROM {config.ANALYSIS_SET_C_RUNNABLE}")}
+    marks = ",".join("?" * len(languages))
+    rows = conn.execute(f"SELECT program_id, language, compile_status, file_content FROM {config.ANALYSIS_SET} "
+                        f"WHERE language IN ({marks}) ORDER BY language, program_id", languages).fetchall()
+    conn.close()
+    plan, per_lang, unchecked = [], {}, []
+    for pid, lang, cs, src in rows:
+        per_lang[lang] = per_lang.get(lang, 0) + 1
+        if limit and per_lang[lang] > limit:
+            continue
+        if lang == "C":
+            if pid in runnable:
+                plan.append((pid, lang, cs, src, "c", None))
+            else:
+                plan.append((pid, lang, cs, src, "NOT_RUNNABLE",
+                             f"not in {config.ANALYSIS_SET_C_RUNNABLE} (compile_status={cs})"))
+        elif cs == config.SYNTAX_FAIL:
+            plan.append((pid, lang, cs, src, "NOT_RUNNABLE", f"compile_status={cs}"))
+        elif lang == "Python":
+            if cs == SYNTAX_OK:
+                plan.append((pid, lang, cs, src, "python", None))
+            else:
+                unchecked.append(f"{pid} ({cs})")
+        else:
+            plan.append((pid, lang, cs, src, "NOT_SUPPORTED", f"no dynamic step for {lang}"))
+    if unchecked:
+        sys.exit(f"ERROR: {len(unchecked)} Python program(s) have no syntax-check result "
+                 f"(compile_status not {SYNTAX_OK} or {config.SYNTAX_FAIL}): {', '.join(unchecked[:20])}. "
+                 f"Run scripts/compile_check.py first. Nothing was run.")
+    return plan
+
+
+def upsert(conn, row):
+    data = dict(row)
+    for k in ("outcome_counts", "exception_types", "crash_stacks", "dynamic_cwes", "unique_crash_hashes",
+              "exec_details"):
+        data[k] = fc.dumps(data[k])
+    cols = list(COLUMNS) + list(LEGACY_NULL)
+    values = [data[c] for c in COLUMNS] + [None] * len(LEGACY_NULL)
+    updates = ", ".join(f"{c} = excluded.{c}" for c in cols if c not in ("run_id", "program_id"))
+    conn.execute(f"INSERT INTO dynamic_results ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))}) "
+                 f"ON CONFLICT(run_id, program_id) DO UPDATE SET {updates}", values)
+    conn.commit()
+
+
+def preflight(languages, image=None):
+    image = image or config.DYNAMIC_SANDBOX_IMAGE
+    ok, reason = sandbox.check(image)
+    if not ok:
+        print(f"ERROR: sandbox unavailable ({reason}). Corpus code is never compiled or run outside the "
+              f"sandbox; nothing was run.", file=sys.stderr)
+        sys.exit(2)
+    tools = {"image": image}
+    if "C" in languages:
+        tools["afl-clang-fast"] = sandbox.tool_version(image, [config.DYNAMIC_C_CC, "--version"])
+        tools["llvm-symbolizer"] = sandbox.tool_version(image, ["llvm-symbolizer", "--version"])
+    if "Python" in languages:
+        tools["python3"] = sandbox.tool_version(image, ["python3", "--version"])
+        tools["coverage"] = sandbox.tool_version(image, ["python3", "-m", "coverage", "--version"])
+    return tools
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=config.CORPUS_DB)
+    ap.add_argument("--language", choices=LANGUAGES + ("all",), default="all")
+    ap.add_argument("--limit", type=int, help="first N programs per language by program_id (smoke test; "
+                                              "the run is never complete)")
+    ap.add_argument("--workers", type=int, default=2, help="programs run in parallel")
+    ap.add_argument("--run-id", help="default: UTC start time, e.g. 20261208T101500Z")
+    ap.add_argument("--fuzz-seconds", type=int, default=config.DYNAMIC_AFL_SECONDS, help="afl-fuzz -V")
+    ap.add_argument("--seed-run", help="formal run whose KLEE seeds (klee_seed_prep.py) are used")
+    a = ap.parse_args(argv)
+    if a.fuzz_seconds <= 0:
+        sys.exit("ERROR: --fuzz-seconds must be positive.")
+
+    started = datetime.now(timezone.utc)
+    run_id = a.run_id or started.strftime("%Y%m%dT%H%M%SZ")
+    languages = LANGUAGES if a.language == "all" else (a.language,)
+    if a.seed_run and not os.path.isdir(os.path.join(config.formal_run_dir(a.seed_run), "afl_seeds")):
+        sys.exit(f"ERROR: no KLEE seeds for formal run {a.seed_run}; run klee_seed_prep.py first.")
+    conn = config.connect(a.db)
+    dc.require_tables(conn)
+    if conn.execute("SELECT 1 FROM dynamic_runs WHERE run_id=?", (run_id,)).fetchone():
+        sys.exit(f"ERROR: dynamic run {run_id} already exists; choose another --run-id.")
+    plan = plan_programs(a.db, languages, a.limit)
+    if not plan:
+        sys.exit(f"ERROR: no programs of {', '.join(languages)} in {config.ANALYSIS_SET}.")
+    to_run = [p for p in plan if p[4] in ("c", "python")]
+    tools = preflight({p[1] for p in to_run}) if to_run else {}
+    run_dir = config.dynamic_run_dir(run_id)
+    if os.path.exists(run_dir):
+        sys.exit(f"ERROR: {run_dir} already exists; choose another --run-id.")
+    os.makedirs(run_dir)
+
+    conn.execute("INSERT INTO dynamic_runs (run_id, started_at, languages, limit_n, fuzz_seconds, complete) "
+                 "VALUES (?,?,?,?,?,0)", (run_id, started.isoformat(), json.dumps(list(languages)), a.limit,
+                                          a.fuzz_seconds))
+    conn.commit()
+    print(f"Dynamic run {run_id}: {len(to_run)} program(s) to execute "
+          f"({sum(1 for p in to_run if p[4] == 'c')} C with AFL++ for {a.fuzz_seconds} s, "
+          f"{sum(1 for p in to_run if p[4] == 'python')} Python scripted), "
+          f"{len(plan) - len(to_run)} not executed")
+    for k, v in tools.items():
+        print(f"  {k:<16} {v}")
+
+    counts = {}
+
+    def record(row):
+        upsert(conn, row)
+        key = (row["language"], row["exec_status"])
+        counts[key] = counts.get(key, 0) + 1
+
+    for pid, lang, cs, _src, action, reason in plan:
+        if action in ("NOT_RUNNABLE", "NOT_SUPPORTED"):
+            record(dict(new_row(pid, lang, cs, run_id), exec_status=action, exec_error=reason,
+                        coverage_status="NOT_RUN"))
+
+    def work(item):
+        pid, lang, cs, src, action, _ = item
+        row = new_row(pid, lang, cs, run_id)
+        if action == "c":
+            return analyse_c(pid, src or "", row, run_dir, a.fuzz_seconds, a.seed_run)
+        return analyse_python(pid, src or "", row, run_dir)
+
+    with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
+        futures = [ex.submit(work, item) for item in to_run]
+        for i, fut in enumerate(as_completed(futures), 1):
+            record(fut.result())
+            if i % 25 == 0 or i == len(futures):
+                print(f"  {i}/{len(futures)} executed")
+
+    sandbox_errors = sum(v for (lang, st), v in counts.items() if st == "SANDBOX_ERROR")
+    complete = int(a.limit is None and set(languages) == set(LANGUAGES) and sandbox_errors == 0)
+    finished = datetime.now(timezone.utc)
+    manifest_path = os.path.join(run_dir, "manifest.json")
+    by_lang = {}
+    for (lang, st), v in sorted(counts.items()):
+        by_lang.setdefault(lang, {})[st] = v
+    manifest = {
+        "run_id": run_id, "step": "dynamic", "database": os.path.abspath(a.db),
+        "started_at": started.isoformat(), "finished_at": finished.isoformat(),
+        "languages": list(languages), "limit": a.limit, "complete": bool(complete),
+        "seed_run": a.seed_run, "tools": tools, "status_counts": by_lang, "sandbox_errors": sandbox_errors,
+        "config": {"DYNAMIC_AFL_SECONDS": a.fuzz_seconds,
+                   "DYNAMIC_AFL_EXEC_TIMEOUT_MS": config.DYNAMIC_AFL_EXEC_TIMEOUT_MS,
+                   "DYNAMIC_EXEC_TIMEOUT_SECONDS": config.DYNAMIC_EXEC_TIMEOUT_SECONDS,
+                   "DYNAMIC_C_CC": config.DYNAMIC_C_CC, "DYNAMIC_C_CFLAGS": config.DYNAMIC_C_CFLAGS,
+                   "DYNAMIC_AFL_ENV": config.DYNAMIC_AFL_ENV, "DYNAMIC_REPLAY_ENV": config.DYNAMIC_REPLAY_ENV,
+                   "DYNAMIC_MAX_REPLAY_CRASHES": config.DYNAMIC_MAX_REPLAY_CRASHES,
+                   "DYNAMIC_MAX_REPLAY_HANGS": config.DYNAMIC_MAX_REPLAY_HANGS,
+                   "CRASH_STACK_FRAMES": config.CRASH_STACK_FRAMES,
+                   "DYNAMIC_SCRIPTED_INPUTS": [x.decode("latin-1") for x in config.DYNAMIC_SCRIPTED_INPUTS],
+                   "SANDBOX_LIMITS": config.SANDBOX_LIMITS, "SANDBOX_USER": config.SANDBOX_USER},
+    }
+    with open(manifest_path, "w") as f:
+        json.dump(manifest, f, indent=2)
+    conn.execute("UPDATE dynamic_runs SET finished_at=?, complete=?, manifest_path=? WHERE run_id=?",
+                 (finished.isoformat(), complete, fc.rel_results(manifest_path), run_id))
+    conn.commit()
+    conn.close()
+
+    for lang in languages:
+        c = by_lang.get(lang, {})
+        print(f"{lang}: " + (", ".join(f"{k}={v}" for k, v in sorted(c.items())) or "no programs"))
+    for lang in ("Python", "JavaScript"):
+        if lang in languages:
+            print(f"{lang} NOT_RUNNABLE (compile_status {config.SYNTAX_FAIL}, not executed): "
+                  f"{by_lang.get(lang, {}).get('NOT_RUNNABLE', 0)}")
+    print(f"Run complete (used by readers by default): {'yes' if complete else 'no'}")
+    print(f"Manifest: {manifest_path}")
+    if sandbox_errors:
+        print(f"ERROR: the sandbox failed for {sandbox_errors} program(s) (exec_status SANDBOX_ERROR).",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

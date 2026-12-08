@@ -11,7 +11,7 @@ import pytest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(REPO, "scripts")
 
-UNIQUE_INDEXES = ("ux_formal_results_program", "ux_dynamic_results_program",
+UNIQUE_INDEXES = ("ux_formal_results_program", "ux_dynamic_results_run_program",
                   "ux_rater_decisions_file_rater", "ux_overconfidence_proxy_program")
 
 
@@ -46,6 +46,7 @@ def make_legacy(db):
     c.execute("ALTER TABLE filtered_files DROP COLUMN repaired_content")
     c.execute("ALTER TABLE raw_files DROP COLUMN search_query")
     c.execute("ALTER TABLE rater_decisions DROP COLUMN superseded")
+    c.execute("ALTER TABLE dynamic_results DROP COLUMN run_id")
     # rater_decisions duplicates: identical repeat, and a conflicting pair where the newest row wins
     c.execute("INSERT INTO rater_decisions (file_id, rater_id, decision, note, timestamp) "
               "VALUES (4, 'rater_B', 'Y', '', '2026-02-01T00:00:00')")
@@ -163,3 +164,28 @@ def test_attrib_save_upserts(db):
     c.commit()
     assert c.execute("SELECT COUNT(*) FROM rater_decisions").fetchone()[0] == n
     assert c.execute("SELECT decision FROM rater_decisions WHERE file_id=1 AND rater_id='rater_A'").fetchall() == [("U",)]
+
+
+def test_migrate_replaces_one_row_per_program_dynamic_key(db, tmp_path):
+    """A Phase 2 database (unique dynamic_results.program_id) gets the per-run key."""
+    c = sqlite3.connect(db)
+    c.execute("DROP INDEX ux_dynamic_results_run_program")
+    c.execute("ALTER TABLE dynamic_results DROP COLUMN run_id")
+    c.execute("DROP TABLE dynamic_runs")
+    c.execute("CREATE UNIQUE INDEX ux_dynamic_results_program ON dynamic_results(program_id)")
+    c.execute("INSERT INTO dynamic_results (program_id, atheris_exception_type) VALUES ('prog_000004', 'OLD')")
+    c.commit()
+    c.close()
+    r = run("migrate.py", db, tmp_path)
+    assert r.returncode == 0, r.stderr + r.stdout
+    assert "dropped obsolete index ux_dynamic_results_program" in r.stdout
+    c = sqlite3.connect(db)
+    idx = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert "ux_dynamic_results_program" not in idx and "ux_dynamic_results_run_program" in idx
+    assert "dynamic_runs" in {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    c.execute("INSERT INTO dynamic_results (program_id, run_id) VALUES ('prog_000004', 'R1')")
+    c.execute("INSERT INTO dynamic_results (program_id, run_id) VALUES ('prog_000004', 'R2')")
+    with pytest.raises(sqlite3.IntegrityError):
+        c.execute("INSERT INTO dynamic_results (program_id, run_id) VALUES ('prog_000004', 'R2')")
+    assert c.execute("SELECT atheris_exception_type FROM dynamic_results WHERE run_id IS NULL").fetchall() == [("OLD",)]
+    c.close()

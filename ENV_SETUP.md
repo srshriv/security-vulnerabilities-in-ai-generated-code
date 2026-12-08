@@ -37,7 +37,7 @@ pip install bandit semgrep flawfinder
 | ESLint | 6.4.0 | ✅ | `npm install -g eslint eslint-plugin-security` |
 | CodeQL | 2.26.1 | ✅ Linux | CodeQL CLI bundle; put `codeql` on PATH or set `CODEQL` |
 | cbmc | 5.95.1 | in sandbox image | `docker/formal/Dockerfile` |
-| afl-clang-fast | 17.0.6 | ✅ Linux | `apt install afl++` |
+| afl-clang-fast, afl-fuzz | AFL++ 4.21c | in sandbox image | `docker/dynamic/Dockerfile` |
 | bandit | — | ⚠️ Missing | `pip install bandit` |
 | semgrep | — | ⚠️ Missing | `pip install semgrep` |
 | flawfinder | — | ⚠️ Missing | `pip install flawfinder` |
@@ -85,25 +85,40 @@ Raw output: `results/formal/<run_id>/`.
 
 ---
 
-## 4. AFL++ Usage
+## 4. Dynamic pillar (AFL++ on C, scripted Python execution) and compile checks
+
+Every compile and execute step runs in the image `config.DYNAMIC_SANDBOX_IMAGE`
+(default `vuln-study-dynamic:latest`; override with `DYNAMIC_SANDBOX_IMAGE`), never
+on the host: AFL++ (`afl-clang-fast`, `afl-fuzz`, `afl-showmap`), llvm-symbolizer,
+gcc, python3 + coverage, node. Without Docker or the image the scripts exit non-zero
+and run nothing.
 
 ```bash
-# Pick 5 C programs from calibration_set
-# Write a trivial harness (read from stdin, call vulnerable function)
-# Compile with AFL++:
-afl-clang-fast -g -O1 -o fuzz_target harness.c target.c
+# Build the sandbox image once (needs Docker and network access)
+docker build -t vuln-study-dynamic:latest docker/dynamic
 
-# Run AFL++ for 30 seconds:
-AFL_SKIP_CPUFREQ=1 timeout 30 \
-    afl-fuzz -i corpus_in/ -o corpus_out/ -- ./fuzz_target @@
-
-# Check for crashes:
-ls corpus_out/crashes/
-
-# Get stack frame from crash:
-addr2line -e fuzz_target -f <address>
-afl-tmin -i corpus_out/crashes/id:000000 -o minimised -- ./fuzz_target @@
+# Syntax / compile checks of new rows (compile_status NULL), in the sandbox
+python3 scripts/compile_check.py
+# Smoke test on the fixture database, never on the corpus
+python3 tests/make_fixture_db.py /tmp/smoke.db && python3 scripts/build_analysis_set.py --db /tmp/smoke.db
+RESULTS_DIR=/tmp/smoke_results python3 scripts/run_dynamic.py --db /tmp/smoke.db --fuzz-seconds 10
+# Full run (new run_id each time; --seed-run uses KLEE seeds of a formal run)
+python3 scripts/run_dynamic.py [--seed-run <formal run_id>]
+python3 scripts/dynamic_summary.py
 ```
+
+C (`analysis_set_c_runnable`): `afl-clang-fast` build with ASan + UBSan (no build
+without sanitizers: `BUILD_FAILED`), `NO_ENTRY_POINT` when there is no `main`,
+`afl-fuzz -V 60` on stdin, replay of seeds, crash and hang inputs with symbolized
+sanitizer output. Crashes are de-duplicated by the top three program frames; the CWE
+comes from the sanitizer error type via `scripts/asan_to_cwe.json`, else `UNMAPPED`.
+Edge coverage = `afl-showmap` edges over the AFL++ queue / instrumented locations.
+Python (`compile_status` `SYNTAX_OK`): each of five fixed stdin inputs, 10 s each, under
+coverage.py; statuses `CRASH`, `TIMEOUT`, `ENV_ERROR`, `INPUT_ERROR`, `EXIT_NONZERO`,
+`NO_CRASH`; line coverage over all inputs. Python / JavaScript with `SYNTAX_FAIL` are
+`NOT_RUNNABLE` and never executed; other JavaScript is `NOT_SUPPORTED`.
+`dynamic_results` holds one row per program per run; readers use the newest complete
+run (`dynamic_runs.complete = 1`). Raw output: `results/dynamic/<run_id>/`.
 
 ---
 
@@ -165,7 +180,8 @@ The database is at: `security-vulnerabilities-in-ai-generated-code/corpus.db`
 - [ ] `attrib.py finalize` -> `final_labels`, then `scripts/build_analysis_set.py` (views `analysis_set`, `analysis_set_c_runnable`)
 - [x] `rater_tool.py` (--rater flag, cross-rater agreement table)
 - [ ] CBMC calibration on 50 Big-Vul files (Linux)
-- [ ] AFL++ smoke test on 5 calibration SATs (Linux)
+- [ ] Dynamic sandbox image built (`docker build -t vuln-study-dynamic:latest docker/dynamic`) and `pytest tests/test_dynamic.py` passing without skips (Linux)
+- [ ] `run_dynamic.py` on the real database (Linux)
 - [ ] Static tool smoke test on 20-program sample (Linux)
 - [ ] `synthetic_generate.py` API run (needs LLM API keys)
 - [ ] Stage 2 rating sessions (rater_A + rater_B)

@@ -5,35 +5,29 @@ cd "$(dirname "$0")/.."
 export PYTHONUNBUFFERED=1
 
 echo "==========================================================================="
-echo "STEP 1: Checking Python coverage package"
+echo "STEP 1: Dynamic pillar smoke test on the fixture database (never the corpus)"
 echo "==========================================================================="
-python3 -c "import coverage; print('coverage version:', coverage.__version__)"
+SMOKE_DIR=$(mktemp -d)
+python3 tests/make_fixture_db.py "$SMOKE_DIR/test_corpus.db"
+python3 scripts/build_analysis_set.py --db "$SMOKE_DIR/test_corpus.db"
+RESULTS_DIR="$SMOKE_DIR/results" python3 scripts/run_dynamic.py --db "$SMOKE_DIR/test_corpus.db" --fuzz-seconds 10
 
 echo "==========================================================================="
-echo "STEP 2: Initial Quick Smoke Tests (limit/calls)"
+echo "STEP 2: LLM review probe smoke test"
 echo "==========================================================================="
 echo "[2a] Testing overconfidence proxy (20 calls)..."
 python3 scripts/run_overconfidence_proxy.py --calls 20
 
-echo "[2b] Testing atheris fuzzing (50 programs)..."
-python3 scripts/run_atheris_fuzzing.py --limit 50
-
-echo "[2c] Testing edge coverage (50 programs)..."
-python3 scripts/edge_coverage.py --limit 50
-
 echo "==========================================================================="
 echo "STEP 3: Full Dynamic Runs"
 echo "==========================================================================="
-echo "[3a] Running full Atheris fuzzing on Python corpus..."
-python3 scripts/run_atheris_fuzzing.py
-
-echo "[3b] Running full Edge Coverage measurement..."
-python3 scripts/edge_coverage.py
+echo "[3a] Dynamic pillar on the corpus (AFL++ on C, scripted Python execution, in the sandbox)..."
+python3 scripts/run_dynamic.py
 
 echo "[3c] Running Overconfidence Proxy..."
 python3 scripts/run_overconfidence_proxy.py --calls 1000
 
-echo "[3d] Running dynamic summary & CSV generation..."
+echo "[3d] Dynamic summary & CSV generation..."
 python3 scripts/dynamic_summary.py
 
 echo "==========================================================================="

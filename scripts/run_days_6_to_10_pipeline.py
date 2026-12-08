@@ -2,8 +2,8 @@
 run_days_6_to_10_pipeline.py
 ----------------------------
 Runs, in order: CBMC (run_cbmc_batch.py), KLEE (klee_runner.py), counterexample
-replay (replay_cbmc.py), KLEE seed preparation (klee_seed_prep.py), static summary, formal summary, AFL harness writer,
-Atheris template writer, pillar matrix, headline metrics, corpus table.
+replay (replay_cbmc.py), KLEE seed preparation (klee_seed_prep.py), static summary,
+formal summary, pillar matrix, headline metrics, corpus table.
 
 Stops at the first step that exits non-zero. Scheduled for replacement by a
 single runner (FIX_PLAN item 8.1).
@@ -37,8 +37,6 @@ def run_all(limit=None):
     run_step("klee_seed_prep.py", "KLEE to AFL seed preparation", limit=limit)
     run_step("static_summary.py", "Static summary & CWE density")
     run_step("formal_summary.py", "Formal verification summary")
-    run_step("write_afl_harness.py", "AFL harnesses", limit=limit)
-    run_step("atheris_fuzzer_template.py", "Atheris harness templates", limit=limit)
     run_step("build_pillar_matrix.py", "Three-pillar matrix")
     run_step("compute_headline_metrics.py", "Headline metrics")
     run_step("final_corpus_table_pure.py", "Corpus table from database")

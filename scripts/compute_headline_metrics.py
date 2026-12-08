@@ -27,6 +27,8 @@ import os
 import json
 import csv
 
+import config
+import dynamic_common
 from config import RESULTS_DIR, connect
 
 
@@ -87,8 +89,16 @@ def compute_headline_metrics():
     avg_cov = cur.fetchone()[0]
     mean_cov = round(avg_cov, 2) if avg_cov is not None else None
     
-    py_total = cur.execute("SELECT COUNT(*) FROM analysis_set WHERE language = 'Python'").fetchone()[0]
-    py_inj = cur.execute("SELECT COUNT(DISTINCT program_id) FROM dynamic_results WHERE final_injection_confirmed = 1 OR atheris_crashed = 1").fetchone()[0]
+    # Python programs that crashed in scripted execution (exec_status CRASH) over Python
+    # programs that were executed, in the newest complete dynamic run (dynamic_summary.py
+    # defines the same rate). None without a complete dynamic run.
+    dyn_run = dynamic_common.select_run(conn, required=False)
+    py_executed = config.DYNAMIC_EXECUTED["Python"]
+    py_total = cur.execute(
+        f"SELECT COUNT(*) FROM dynamic_results WHERE run_id = ? AND language = 'Python' "
+        f"AND exec_status IN ({','.join('?' * len(py_executed))})", (dyn_run, *py_executed)).fetchone()[0]
+    py_inj = cur.execute("SELECT COUNT(*) FROM dynamic_results WHERE run_id = ? AND language = 'Python' "
+                         "AND exec_status = 'CRASH'", (dyn_run,)).fetchone()[0]
     py_inj_rate = rate(py_inj, py_total)
     
     # Overconfidence stats (only over real valid model responses)

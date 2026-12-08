@@ -167,23 +167,31 @@ def main():
     w("=" * 100)
     w("4. DYNAMIC ANALYSIS (results/dynamic_summary.json)")
     w("=" * 100)
-    w(f"Total Programs:                      {v(dynamic_sum, 'total_programs_analyzed')}")
-    w(f"C Programs Count:                    {v(dynamic_sum, 'c_programs_count')}")
-    w(f"C Programs Crashed:                  {v(dynamic_sum, 'c_programs_crashed_count')} "
-      f"({v(dynamic_sum, 'c_crash_rate_pct', suffix='%')})")
-    w(f"Python Programs Count:               {v(dynamic_sum, 'python_programs_count')}")
-    w(f"Python/JS Injection Triggers:        {v(dynamic_sum, 'python_injection_triggers_count')} "
-      f"({v(dynamic_sum, 'python_injection_rate_pct', suffix='%')})")
-    w(f"Observed Hangs (timeouts):           {v(dynamic_sum, 'confirmed_hangs_count')}")
-    w(f"Coverage values measured (N):        {v(dynamic_sum, 'edge_coverage_n')}")
-    w(f"Coverage Mean:                       {v(dynamic_sum, 'mean_edge_coverage_pct', suffix='%')}")
-    w(f"Coverage Median:                     {v(dynamic_sum, 'median_edge_coverage_pct', suffix='%')}")
-    w(f"Coverage Q25 / Q75:                  {v(dynamic_sum, 'q25_edge_coverage_pct', suffix='%')} / "
-      f"{v(dynamic_sum, 'q75_edge_coverage_pct', suffix='%')}")
-    w()
-    w("Dynamic CWE Distribution:")
-    for cwe, count in dynamic_sum.get('dynamic_cwe_distribution', {}).items():
-        w(f"  - {cwe:<15}: {count:>5} dynamic hits")
+    w(f"Dynamic run: {dynamic_sum.get('run_id', NM)}")
+    w("Rates use the programs actually executed as denominator, per language.")
+    for lang, b in dynamic_sum.get('languages', {}).items():
+        w()
+        w(f"{lang}:")
+        w(f"  Programs in run / executed:        {v(b, 'programs')} / {v(b, 'executed')}")
+        w(f"  Crashed:                           {v(b, 'crashed')} ({v(b, 'crash_rate_pct', suffix='%')})")
+        w(f"  Timed out:                         {v(b, 'timed_out')} ({v(b, 'timeout_rate_pct', suffix='%')})")
+        w(f"  Not runnable (not executed):       {v(b, 'not_runnable')}")
+        for status, count in b.get('status_counts', {}).items():
+            w(f"  - {status:<20}: {count:>5}")
+        if lang == 'C':
+            w(f"  Unique crash stacks:               {v(b, 'unique_crash_stacks')}")
+            cov = b.get('edge_coverage_pct', {})
+            w(f"  Edge coverage N / mean / median:   {v(cov, 'n')} / {v(cov, 'mean', suffix='%')} / "
+              f"{v(cov, 'median', suffix='%')}")
+            for cwe, count in b.get('cwe_programs', {}).items():
+                w(f"  - {cwe:<15}: {count:>5} crashing programs")
+            for et, count in b.get('unmapped_error_type_programs', {}).items():
+                w(f"  - UNMAPPED {et}: {count:>5} crashing programs")
+        if lang == 'Python':
+            w(f"  Crash rate without ENV_ERROR:      {v(b, 'crash_rate_excl_env_error_pct', suffix='%')}")
+            cov = b.get('line_coverage_pct', {})
+            w(f"  Line coverage N / mean / median:   {v(cov, 'n')} / {v(cov, 'mean', suffix='%')} / "
+              f"{v(cov, 'median', suffix='%')}")
     w()
 
     # SECTION 5

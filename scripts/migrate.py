@@ -6,14 +6,15 @@ Steps, all inside one transaction (nothing is written unless every step succeeds
   1. Create tables from schema.sql that do not exist yet.
   2. Add columns that schema.sql defines but the database lacks (added without
      defaults, so existing rows hold NULL = "not recorded").
-  3. Result tables formal_results, dynamic_results, overconfidence_proxy: remove
-     duplicate rows per program_id, keeping the newest (highest rowid). Every removed
+  3. Result tables formal_results, overconfidence_proxy (per program_id) and
+     dynamic_results (per run_id, program_id): remove duplicate rows, keeping the newest (highest rowid). Every removed
      row is written to results/migrate/<timestamp>/removed_<table>.csv first (not in
      --dry-run, where the deletions happen only inside the rolled-back transaction).
      rater_decisions: no row is removed. Older duplicates of a (file_id, rater_id) are
      marked superseded = 1 by attrib.mark_superseded_duplicates (only attrib.py /
      rater_tool.py write human tables); the newest row stays current.
-  4. Create the unique indexes from schema.sql (for rater_decisions: on current rows).
+  4. Drop unique indexes of earlier schema versions (OBSOLETE_INDEXES), then create the
+     unique indexes from schema.sql (for rater_decisions: on current rows).
   5. Check that the effective rating of every (file_id, rater_id) is unchanged and
      that recheck_log, final_labels and corpus_exclusions are unchanged. Otherwise
      roll back and exit non-zero.
@@ -36,9 +37,13 @@ SCHEMA_PATH = os.path.join(config.SCRIPTS_DIR, "schema.sql")
 # table -> key columns. rater_decisions is handled by attrib.mark_superseded_duplicates.
 DEDUP_KEYS = {
     "formal_results": ("program_id",),
-    "dynamic_results": ("program_id",),
+    "dynamic_results": ("run_id", "program_id"),
     "overconfidence_proxy": ("program_id",),
 }
+# Unique indexes of earlier schema versions, replaced by the ones in schema.sql.
+# ux_dynamic_results_program (one row per program) became ux_dynamic_results_run_program
+# (one row per program per run).
+OBSOLETE_INDEXES = ("ux_dynamic_results_program",)
 UNCHANGED_HUMAN_TABLES = ("recheck_log", "final_labels", "corpus_exclusions")
 
 
@@ -157,6 +162,10 @@ def migrate(db_path, dry_run=False):
                           f"Older rows remain in rater_decisions with superseded = 1.")
 
         # 4. unique indexes
+        for name in OBSOLETE_INDEXES:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (name,)).fetchone():
+                conn.execute(f"DROP INDEX {name}")
+                report.append(f"dropped obsolete index {name}")
         for s in stmts:
             if s.upper().startswith("CREATE UNIQUE INDEX"):
                 conn.execute(s)

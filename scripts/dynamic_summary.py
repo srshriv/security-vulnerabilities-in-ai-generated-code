@@ -1,234 +1,217 @@
+#!/usr/bin/env python3
 """
-dynamic_summary.py
-------------------
-Dynamic analysis ingester and summary generator:
-1. Ingests AFL crashes, scripted Python execution results and
-   hang logs (observed timeouts only).
-2. Updates `dynamic_results` table in `corpus.db`.
-3. Computes:
-   - Dynamic crash rate (C)
-   - Dynamic injection / exception rate (Python & JS)
-   - Dynamic CWE distribution
-   - Mean/quartiles edge coverage
-4. Generates:
-   - results/dynamic_summary.json
-   - results/dynamic_summary.csv
-   - results/dynamic_cwe_breakdown.csv
-   - results/python_injection_rate.csv
-   - results/pillar_matrix.csv
-"""
+dynamic_summary.py - summary of one dynamic run (run_dynamic.py). Reads the database
+only; runs nothing and writes no table.
 
-import os
-import sys
-import json
+  python3 scripts/dynamic_summary.py [--db PATH] [--run-id ID]
+
+Run: --run-id, else the newest complete run in dynamic_runs.
+Per language (never pooled across languages):
+  * count of every exec_status, including NOT_RUNNABLE (C: not compilable; Python /
+    JavaScript: compile_status SYNTAX_FAIL), NOT_SUPPORTED and SANDBOX_ERROR;
+  * executed = programs whose status is in config.DYNAMIC_EXECUTED[language]: the only
+    denominator of a rate. crash_rate_pct = CRASH / executed; timeout_rate_pct =
+    TIMEOUT / executed. Build failures, missing entry points, fuzzing errors, Python
+    environment / input errors are counted separately, never as crashes. For Python
+    crash_rate_excl_env_error_pct also leaves ENV_ERROR programs out of the denominator.
+  * C: de-duplicated crash stacks; CWE distribution = number of crashing programs with
+    at least one stack of that CWE (mapped CWEs only; unmapped sanitizer error types
+    are listed apart); edge coverage (edges hit / instrumented locations) and absolute
+    edges hit. Python: exception types of CRASH programs; line coverage.
+  * analysis_set programs of the language that have no row in this run.
+Each breakdown is also given per attributed_tool.
+
+Writes results/dynamic/<run_id>/dynamic_summary.json, dynamic_summary.csv
+(language x attributed_tool) and dynamic_cwe_breakdown.csv, and copies them to
+results/ (read by generate_final_result_doc.py and list_all_outputs.py).
+"""
+import argparse
 import csv
-import numpy as np
+import json
+import os
+import shutil
+import sqlite3
+import sys
 
-from config import RESULTS_DIR, UNMAPPED_CWE, connect
-os.makedirs(RESULTS_DIR, exist_ok=True)
+import config
+import dynamic_common as dc
+import formal_common as fc
 
-# Import submodule functions
-from run_afl_batches import run_afl_batches
-from deduplicate_crashes import deduplicate_all_crashes
-from edge_coverage import compute_edge_coverage
-from hang_detection import analyze_hangs
-from run_atheris_fuzzing import run_python_fuzzing
+STATUS_ORDER = ("CRASH", "TIMEOUT", "NO_CRASH", "ENV_ERROR", "INPUT_ERROR", "EXIT_NONZERO", "FUZZ_ERROR",
+                "BUILD_FAILED", "NO_ENTRY_POINT", "NOT_RUNNABLE", "NOT_SUPPORTED", "SANDBOX_ERROR")
 
-def run_dynamic_pipeline_and_summary(limit=None):
-    print("=" * 70)
-    print("DYNAMIC ANALYSIS PIPELINE & CSV GENERATION")
-    print("=" * 70)
-    
-    # Run submodules
-    crashed_pids, hang_pids = run_afl_batches(limit)
-    crashes_summary = deduplicate_all_crashes(limit)
-    coverage_map = compute_edge_coverage(limit)
-    hang_map = analyze_hangs(limit)
-    py_fuzz_map = run_python_fuzzing(limit)
 
-    conn = connect()
-    cur = conn.cursor()
-    
-    cur.execute("DELETE FROM dynamic_results")
-    conn.commit()
-    
-    # Programs of the analysis set (view built by build_analysis_set.py)
-    cur.execute("""
-    SELECT program_id, language, attributed_tool
-    FROM analysis_set
-    ORDER BY id ASC
-    """)
-    rows = cur.fetchall()
-    print(f"\nPopulating dynamic_results table for {len(rows)} programs...")
-    
-    cwe_dist = {}
-    total_c_crashes = 0
-    total_py_injections = 0
-    total_hangs = 0
-    
-    model_dynamic_stats = {}
-    py_injection_by_sink = {}
+def _status_key(status):
+    return (STATUS_ORDER.index(status) if status in STATUS_ORDER else len(STATUS_ORDER), status)
 
-    for pid, lang, model in rows:
-        afl_c = 1 if pid in crashed_pids or (pid in crashes_summary and crashes_summary[pid].get("crashed")) else 0
-        crash_info = crashes_summary.get(pid, {})
-        conf_count = crash_info.get("confirmed_count")
-        u_hashes = json.dumps(crash_info.get("unique_hashes", [])) if crash_info.get("unique_hashes") else None
-        dynamic_cwe = crash_info.get("dynamic_cwe")
-        if afl_c and not dynamic_cwe:
-            dynamic_cwe = UNMAPPED_CWE
-        
-        h_info = hang_map.get(pid, {})
-        afl_h = h_info.get("afl_hang", 0)
-        h_conf = h_info.get("hang_confirmed", 0)
-        h_cwe = h_info.get("hang_cwe")
-        
-        cov_pct = coverage_map.get(pid)
 
-        
-        py_info = py_fuzz_map.get(pid, {})
-        ath_crashed = py_info.get("atheris_crashed", 0)
-        ath_exc = py_info.get("atheris_exception_type")
-        
-        # Taint flows are static candidates (run_static.py, tool TaintTracker), stored in
-        # static_results; they never confirm an injection, so these stay NULL here.
-        t_flows = None
-        inj_conf = None
-        
-        if lang in ('Python', 'JavaScript'):
-            if inj_conf or ath_crashed:
-                total_py_injections += 1
-                if not dynamic_cwe:
-                    dynamic_cwe = UNMAPPED_CWE
-                    if t_flows:
-                        flows_list = json.loads(t_flows)
-                        if flows_list and flows_list[0].get("cwe"):
-                            dynamic_cwe = flows_list[0]["cwe"]
-                        for fl in flows_list:
-                            sink_name = fl.get("sink", "unknown")
-                            py_injection_by_sink[sink_name] = py_injection_by_sink.get(sink_name, 0) + 1
-        else:
-            # A hang is reported separately and is not a crash.
-            if afl_c:
-                total_c_crashes += 1
-                
-        if h_conf:
-            total_hangs += 1
+def rate(num, den):
+    return round(100.0 * num / den, 2) if den else None
 
-        if dynamic_cwe and dynamic_cwe != UNMAPPED_CWE:
-            cwe_dist[dynamic_cwe] = cwe_dist.get(dynamic_cwe, 0) + 1
-            
-        classification = "DYNAMIC_CONFIRMED" if (afl_c or inj_conf or ath_crashed) else "DYNAMIC_CLEAN"
 
-        cur.execute("""
-        INSERT INTO dynamic_results
-        (program_id, afl_crashed, afl_hang, confirmed_crash_count, unique_crash_hashes,
-         dynamic_cwe, hang_cwe, hang_confirmed, edge_coverage_pct,
-         atheris_crashed, atheris_exception_type, taint_flows, final_injection_confirmed,
-         classification)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (pid, afl_c, afl_h, conf_count, u_hashes, dynamic_cwe, h_cwe, h_conf, cov_pct,
-              ath_crashed, ath_exc, t_flows, inj_conf, classification))
-              
-        # Model stats accumulator
-        m_stat = model_dynamic_stats.setdefault(model, {"total": 0, "crashed": 0, "hung": 0, "injected": 0, "cov": []})
-        m_stat["total"] += 1
-        if afl_c: m_stat["crashed"] += 1
-        if h_conf: m_stat["hung"] += 1
-        if inj_conf or ath_crashed: m_stat["injected"] += 1
-        m_stat["cov"].append(cov_pct)
+def percentile(sorted_vals, p):
+    """Linear interpolation between closest ranks (numpy's default method)."""
+    k = (len(sorted_vals) - 1) * p / 100.0
+    lo = int(k)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (k - lo)
 
-    conn.commit()
-    
-    # Calculate summary metrics
-    total_programs = len(rows)
-    c_count = len([r for r in rows if r[1] == 'C'])
-    py_count = len([r for r in rows if r[1] == 'Python'])
-    all_covs = [v for v in coverage_map.values() if v is not None]
 
-    def _stat(fn, values, *a):
-        return round(float(fn(values, *a)), 2) if values else None
+def stats(values):
+    vals = sorted(v for v in values if v is not None)
+    if not vals:
+        return {"n": 0, "mean": None, "median": None, "q25": None, "q75": None}
+    return {"n": len(vals), "mean": round(sum(vals) / len(vals), 2), "median": round(percentile(vals, 50), 2),
+            "q25": round(percentile(vals, 25), 2), "q75": round(percentile(vals, 75), 2)}
 
-    def _rate(num, den):
-        return round(num / den * 100, 2) if den else None
 
-    summary = {
-        "total_programs_analyzed": total_programs,
-        "c_programs_count": c_count,
-        "python_programs_count": py_count,
-        "c_programs_crashed_count": total_c_crashes,
-        "c_crash_rate_pct": _rate(total_c_crashes, c_count),
-        "python_injection_triggers_count": total_py_injections,
-        "python_injection_rate_pct": _rate(total_py_injections, py_count),
-        "confirmed_hangs_count": total_hangs,
-        "edge_coverage_n": len(all_covs),
-        "mean_edge_coverage_pct": _stat(np.mean, all_covs),
-        "median_edge_coverage_pct": _stat(np.median, all_covs),
-        "q25_edge_coverage_pct": _stat(np.percentile, all_covs, 25),
-        "q75_edge_coverage_pct": _stat(np.percentile, all_covs, 75),
-        "dynamic_cwe_distribution": cwe_dist
+def block(rows, language):
+    """Summary of the rows of one language (optionally of one attributed_tool)."""
+    status = {}
+    for r in rows:
+        status[r["exec_status"]] = status.get(r["exec_status"], 0) + 1
+    executed = sum(status.get(s, 0) for s in config.DYNAMIC_EXECUTED.get(language, ()))
+    crash = status.get("CRASH", 0)
+    out = {
+        "programs": len(rows),
+        "status_counts": {s: status[s] for s in sorted(status, key=_status_key)},
+        "executed": executed,
+        "crashed": crash,
+        "crash_rate_pct": rate(crash, executed),
+        "timed_out": status.get("TIMEOUT", 0),
+        "timeout_rate_pct": rate(status.get("TIMEOUT", 0), executed),
+        "not_runnable": status.get("NOT_RUNNABLE", 0),
     }
-    
-    # 1. Write results/dynamic_summary.json
-    out_json = os.path.join(RESULTS_DIR, "dynamic_summary.json")
-    with open(out_json, "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=4)
-        
-    # 2. Write results/dynamic_summary.csv
-    csv_summary_path = os.path.join(RESULTS_DIR, "dynamic_summary.csv")
-    with open(csv_summary_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["Attributed_Tool", "Total_Analyzed", "C_Crashes", "Hangs", "Python_JS_Injections", "Mean_Edge_Coverage", "Median_Coverage", "Q25_Coverage", "Q75_Coverage"])
-        for m, s in model_dynamic_stats.items():
-            covs = [c for c in s["cov"] if c is not None]
-            def _fmt(v):
-                return "NOT MEASURED" if v is None else f"{v:.1f}%"
-            writer.writerow([
-                m, s["total"], s["crashed"], s["hung"], s["injected"],
-                _fmt(_stat(np.mean, covs)), _fmt(_stat(np.median, covs)),
-                _fmt(_stat(np.percentile, covs, 25)), _fmt(_stat(np.percentile, covs, 75))
-            ])
+    if language == "C":
+        stacks = [s for r in rows for s in (fc.loads(r["crash_stacks"]) or [])]
+        cwe_programs, unmapped = {}, {}
+        for r in rows:
+            prog_stacks = fc.loads(r["crash_stacks"]) or []
+            for c in sorted({c for s in prog_stacks for c in s["cwes"] if c != config.UNMAPPED_CWE}):
+                cwe_programs[c] = cwe_programs.get(c, 0) + 1
+            for et in sorted({et for s in prog_stacks if config.UNMAPPED_CWE in s["cwes"] for et in s["error_types"]}):
+                unmapped[et] = unmapped.get(et, 0) + 1
+        out.update(
+            build_failed=status.get("BUILD_FAILED", 0), no_entry_point=status.get("NO_ENTRY_POINT", 0),
+            fuzz_error=status.get("FUZZ_ERROR", 0), unique_crash_stacks=len(stacks),
+            cwe_programs=dict(sorted(cwe_programs.items())), unmapped_error_type_programs=dict(sorted(unmapped.items())),
+            edge_coverage_pct=stats(r["edge_coverage_pct"] for r in rows),
+            edges_hit=stats(r["edges_hit"] for r in rows),
+            coverage_status_counts=_counts(r["coverage_status"] for r in rows),
+            time_to_first_crash_seconds=stats(r["time_to_first_crash_seconds"] for r in rows))
+    elif language == "Python":
+        env_err = status.get("ENV_ERROR", 0)
+        exc = {}
+        for r in rows:
+            if r["exec_status"] != "CRASH":
+                continue
+            for t in sorted({t for t in (fc.loads(r["exception_types"]) or {}).values()}):
+                exc[t] = exc.get(t, 0) + 1
+        out.update(
+            env_error=env_err, input_error=status.get("INPUT_ERROR", 0), exit_nonzero=status.get("EXIT_NONZERO", 0),
+            crash_rate_excl_env_error_pct=rate(crash, executed - env_err),
+            crash_exception_type_programs=dict(sorted(exc.items())),
+            line_coverage_pct=stats(r["line_coverage_pct"] for r in rows),
+            coverage_status_counts=_counts(r["coverage_status"] for r in rows))
+    return out
 
-            
-    # 3. Write results/dynamic_cwe_breakdown.csv
-    csv_cwe_path = os.path.join(RESULTS_DIR, "dynamic_cwe_breakdown.csv")
-    with open(csv_cwe_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["CWE_Identifier", "Finding_Count", "Percentage_Of_Dynamic_Findings"])
-        total_dyn = sum(cwe_dist.values())
-        for cwe, cnt in sorted(cwe_dist.items(), key=lambda x: x[1], reverse=True):
-            writer.writerow([cwe, cnt, f"{cnt/max(total_dyn, 1)*100:.1f}%"])
 
-    # 4. Write results/python_injection_rate.csv
-    csv_py_path = os.path.join(RESULTS_DIR, "python_injection_rate.csv")
-    with open(csv_py_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["Sink_Category", "Trigger_Count", "Description"])
-        sink_desc = {
-            "execute": "SQL Injection (CWE-89)",
-            "executemany": "SQL Injection (CWE-89)",
-            "system": "Command Injection (CWE-78)",
-            "popen": "Command Injection (CWE-78)",
-            "run": "Command Injection (CWE-78)",
-            "eval": "Code / Eval Injection (CWE-95)",
-            "exec": "Code Execution (CWE-94)",
-            "loads": "Unsafe Deserialization (CWE-502)",
-            "load": "Unsafe Deserialization (CWE-502)",
-            "open": "Path Traversal (CWE-22)"
-        }
-        for sink, cnt in sorted(py_injection_by_sink.items(), key=lambda x: x[1], reverse=True):
-            writer.writerow([sink, cnt, sink_desc.get(sink, "Injection Sink")])
+def _counts(values):
+    out = {}
+    for v in values:
+        key = v if v is not None else "NULL"
+        out[key] = out.get(key, 0) + 1
+    return dict(sorted(out.items()))
 
+
+def summarize(db_path, run_id=None):
+    conn = config.connect(db_path, read_only=True)
+    conn.row_factory = sqlite3.Row
+    run_id = dc.select_run(conn, run_id)
+    fc.require_view(conn, config.ANALYSIS_SET)
+    run = dict(conn.execute("SELECT * FROM dynamic_runs WHERE run_id=?", (run_id,)).fetchone())
+    rows = [dict(r) for r in conn.execute(
+        f"SELECT d.*, a.attributed_tool FROM dynamic_results d LEFT JOIN {config.ANALYSIS_SET} a "
+        f"ON a.program_id = d.program_id WHERE d.run_id = ? ORDER BY d.program_id", (run_id,))]
+    in_set = dict(conn.execute(f"SELECT language, COUNT(*) FROM {config.ANALYSIS_SET} GROUP BY language").fetchall())
+    in_run = {}
+    for r in rows:
+        in_run[r["language"]] = in_run.get(r["language"], 0) + 1
     conn.close()
-    
-    print("\n" + "=" * 70)
-    print("DYNAMIC SUMMARY & CSV EXPORTS COMPLETE:")
-    print(f"  dynamic_summary.json:        {out_json}")
-    print(f"  dynamic_summary.csv:         {csv_summary_path}")
-    print(f"  dynamic_cwe_breakdown.csv:   {csv_cwe_path}")
-    print(f"  python_injection_rate.csv:   {csv_py_path}")
-    print("=" * 70)
+
+    languages = sorted({r["language"] for r in rows} | set(json.loads(run["languages"])))
+    summary = {"run_id": run_id, "run": run, "languages": {}}
+    for lang in languages:
+        lrows = [r for r in rows if r["language"] == lang]
+        b = block(lrows, lang)
+        b["analysis_set_programs"] = in_set.get(lang, 0)
+        b["analysis_set_programs_not_in_run"] = in_set.get(lang, 0) - sum(
+            1 for r in lrows if r["attributed_tool"] is not None)
+        b["by_attributed_tool"] = {str(t): block([r for r in lrows if r["attributed_tool"] == t], lang)
+                                   for t in sorted({r["attributed_tool"] for r in lrows}, key=str)}
+        summary["languages"][lang] = b
     return summary
 
+
+def write_outputs(summary):
+    run_dir = config.dynamic_run_dir(summary["run_id"])
+    os.makedirs(run_dir, exist_ok=True)
+    paths = {}
+    p = os.path.join(run_dir, "dynamic_summary.json")
+    with open(p, "w") as f:
+        json.dump(summary, f, indent=2)
+    paths["dynamic_summary.json"] = p
+
+    p = os.path.join(run_dir, "dynamic_summary.csv")
+    with open(p, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["run_id", "language", "attributed_tool", "programs", "executed", "crashed", "crash_rate_pct",
+                    "timed_out", "timeout_rate_pct", "not_runnable", "status_counts",
+                    "coverage_kind", "coverage_n", "coverage_mean_pct", "coverage_median_pct"])
+        for lang, b in summary["languages"].items():
+            kind = {"C": "edge", "Python": "line"}.get(lang)
+            for tool, tb in [("ALL", b)] + list(b["by_attributed_tool"].items()):
+                cov = tb.get("edge_coverage_pct") or tb.get("line_coverage_pct") or {}
+                w.writerow([summary["run_id"], lang, tool, tb["programs"], tb["executed"], tb["crashed"],
+                            _na(tb["crash_rate_pct"]), tb["timed_out"], _na(tb["timeout_rate_pct"]),
+                            tb["not_runnable"], json.dumps(tb["status_counts"]), kind or "NOT MEASURED",
+                            cov.get("n", 0), _na(cov.get("mean")), _na(cov.get("median"))])
+    paths["dynamic_summary.csv"] = p
+
+    p = os.path.join(run_dir, "dynamic_cwe_breakdown.csv")
+    with open(p, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["run_id", "language", "cwe", "crashing_programs", "crashing_programs_total"])
+        for lang, b in summary["languages"].items():
+            for cwe, n in b.get("cwe_programs", {}).items():
+                w.writerow([summary["run_id"], lang, cwe, n, b["crashed"]])
+    paths["dynamic_cwe_breakdown.csv"] = p
+
+    for name, src in paths.items():
+        shutil.copyfile(src, config.results_path(name))
+    return paths
+
+
+def _na(v):
+    return "NOT MEASURED" if v is None else v
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", default=config.CORPUS_DB)
+    ap.add_argument("--run-id", help="default: newest complete dynamic run")
+    a = ap.parse_args(argv)
+    s = summarize(a.db, a.run_id)
+    paths = write_outputs(s)
+    print(f"Dynamic run {s['run_id']} (complete: {'yes' if s['run']['complete'] else 'no'})")
+    for lang, b in s["languages"].items():
+        print(f"  {lang}: executed {b['executed']} of {b['programs']}; crash {b['crashed']} "
+              f"({_na(b['crash_rate_pct'])}%), timeout {b['timed_out']}; NOT_RUNNABLE {b['not_runnable']}; "
+              f"statuses {b['status_counts']}")
+    for name, p in paths.items():
+        print(f"  {name}: {p}")
+    return 0
+
+
 if __name__ == "__main__":
-    run_dynamic_pipeline_and_summary()
+    sys.exit(main())

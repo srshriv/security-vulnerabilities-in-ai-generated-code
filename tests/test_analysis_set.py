@@ -3,14 +3,15 @@ import glob
 import hashlib
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
 
 import pytest
 
+import config
 import make_fixture_db as fx
+import sandbox
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(REPO, "scripts")
@@ -89,7 +90,8 @@ def test_error_when_repaired_source_missing(db, tmp_path):
     assert c.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='view'").fetchone()[0] == 0
 
 
-@pytest.mark.skipif(shutil.which("gcc") is None, reason="gcc not installed")
+@pytest.mark.skipif(not sandbox.check(config.DYNAMIC_SANDBOX_IMAGE)[0],
+                    reason="dynamic sandbox unavailable (compile_check.py compiles only in the sandbox)")
 def test_compile_check_backfills_repaired_source(db, tmp_path):
     c = sqlite3.connect(db)
     c.execute("UPDATE filtered_files SET repaired_content = NULL WHERE program_id='prog_000002'")

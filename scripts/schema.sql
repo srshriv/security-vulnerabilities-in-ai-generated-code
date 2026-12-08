@@ -185,6 +185,27 @@ CREATE TABLE IF NOT EXISTS formal_function_results (
     replay_reason TEXT
 );
 
+-- Dynamic pillar (run_dynamic.py): one row per program per run (UPSERT on run_id,
+-- program_id). NULL = not measured.
+--   exec_status: see config.py (C: CRASH, TIMEOUT, NO_CRASH, FUZZ_ERROR, BUILD_FAILED,
+--     NO_ENTRY_POINT; Python: CRASH, TIMEOUT, ENV_ERROR, INPUT_ERROR, EXIT_NONZERO,
+--     NO_CRASH; JavaScript: NOT_SUPPORTED; all: NOT_RUNNABLE, SANDBOX_ERROR).
+--   exec_method: 'afl++' (C) or 'scripted_execution' (Python).
+--   outcome_counts: JSON {outcome: number of runs} over seeds / replayed inputs (C) or
+--     scripted inputs (Python). exception_types: JSON {input index: exception type} (Python).
+--   crash_stacks: JSON [{stack_hash, program_frames, error_types, cwes, inputs}], one per
+--     de-duplicated stack (deduplicate_crashes.py). dynamic_cwes: JSON list of mapped CWEs.
+--     confirmed_crash_count = number of stacks; unique_crash_hashes = JSON list of hashes.
+--   afl_crashed / afl_hang: C programs that were executed only (NULL otherwise).
+--   edges_hit / edges_total / edge_coverage_pct: C (afl-showmap over the AFL++ queue /
+--     instrumented locations). lines_covered / lines_total / line_coverage_pct: Python
+--     (coverage.py over all scripted inputs). coverage_status: MEASURED, EDGES_ONLY,
+--     NO_QUEUE, SHOWMAP_ERROR, EDGES_EXCEED_TOTAL, NO_DATA, NO_STATEMENTS, UNREADABLE, NOT_RUN.
+--   exec_details: JSON counts (crash / hang inputs found, replayed, reproduced, ...).
+--   raw_path: results/dynamic/<run_id>/<c|python>/<program_id>, relative to RESULTS_DIR.
+-- No longer written (NULL in new rows): dynamic_cwe, hang_cwe, hang_confirmed, msan_result,
+-- atheris_crashed, atheris_exception_type, taint_flows, final_injection_confirmed,
+-- libfuzzer_differential, classification.
 CREATE TABLE IF NOT EXISTS dynamic_results (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     program_id TEXT REFERENCES filtered_files(program_id),
@@ -205,7 +226,40 @@ CREATE TABLE IF NOT EXISTS dynamic_results (
     final_injection_confirmed INTEGER DEFAULT 0,
     libfuzzer_differential INTEGER DEFAULT 0,
     classification TEXT,
-    compile_status TEXT
+    compile_status TEXT,
+    run_id TEXT,
+    language TEXT,
+    exec_method TEXT,
+    exec_status TEXT,
+    exec_error TEXT,
+    inputs_run INTEGER,
+    outcome_counts TEXT,
+    exception_types TEXT,
+    crash_stacks TEXT,
+    dynamic_cwes TEXT,
+    afl_execs INTEGER,
+    edges_hit INTEGER,
+    edges_total INTEGER,
+    lines_covered INTEGER,
+    lines_total INTEGER,
+    line_coverage_pct REAL,
+    coverage_status TEXT,
+    exec_details TEXT,
+    raw_path TEXT
+);
+
+-- One row per run of run_dynamic.py. complete = 1 when the run covered every language
+-- of analysis_set without --limit and without a sandbox failure; readers
+-- (dynamic_summary.py, build_pillar_matrix.py) use the newest complete run by default.
+CREATE TABLE IF NOT EXISTS dynamic_runs (
+    run_id TEXT PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    languages TEXT NOT NULL,
+    limit_n INTEGER,
+    fuzz_seconds INTEGER,
+    complete INTEGER NOT NULL DEFAULT 0,
+    manifest_path TEXT
 );
 
 -- cbmc_sat: whole-program runs only: 1 for SAT, 0 for UNSAT_BOUNDED, NULL otherwise
@@ -278,7 +332,7 @@ CREATE TABLE IF NOT EXISTS corpus_exclusions (
 -- duplicates of the result tables and marks older rater_decisions duplicates
 -- superseded (no human row is ever removed); the rater key covers current rows only.
 CREATE UNIQUE INDEX IF NOT EXISTS ux_formal_results_program ON formal_results(program_id);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_dynamic_results_program ON dynamic_results(program_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_dynamic_results_run_program ON dynamic_results(run_id, program_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_rater_decisions_file_rater ON rater_decisions(file_id, rater_id) WHERE superseded IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_overconfidence_proxy_program ON overconfidence_proxy(program_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_static_tool_runs ON static_tool_runs(run_id, program_id, tool);

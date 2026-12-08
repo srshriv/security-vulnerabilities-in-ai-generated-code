@@ -2,7 +2,7 @@
 coverage_violin.py
 ------------------------------------------------
 Generates edge coverage violin plot / distribution figure:
-1. Extracts edge coverage percentages grouped by language (C, Python, JavaScript).
+1. Extracts edge coverage percentages from pillar_matrix (C only: AFL++ edges hit / instrumented locations).
 2. Uses matplotlib to render violin / boxplot distributions.
 3. Saves high-resolution publication figure to results/coverage_violin.png.
 """

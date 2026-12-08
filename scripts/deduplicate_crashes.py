@@ -1,129 +1,152 @@
 """
-deduplicate_crashes.py
----------------------------------------------
-Analyzes dynamic crash artifacts from AFL++, ASan, and KLEE:
-1. Extracts crash stack traces, fault signals, and error descriptions.
-2. Computes SHA-256 unique crash hashes.
-3. Maps crashes to precise CWEs:
-   - heap-buffer-overflow / stack-buffer-overflow -> CWE-787 / CWE-120
-   - global-buffer-overflow / out-of-bounds-read  -> CWE-125
-   - null-dereference / segfault                 -> CWE-476
-   - use-after-free                              -> CWE-416
-   - signed-integer-overflow                     -> CWE-190
-4. Deduplicates crashes and updates crash counts.
-"""
+deduplicate_crashes.py - read sanitizer reports of replayed crash inputs and group
+them by stack (dynamic pillar, used by run_dynamic.py).
 
-import os
-import sys
-import glob
-import re
+parse_report(stderr, rc, timed_out)
+    One replay of a C program built with ASan + UBSan (config.DYNAMIC_C_CFLAGS),
+    run with config.DYNAMIC_REPLAY_ENV. Returns a dict with
+      outcome       CRASH (sanitizer report, or killed by a signal), TIMEOUT (the run
+                    exceeded its limit) or NO_CRASH (anything else, any exit code)
+      sanitizer     'ASan' / 'UBSan' / None
+      error_type    sanitizer error type, from the report's SUMMARY line (e.g.
+                    stack-buffer-overflow, SEGV, signed-integer-overflow), or from the
+                    ERROR line when there is no SUMMARY; 'signal:<n>' for a signal
+                    without a report
+      access        'read' / 'write' for ASan memory errors, else None
+      cwe           from config.SANITIZER_CWE_MAP_FILE (asan_to_cwe.json) by error type
+                    only (UBSan types are looked up as 'UBSan:<type>'); UNMAPPED when
+                    the map has no entry. No word in the output stands in for a type.
+      frames        frames of the first stack of the report: [function, file, line]
+      program_frames  the top config.CRASH_STACK_FRAMES frames whose source file is
+                    the program, as 'function file:line'
+      stack_hash    first 16 hex digits of SHA-256 over program_frames; a crash with no
+                    program frame is keyed by its error type instead
+
+group_stacks(reports)
+    De-duplicates CRASH reports by stack_hash.
+"""
 import hashlib
 import json
-import argparse
-from config import RESULTS_DIR, CORPUS_DB, connect, UNMAPPED_CWE
+import os
+import re
 
-DB_PATH = CORPUS_DB
-AFL_TARGETS_DIR = os.path.join(RESULTS_DIR, 'afl_targets')
+import config
 
-def compute_crash_signature(crash_content: str) -> tuple[str, str]:
-    """Extract crash signature and determine CWE."""
-    cwe = UNMAPPED_CWE  # no default: set only from the sanitizer report below
-    
-    content_lower = crash_content.lower()
-    if "stack-buffer-overflow" in content_lower or "stack overflow" in content_lower:
-        cwe = "CWE-121"
-    elif "heap-buffer-overflow" in content_lower or "heap overflow" in content_lower:
-        cwe = "CWE-122"
-    elif "global-buffer-overflow" in content_lower or "out-of-bounds" in content_lower:
-        cwe = "CWE-125"
-    elif "null-dereference" in content_lower or "null pointer" in content_lower or "address 0x0000" in content_lower:
-        cwe = "CWE-476"
-    elif "use-after-free" in content_lower or "heap-use-after-free" in content_lower:
-        cwe = "CWE-416"
-    elif "double-free" in content_lower:
-        cwe = "CWE-415"
-    elif "integer overflow" in content_lower or "signed integer" in content_lower:
-        cwe = "CWE-190"
-    elif "segfault" in content_lower or "signal 11" in content_lower or "sigsegv" in content_lower:
-        cwe = "CWE-476"
-    elif "sigabrt" in content_lower or "abort" in content_lower:
-        cwe = "CWE-617"
+PROGRAM_FILE = "prog.c"
 
-    # Normalize error trace for hash deduplication
-    match_frame = re.search(r'#0\s+0x[0-9a-fA-F]+\s+in\s+([^\n]+)', crash_content)
-    frame_text = match_frame.group(1).strip() if match_frame else cwe
-    sig_hash = hashlib.sha256(f"{cwe}:{frame_text}".encode('utf-8')).hexdigest()[:16]
-    return sig_hash, cwe
+SUMMARY_RE = re.compile(r"^SUMMARY: (AddressSanitizer|UndefinedBehaviorSanitizer): (\S+)", re.M)
+ASAN_ERROR_RE = re.compile(r"ERROR: AddressSanitizer: (\S+)(?: (\S+))?")
+UBSAN_RUNTIME_RE = re.compile(r"runtime error: ")
+ACCESS_RE = re.compile(r"^(READ|WRITE) of size \d+", re.M)
+FRAME_RE = re.compile(r"^\s*#(\d+) 0x[0-9a-fA-F]+ in (.+?) (\S+?):(\d+)(?::\d+)?\s*$")
+ANY_FRAME_RE = re.compile(r"^\s*#\d+ 0x[0-9a-fA-F]+")
 
-def deduplicate_all_crashes(limit=None):
-    print("=" * 70)
-    print("DEDUPLICATING CRASHES & COMPUTING CRASH HASHES")
-    print("=" * 70)
-    
-    conn = connect()
-    cur = conn.cursor()
-    
-    query = """
-    SELECT f.program_id
-    FROM analysis_set_c_runnable f
-    ORDER BY f.id ASC
-    """
-    if limit:
-        query += f" LIMIT {limit}"
-        
-    cur.execute(query)
-    pids = [r[0] for r in cur.fetchall()]
-    print(f"Evaluating crash artifacts for {len(pids)} programs...")
-    
-    total_raw_crashes = 0
-    unique_crashes_map = {}
-    crashed_summary = {}
+SANITIZER_NAMES = {"AddressSanitizer": "ASan", "UndefinedBehaviorSanitizer": "UBSan"}
 
-    for pid in pids:
-        target_dir = os.path.join(AFL_TARGETS_DIR, pid)
-        crashes_dir = os.path.join(target_dir, "crashes")
-        
-        crash_files = glob.glob(os.path.join(crashes_dir, "crash_*.txt"))
-        total_raw_crashes += len(crash_files)
-        
-        hashes = set()
-        cwe_counts = {}
-        
-        for cf in crash_files:
-            try:
-                with open(cf, "r", encoding="utf-8", errors="ignore") as f:
-                    content = f.read()
-                sig_hash, cwe = compute_crash_signature(content)
-                hashes.add(sig_hash)
-                cwe_counts[cwe] = cwe_counts.get(cwe, 0) + 1
-            except Exception:
-                pass
-                
-        # KLEE errors are not dynamic crashes: they stay in formal_results.klee_error
-        # (klee_runner.py), apart from the fuzzing results.
+_CWE_MAP = None
 
-        if hashes:
-            top_cwe = sorted(cwe_counts.items(), key=lambda x: x[1], reverse=True)[0][0] if cwe_counts else "CWE-119"
-            crashed_summary[pid] = {
-                "crashed": 1,
-                "confirmed_count": len(hashes),
-                "unique_hashes": list(hashes),
-                "dynamic_cwe": top_cwe
-            }
-            unique_crashes_map[pid] = top_cwe
 
-    print("\n" + "=" * 70)
-    print("CRASH DEDUPLICATION SUMMARY:")
-    print(f"  Total Raw Crash Files:     {total_raw_crashes}")
-    print(f"  Unique Programs Crashed:   {len(crashed_summary)}")
-    print(f"  Total Unique Crash Hashes: {sum(len(v['unique_hashes']) for v in crashed_summary.values())}")
-    print("=" * 70)
-    
-    conn.close()
-    return crashed_summary
+def cwe_map():
+    global _CWE_MAP
+    if _CWE_MAP is None:
+        with open(config.SANITIZER_CWE_MAP_FILE, encoding="utf-8") as f:
+            _CWE_MAP = json.load(f)
+    return _CWE_MAP
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--limit", type=int, default=None)
-    args = parser.parse_args()
-    deduplicate_all_crashes(args.limit)
+
+def lookup_cwe(sanitizer, error_type, access):
+    """(cwe, cwe_source) for a sanitizer error type; (UNMAPPED, None) when not in the map."""
+    if sanitizer is None or error_type is None:
+        return config.UNMAPPED_CWE, None
+    key = f"UBSan:{error_type}" if sanitizer == "UBSan" else error_type
+    entry = cwe_map().get(key)
+    if isinstance(entry, dict) and "cwe" not in entry and access:
+        entry = entry.get(access)
+    if isinstance(entry, dict) and entry.get("cwe"):
+        return entry["cwe"], "author_mapping"
+    return config.UNMAPPED_CWE, None
+
+
+def first_stack(stderr, start):
+    """Frames of the first stack printed after offset start: [[function, file, line], ...]."""
+    frames, seen = [], False
+    for line in stderr[start:].splitlines():
+        if ANY_FRAME_RE.match(line):
+            seen = True
+            m = FRAME_RE.match(line)
+            if m:
+                frames.append([m.group(2), m.group(3), int(m.group(4))])
+        elif seen:
+            break
+    return frames
+
+
+def parse_report(stderr, rc, timed_out):
+    stderr = stderr or ""
+    rep = {"outcome": "NO_CRASH", "sanitizer": None, "error_type": None, "access": None,
+           "cwe": None, "cwe_source": None, "frames": [], "program_frames": [], "stack_hash": None,
+           "summary": None, "exit_code": rc}
+    if timed_out:
+        rep["outcome"] = "TIMEOUT"
+        return rep
+    summary = SUMMARY_RE.search(stderr)
+    asan = ASAN_ERROR_RE.search(stderr)
+    ubsan = UBSAN_RUNTIME_RE.search(stderr)
+    start = None
+    if summary:
+        rep["sanitizer"] = SANITIZER_NAMES[summary.group(1)]
+        rep["error_type"] = summary.group(2)
+        rep["summary"] = stderr[summary.start():].splitlines()[0][:500]
+    if asan:
+        start = asan.start()
+        if rep["sanitizer"] is None:
+            rep["sanitizer"] = "ASan"
+            et = asan.group(1)
+            if et == "attempting" and asan.group(2):
+                et = asan.group(2)
+            rep["error_type"] = et
+    elif ubsan:
+        start = ubsan.start()
+        if rep["sanitizer"] is None:
+            rep["sanitizer"] = "UBSan"
+    if rep["sanitizer"] is not None:
+        rep["outcome"] = "CRASH"
+        if rep["sanitizer"] == "ASan":
+            acc = ACCESS_RE.search(stderr)
+            rep["access"] = acc.group(1).lower() if acc else None
+    elif rc is not None and 128 < rc <= 128 + 64:
+        rep["outcome"] = "CRASH"
+        rep["error_type"] = f"signal:{rc - 128}"
+    else:
+        return rep
+
+    rep["cwe"], rep["cwe_source"] = lookup_cwe(rep["sanitizer"], rep["error_type"], rep["access"])
+    if start is not None:
+        rep["frames"] = first_stack(stderr, start)
+    prog = [f"{fn} {os.path.basename(path)}:{line}" for fn, path, line in rep["frames"]
+            if os.path.basename(path) == PROGRAM_FILE]
+    rep["program_frames"] = prog[:config.CRASH_STACK_FRAMES]
+    key = "\n".join(rep["program_frames"]) if rep["program_frames"] else f"no-program-frame:{rep['error_type']}"
+    rep["stack_hash"] = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    return rep
+
+
+def group_stacks(reports):
+    """[{stack_hash, program_frames, error_types, cwes, inputs}] for CRASH reports, one per
+    stack hash, ordered by hash. reports: [(input_name, report)]."""
+    groups = {}
+    for name, rep in reports:
+        if rep["outcome"] != "CRASH":
+            continue
+        g = groups.setdefault(rep["stack_hash"], {"stack_hash": rep["stack_hash"],
+                                                  "program_frames": rep["program_frames"],
+                                                  "error_types": set(), "cwes": set(), "inputs": []})
+        g["error_types"].add(rep["error_type"])
+        g["cwes"].add(rep["cwe"])
+        g["inputs"].append(name)
+    out = []
+    for h in sorted(groups):
+        g = groups[h]
+        out.append(dict(g, error_types=sorted(g["error_types"]), cwes=sorted(g["cwes"]),
+                        inputs=sorted(g["inputs"])))
+    return out

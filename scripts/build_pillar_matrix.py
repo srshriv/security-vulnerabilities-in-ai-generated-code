@@ -7,7 +7,11 @@ Reconstructs the Three-Pillar Matrix (Static, Formal, Dynamic) across all analyz
    - static_results, through static_flag.flagged_programs (main setting of
      config.STATIC_FLAG_SETTINGS)
    - formal_results (CBMC status; KLEE errors kept in their own column)
-   - dynamic_results (AFL crash, scripted Python execution)
+   - dynamic_results of the newest complete dynamic run (dynamic_common.select_run):
+     Dynamic=1 when exec_status = 'CRASH' (AFL++ crash on C, unhandled exception or
+     signal in scripted Python execution). dynamic_cwe = JSON list of mapped CWEs.
+     edge_coverage_pct: C edge coverage only. Without a complete dynamic run every
+     program has Dynamic=0 and a warning is printed (three-state pillars: Phase 6).
 2. Classifies each program into one of 8 mutually exclusive cells:
    (Formal=1 means formal_results.formal_flag = 1: a whole-program CBMC run is SAT.
    cell_label_incl_functions also counts formal_function_flag, SAT of --function runs
@@ -31,6 +35,7 @@ Reconstructs the Three-Pillar Matrix (Static, Formal, Dynamic) across all analyz
 import csv
 
 from config import connect, results_path
+import dynamic_common
 import static_flag
 
 def cell_of(s, f, d):
@@ -77,20 +82,24 @@ def build_matrix():
     FROM analysis_set f
     LEFT JOIN formal_results fr ON f.program_id = fr.program_id
     LEFT JOIN (
-        SELECT 
+        SELECT
             program_id,
-            MAX(CASE WHEN afl_crashed = 1 OR final_injection_confirmed = 1 OR atheris_crashed = 1
-                     THEN 1 ELSE 0 END) as dynamic_flagged,
-            MAX(dynamic_cwe) as dynamic_cwe,
-            MAX(edge_coverage_pct) as edge_coverage_pct
+            CASE WHEN exec_status = 'CRASH' THEN 1 ELSE 0 END as dynamic_flagged,
+            dynamic_cwes as dynamic_cwe,
+            edge_coverage_pct
         FROM dynamic_results
-        GROUP BY program_id
+        WHERE run_id = ?
     ) d ON f.program_id = d.program_id
     GROUP BY f.program_id
     ORDER BY f.id ASC
     """
     
-    cur.execute(query)
+    dyn_run = dynamic_common.select_run(conn, required=False)
+    if dyn_run is None:
+        print("WARNING: no complete dynamic run in dynamic_runs; Dynamic = 0 for every program.")
+    else:
+        print(f"Dynamic run: {dyn_run}")
+    cur.execute(query, (dyn_run,))
     rows = cur.fetchall()
     print(f"Classifying {len(rows)} passed programs across 3 pillars...")
     
