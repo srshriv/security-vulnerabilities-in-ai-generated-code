@@ -371,6 +371,14 @@ PYTHON_DISPLAY_ERROR_CLASSES = frozenset({"_tkinter.TclError", "tkinter.TclError
 PYTHON_DISPLAY_ERROR_MESSAGES = ("no display name", "couldn't connect to display", "could not connect to display",
                                  "cannot open display", "can't open display", "no available video device",
                                  "$display environment variable")
+# Environment of every Python run in the sandbox, so GUI programs start without a
+# display (Qt offscreen platform, SDL dummy video driver, matplotlib Agg backend).
+PYTHON_HEADLESS_ENV = {"QT_QPA_PLATFORM": "offscreen", "SDL_VIDEODRIVER": "dummy", "MPLBACKEND": "Agg"}
+# A Python run killed by a signal is ENV_ERROR (rule 'qt_display') instead of CRASH when
+# its stderr contains one of these Qt messages (case-insensitive): Qt aborts when it
+# finds no usable display / platform plugin.
+PYTHON_QT_DISPLAY_SIGNAL_MESSAGES = ("could not connect to display",
+                                     "no qt platform plugin could be initialized")
 # Names (as printed in a traceback) of the classes covered by PYTHON_ENV_ERROR_BASES,
 # for runs without an MRO: builtin and standard-library subclasses of OSError and
 # ImportError.

@@ -31,7 +31,8 @@ Programs: every program of analysis_set in the chosen languages.
     (afl-fuzz failed), else NO_CRASH.
   C not in analysis_set_c_runnable: NOT_RUNNABLE.
   Python with compile_status SYNTAX_OK, one container per program: python3 prog.py under
-    coverage.py, once per input of config.DYNAMIC_SCRIPTED_INPUTS on stdin, each with a
+    coverage.py with config.PYTHON_HEADLESS_ENV (Qt offscreen, SDL dummy, matplotlib Agg),
+    once per input of config.DYNAMIC_SCRIPTED_INPUTS on stdin, each with a
     config.DYNAMIC_EXEC_TIMEOUT_SECONDS limit. Each run is OK, CRASH, TIMEOUT, ENV_ERROR,
     INPUT_ERROR or EXIT_NONZERO (config.py); the program status is the first of
     config.PYTHON_STATUS_PRECEDENCE seen, else NO_CRASH. Line coverage is combined over
@@ -414,7 +415,7 @@ def exception_type(stderr):
 
 def env_error_rule(exc, mro, message):
     """Which ENV_ERROR rule of config.py matches an exception ('mro', 'name', 'package',
-    'display'), or None. mro: class names from the sandbox excepthook, or None."""
+    'display'), or None. ('qt_display' is set for signal kills in classify_run_detail.) mro: class names from the sandbox excepthook, or None."""
     names = list(mro) if mro else [exc]
     if mro:
         if any(n in config.PYTHON_ENV_ERROR_BASES for n in names):
@@ -452,7 +453,12 @@ def classify_run_detail(rc, ms, stderr, mro=None):
             out["outcome"] = "CRASH"
         return out
     if rc is not None and 128 < rc <= 128 + 64:
-        out.update(outcome="CRASH", type=f"signal:{rc - 128}")
+        out["type"] = f"signal:{rc - 128}"
+        low = (stderr or "").lower()
+        if any(m in low for m in config.PYTHON_QT_DISPLAY_SIGNAL_MESSAGES):
+            out.update(outcome="ENV_ERROR", env_rule="qt_display")
+        else:
+            out["outcome"] = "CRASH"
         return out
     out["outcome"] = "EXIT_NONZERO"
     return out
@@ -527,7 +533,8 @@ def analyse_python(pid, source, row, run_dir, image=None):
         files[f"inputs/in_{i}"] = data
     row["exec_method"] = "scripted_execution"
     r = sandbox.run_script(image or config.DYNAMIC_SANDBOX_IMAGE, python_driver(len(inputs)), files,
-                           timeout=python_wall_timeout(len(inputs)), outputs=("res",))
+                           timeout=python_wall_timeout(len(inputs)), outputs=("res",),
+                           env=config.PYTHON_HEADLESS_ENV)
     if r.error or r.timed_out:
         row.update(exec_status="SANDBOX_ERROR", exec_error=f"sandbox: {r.error or 'driver exceeded its time limit'}")
         return row
@@ -700,6 +707,7 @@ def main(argv=None):
                    "DYNAMIC_MAX_REPLAY_HANGS": config.DYNAMIC_MAX_REPLAY_HANGS,
                    "CRASH_STACK_FRAMES": config.CRASH_STACK_FRAMES,
                    "DYNAMIC_SCRIPTED_INPUTS": [x.decode("latin-1") for x in config.DYNAMIC_SCRIPTED_INPUTS],
+                   "PYTHON_HEADLESS_ENV": config.PYTHON_HEADLESS_ENV,
                    "SANDBOX_LIMITS": config.SANDBOX_LIMITS, "SANDBOX_USER": config.SANDBOX_USER},
     }
     with open(manifest_path, "w") as f:

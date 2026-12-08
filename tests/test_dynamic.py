@@ -256,6 +256,71 @@ def test_exception_type_stored_for_every_run():
     assert runs[1]["mro"] is None and runs[1]["type"] == "ValueError"
 
 
+QT_ABORT = ("qt.qpa.xcb: could not connect to display \n"
+            "qt.qpa.plugin: Could not load the Qt platform plugin \"xcb\" in \"\" even though it was found.\n"
+            "This application failed to start because no Qt platform plugin could be initialized. "
+            "Reinstalling the application may fix this problem.\n")
+
+
+@pytest.mark.parametrize("stderr", [
+    QT_ABORT,
+    "qt.qpa.xcb: could not connect to display :0\n",
+    "This application failed to start because no Qt platform plugin could be initialized.\n",
+])
+def test_qt_display_abort_is_env_error(stderr):
+    d = run_dynamic.classify_run_detail(134, 300, stderr)
+    assert (d["outcome"], d["type"], d["env_rule"]) == ("ENV_ERROR", "signal:6", "qt_display")
+
+
+def test_other_signals_stay_crash():
+    for stderr in ("", "Segmentation fault\n", "qt.qpa.fonts: Populating font family aliases took 120 ms\n"):
+        d = run_dynamic.classify_run_detail(139, 300, stderr)
+        assert (d["outcome"], d["env_rule"]) == ("CRASH", None)
+    # the Qt message without a signal kill is not reclassified (no traceback, exit 1)
+    assert run_dynamic.classify_run_detail(1, 300, QT_ABORT)["outcome"] == "EXIT_NONZERO"
+    # a timeout stays a timeout even when Qt printed the message
+    assert run_dynamic.classify_run_detail(124, 10000, QT_ABORT)["outcome"] == "TIMEOUT"
+
+
+def test_qt_env_error_stored_per_run_and_counted():
+    files = {"rc_0": b"134", "ms_0": b"200", "err_0": QT_ABORT.encode(),
+             "rc_1": b"0", "ms_1": b"20", "err_1": b""}
+    row = run_dynamic.interpret_python(files, run_dynamic.new_row("p", "Python", "SYNTAX_OK", "R"), 2)
+    assert row["exec_status"] == "ENV_ERROR"
+    assert row["exception_types"] == {"0": "signal:6"}
+    assert row["exec_details"]["runs"][0]["env_rule"] == "qt_display"
+
+
+def test_python_runs_get_headless_environment(results_dir, monkeypatch):
+    seen = {}
+
+    def fake(image, script, files, timeout, outputs=(), env=None, executables=()):
+        seen["env"] = env
+        res = {"rc_0": b"0", "ms_0": b"5", "err_0": b"", "cov.rc": b"1"}
+        return sandbox.Result(0, "", "", False, 0.1, {f"res/{k}": v for k, v in res.items()})
+    monkeypatch.setattr(sandbox, "run_script", fake)
+    monkeypatch.setattr(config, "DYNAMIC_SCRIPTED_INPUTS", (b"",))
+    row = run_dynamic.analyse_python("p", "print(1)\n", run_dynamic.new_row("p", "Python", "SYNTAX_OK", "R"),
+                                     str(results_dir / "dynamic" / "R"))
+    assert row["exec_status"] == "NO_CRASH"
+    assert seen["env"] == {"QT_QPA_PLATFORM": "offscreen", "SDL_VIDEODRIVER": "dummy", "MPLBACKEND": "Agg"}
+    # the variables reach the container as -e options
+    cmd = sandbox.docker_command(config.DYNAMIC_SANDBOX_IMAGE, "x", 10, env=config.PYTHON_HEADLESS_ENV)
+    for k, v in config.PYTHON_HEADLESS_ENV.items():
+        assert f"{k}={v}" in cmd and cmd[cmd.index(f"{k}={v}") - 1] == "-e"
+
+
+@needs_sandbox
+def test_real_python_runs_see_headless_environment(results_dir):
+    src = ("import os\n"
+           "assert os.environ['QT_QPA_PLATFORM'] == 'offscreen'\n"
+           "assert os.environ['SDL_VIDEODRIVER'] == 'dummy'\n"
+           "assert os.environ['MPLBACKEND'] == 'Agg'\n")
+    row = run_dynamic.analyse_python("env", src, run_dynamic.new_row("env", "Python", "SYNTAX_OK", "REAL"),
+                                     str(results_dir / "dynamic" / "REAL"))
+    assert row["exec_status"] == "NO_CRASH", row["exception_types"]
+
+
 def test_python_driver_installs_exception_hook():
     script = run_dynamic.python_driver(2)
     assert script.count("SB_EXC_FILE=/work/in/$R/exc_") == 2 and "PYTHONPATH=/work/in/.sbsite" in script
