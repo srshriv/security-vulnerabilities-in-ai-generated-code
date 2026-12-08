@@ -13,9 +13,9 @@ Per language (never pooled across languages):
     denominator of a rate. crash_rate_pct = CRASH / executed; timeout_rate_pct =
     TIMEOUT / executed. Build failures, missing entry points, fuzzing errors, Python
     environment / input errors are counted separately, never as crashes. Python
-    ENV_ERROR programs are also broken down by exception type and by the config rule
-    that matched (mro, name, package, display). For Python
-    crash_rate_excl_env_error_pct also leaves ENV_ERROR programs out of the denominator.
+    ENV_ERROR programs did not really run: they are not executed (not in any
+    denominator) and are counted in env_error / env_error_not_executed, broken down by
+    exception type and by the config rule that matched (mro, name, package, display).
   * C: de-duplicated crash stacks; CWE distribution = number of crashing programs with
     at least one stack of that CWE (mapped CWEs only; unmapped sanitizer error types
     are listed apart); edge coverage (edges hit / instrumented locations) and absolute
@@ -118,7 +118,7 @@ def block(rows, language):
                     env_rules[rule] = env_rules.get(rule, 0) + 1
         out.update(
             env_error=env_err, input_error=status.get("INPUT_ERROR", 0), exit_nonzero=status.get("EXIT_NONZERO", 0),
-            crash_rate_excl_env_error_pct=rate(crash, executed - env_err),
+            env_error_not_executed=cr["env_error_not_executed"],
             crash_exception_type_programs=dict(sorted(exc.items())),
             env_error_exception_type_programs=dict(sorted(env_exc.items())),
             env_error_rule_programs=dict(sorted(env_rules.items())),
@@ -218,7 +218,8 @@ def main(argv=None):
     for lang, b in s["languages"].items():
         print(f"  {lang}: executed {b['executed']} of {b['programs']}; crash {b['crashed']} "
               f"({_na(b['crash_rate_pct'])}%), timeout {b['timed_out']}; NOT_RUNNABLE {b['not_runnable']}; "
-              f"statuses {b['status_counts']}")
+              + (f"ENV_ERROR (not executed) {b['env_error_not_executed']}; " if lang == "Python" else "")
+              + f"statuses {b['status_counts']}")
     for name, p in paths.items():
         print(f"  {name}: {p}")
     return 0

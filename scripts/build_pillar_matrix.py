@@ -19,7 +19,7 @@ Inputs (each from one run; the run IDs go into the manifest):
            otherwise. formal_cwes = cbmc_cwes of a flagged program.
   dynamic  dynamic_results of the newest complete dynamic run (C, Python): FLAGGED =
            exec_status CRASH; NOT_FLAGGED = another status of config.DYNAMIC_EXECUTED;
-           NOT_RUN otherwise. dynamic_cwe = JSON list of every mapped CWE of the crash
+           NOT_RUN otherwise (including Python ENV_ERROR: the program did not really run). dynamic_cwe = JSON list of every mapped CWE of the crash
            stacks (C). sanitizer_crash (C) = a crash stack carries a sanitizer error type.
 
 Per program and formal variant:
@@ -111,6 +111,16 @@ def sanitizer_crash(crash_stacks):
     return int(any(t and not t.startswith("signal:") for t in types))
 
 
+def cleared(cbmc_status, cbmc_entry, exec_status, edge_coverage_pct, variant, threshold):
+    """C program cleared at an edge-coverage threshold: cbmc_status UNSAT_BOUNDED (whole-program
+    variant: whole-program run) AND dynamic NO_CRASH AND edge coverage >= threshold. The one
+    definition used by the matrix label (config.CLEARED_MIN_EDGE_COVERAGE_PCT) and by the
+    metrics (also at config.COVERAGE_SENSITIVITY_PCT)."""
+    unsat = cbmc_status == "UNSAT_BOUNDED" and (cbmc_entry == "main" or variant != "whole_program")
+    return bool(unsat and exec_status == "NO_CRASH" and edge_coverage_pct is not None
+                and edge_coverage_pct >= threshold)
+
+
 def classify(language, states, rec, variant):
     """Classification label of one program for one formal variant (see config.CLASSIFICATIONS)."""
     pillars = config.PILLARS_BY_LANGUAGE[language]
@@ -120,10 +130,8 @@ def classify(language, states, rec, variant):
         replay_ok = rec["cbmc_replay_result"] == "CONFIRMED" and (rec["cbmc_entry"] == "main" or not whole)
         if (states["dynamic"] == "FLAGGED" and rec["sanitizer_crash"] == 1) or replay_ok:
             return "CONFIRMED"
-        unsat = rec["cbmc_status"] == "UNSAT_BOUNDED" and (rec["cbmc_entry"] == "main" or not whole)
-        cov = rec["edge_coverage_pct"]
-        if unsat and rec["exec_status"] == "NO_CRASH" and cov is not None \
-                and cov >= config.CLEARED_MIN_EDGE_COVERAGE_PCT:
+        if cleared(rec["cbmc_status"], rec["cbmc_entry"], rec["exec_status"], rec["edge_coverage_pct"],
+                   variant, config.CLEARED_MIN_EDGE_COVERAGE_PCT):
             return "CLEARED"
     if language == "Python":
         s, d = states["static"] == "FLAGGED", states["dynamic"] == "FLAGGED"
@@ -326,6 +334,7 @@ def build_matrix(run_id=None):
             "FORMAL_VARIANTS": list(config.FORMAL_VARIANTS),
             "STATIC_FLAG_MAIN_SETTING": config.STATIC_FLAG_MAIN_SETTING,
             "CLEARED_MIN_EDGE_COVERAGE_PCT": config.CLEARED_MIN_EDGE_COVERAGE_PCT,
+            "COVERAGE_SENSITIVITY_PCT": list(config.COVERAGE_SENSITIVITY_PCT),
             "CWE_FAMILIES_FILE": config.CWE_FAMILIES_FILE,
         },
         "outputs": {"pillar_matrix.csv": run_id},

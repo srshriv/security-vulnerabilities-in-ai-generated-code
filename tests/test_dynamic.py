@@ -755,7 +755,8 @@ def test_summary_breaks_down_env_errors(dyn_db, results_dir):
     c.commit()
     c.close()
     P = dynamic_summary.summarize(str(db))["languages"]["Python"]
-    assert (P["env_error"], P["crashed"], P["executed"], P["crash_rate_excl_env_error_pct"]) == (1, 0, 1, None)
+    assert (P["env_error"], P["env_error_not_executed"], P["crashed"], P["executed"], P["crash_rate_pct"]) \
+        == (1, 1, 0, 0, None)
     assert P["env_error_exception_type_programs"] == {"urllib.error.URLError": 1}
     assert P["env_error_rule_programs"] == {"name": 1}
 

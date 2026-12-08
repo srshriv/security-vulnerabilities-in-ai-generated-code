@@ -21,8 +21,12 @@ Per language:
     novel_static_false_positive (C only, FIX_PLAN 6.6 / 6.7): static FLAGGED AND
                            cbmc_status UNSAT_BOUNDED (whole-program variant: whole-program
                            run) AND dynamic NO_CRASH AND edge coverage >=
-                           config.CLEARED_MIN_EDGE_COVERAGE_PCT; over statically flagged C
-                           programs (and over those with a formal and a dynamic result)
+                           config.CLEARED_MIN_EDGE_COVERAGE_PCT (main setting); over
+                           statically flagged C programs (and over those with a formal and
+                           a dynamic result)
+    coverage_sensitivity (C only): CLEARED and the novel static false positive recomputed
+                           at each threshold of config.COVERAGE_SENSITIVITY_PCT (sensitivity
+                           result; the main numbers use the main threshold)
     pillar_agreement       programs with two or more flagged pillars, and how many of them
                            agree on a CWE family (cwe_families.json)
   by_attributed_tool       the same per attributed tool
@@ -40,7 +44,7 @@ import os
 import config
 import metrics
 import run_manifest
-from build_pillar_matrix import VARIANT_SUFFIX
+from build_pillar_matrix import VARIANT_SUFFIX, cleared
 from config import RESULTS_DIR, connect
 
 NA = "NOT_APPLICABLE"
@@ -62,27 +66,33 @@ def ratio(num, den):
     return {"numerator": num, "denominator": den, "rate_pct": metrics.rate(num, den)}
 
 
-def novel_static_fp(rows, variant):
-    """Strict novel static false positives of C rows (FIX_PLAN 6.6). None for no rows."""
+def is_cleared(r, variant, threshold):
+    return cleared(r["cbmc_status"], r["cbmc_entry"], r["dynamic_exec_status"], r["edge_coverage_pct"],
+                   variant, threshold)
+
+
+def cleared_ratio(rows, variant, threshold):
+    """C programs cleared at `threshold` over C programs (build_pillar_matrix.cleared)."""
+    return ratio(sum(1 for r in rows if is_cleared(r, variant, threshold)), len(rows))
+
+
+def novel_static_fp(rows, variant, threshold=None):
+    """Strict novel static false positives of C rows (FIX_PLAN 6.6): statically flagged and
+    cleared at `threshold` (default config.CLEARED_MIN_EDGE_COVERAGE_PCT). None for no rows."""
     if not rows:
         return None
+    if threshold is None:
+        threshold = config.CLEARED_MIN_EDGE_COVERAGE_PCT
     sfx = VARIANT_SUFFIX[variant]
-    whole = variant == "whole_program"
     flagged = [r for r in rows if r["static_state"] == "FLAGGED"]
-
-    def unsat(r):
-        return r["cbmc_status"] == "UNSAT_BOUNDED" and (r["cbmc_entry"] == "main" or not whole)
-
-    hits = [r for r in flagged if unsat(r) and r["dynamic_exec_status"] == "NO_CRASH"
-            and r["edge_coverage_pct"] is not None
-            and r["edge_coverage_pct"] >= config.CLEARED_MIN_EDGE_COVERAGE_PCT]
+    hits = [r for r in flagged if is_cleared(r, variant, threshold)]
     with_results = [r for r in flagged if r[f"formal_state{sfx}"] != "NOT_RUN" and r["dynamic_state"] != "NOT_RUN"]
     return {"numerator": len(hits),
             "denominator_static_flagged": len(flagged),
             "rate_pct": metrics.rate(len(hits), len(flagged)),
             "denominator_static_flagged_with_formal_and_dynamic_result": len(with_results),
             "rate_pct_of_those_with_formal_and_dynamic_result": metrics.rate(len(hits), len(with_results)),
-            "coverage_threshold_pct": config.CLEARED_MIN_EDGE_COVERAGE_PCT}
+            "coverage_threshold_pct": threshold}
 
 
 def pillar_agreement(rows, variant):
@@ -133,10 +143,16 @@ def language_block(rows, language):
             v["confirmed"] = ratio(cls.get("CONFIRMED", 0), n)
             v["cleared"] = ratio(cls.get("CLEARED", 0), n)
             v["novel_static_false_positive"] = novel_static_fp(rows, variant)
+            v["coverage_sensitivity"] = {
+                str(t): {"coverage_threshold_pct": t,
+                         "cleared": cleared_ratio(rows, variant, t),
+                         "novel_static_false_positive": novel_static_fp(rows, variant, t)}
+                for t in config.COVERAGE_SENSITIVITY_PCT}
         else:
             v["confirmed"] = NA
             v["cleared"] = NA
             v["novel_static_false_positive"] = NA
+            v["coverage_sensitivity"] = NA
         if not applicable(language, "formal"):
             v["note"] = "formal pillar NOT_APPLICABLE; both formal variants are identical"
         v["static_flagged"] = ratio(sum(1 for r in rows if r["static_state"] == "FLAGGED"), n)

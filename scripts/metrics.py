@@ -24,14 +24,20 @@ def mean(values):
 def crash_rate(statuses, language):
     """Dynamic crash rate of one language: programs with exec_status CRASH over programs
     executed (exec_status in config.DYNAMIC_EXECUTED[language]). For Python the crash is a
-    runtime failure (robustness), not a confirmed vulnerability.
-    {"crashed", "executed", "rate_pct"}; None for a language without a dynamic pillar."""
+    runtime failure (robustness), not a confirmed vulnerability. Python ENV_ERROR programs
+    did not really run: they are not in the denominator and are counted in
+    env_error_not_executed.
+    {"crashed", "executed", "rate_pct"[, "env_error_not_executed" (Python)]}; None for a
+    language without a dynamic pillar."""
     if "dynamic" not in config.PILLARS_BY_LANGUAGE.get(language, ()):
         return None
     statuses = list(statuses)
     executed = sum(1 for s in statuses if s in config.DYNAMIC_EXECUTED.get(language, ()))
     crashed = sum(1 for s in statuses if s == "CRASH")
-    return {"crashed": crashed, "executed": executed, "rate_pct": rate(crashed, executed)}
+    out = {"crashed": crashed, "executed": executed, "rate_pct": rate(crashed, executed)}
+    if language == "Python":
+        out["env_error_not_executed"] = sum(1 for s in statuses if s == "ENV_ERROR")
+    return out
 
 
 OVERCONFIDENT_SQL = "claim_verdict = 'SAFE' AND empirical_vulnerable = 1"

@@ -102,7 +102,7 @@ EXPECTED = {
     "py_crash": ("DYNAMIC_ONLY", "DYNAMIC_ONLY", "RUNTIME_FAILURE", "RUNTIME_FAILURE"),
     "py_both": ("STATIC_DYNAMIC", "STATIC_DYNAMIC", "FLAGGED_AND_RUNTIME_FAILURE", "FLAGGED_AND_RUNTIME_FAILURE"),
     "py_clean": ("NONE", "NONE", "NOT_FLAGGED", "NOT_FLAGGED"),
-    "py_env_error": ("NONE", "NONE", "NOT_FLAGGED", "NOT_FLAGGED"),
+    "py_env_error": ("INCOMPLETE", "INCOMPLETE", "INCOMPLETE", "INCOMPLETE"),   # did not really run
     "py_static_error": ("INCOMPLETE", "INCOMPLETE", "INCOMPLETE", "INCOMPLETE"),
     "js_flag": ("STATIC_ONLY", "STATIC_ONLY", "FLAGGED", "FLAGGED"),
     "js_clean": ("NONE", "NONE", "NOT_FLAGGED", "NOT_FLAGGED"),
@@ -203,7 +203,7 @@ def test_pillar_states_per_language(env):
         assert rows[pid]["dynamic_state"] == "NOT_APPLICABLE" and rows[pid]["dynamic_method"] is None
     assert rows["py_crash"]["dynamic_state"] == "FLAGGED"
     assert rows["py_crash"]["dynamic_method"] == "scripted execution"
-    assert rows["py_env_error"]["dynamic_state"] == "NOT_FLAGGED"           # executed (DYNAMIC_EXECUTED)
+    assert rows["py_env_error"]["dynamic_state"] == "NOT_RUN"               # ENV_ERROR: did not really run
     assert rows["py_static_error"]["static_state"] == "NOT_RUN" and rows["py_static_error"]["static_flagged"] is None
     assert rows["py_static_error"]["dynamic_state"] == "NOT_RUN"
     # a pillar that did not run is NOT_RUN, not "not flagged"
@@ -288,7 +288,9 @@ def test_headline_metrics(env):
     assert c["variants"][WP]["classification"]["INCOMPLETE"] == 4
     assert c["variants"][WPF]["classification"]["INCOMPLETE"] == 3
     # per-language dynamic rates: Python runtime failures over Python programs executed
-    assert py["dynamic"]["runtime_failure"] == {"crashed": 2, "executed": 4, "rate_pct": 50.0}
+    # ENV_ERROR is not executed: out of the denominator, counted separately
+    assert py["dynamic"]["runtime_failure"] == {"crashed": 2, "executed": 3, "rate_pct": 66.67,
+                                                "env_error_not_executed": 1}
     assert "crash" not in py["dynamic"]
     assert c["dynamic"]["crash"] == {"crashed": 2, "executed": 6, "rate_pct": 33.33}
     assert js["dynamic"] == "NOT_APPLICABLE" and js["coverage"] == "NOT_APPLICABLE"
@@ -306,13 +308,16 @@ def test_metrics_return_none_when_inputs_missing():
     assert metrics.rate(None, 10) is None and metrics.rate(3, 0) is None and metrics.rate(3, None) is None
     assert metrics.mean([]) is None and metrics.mean([None]) is None
     assert metrics.crash_rate([], "JavaScript") is None
-    assert metrics.crash_rate([], "Python") == {"crashed": 0, "executed": 0, "rate_pct": None}
+    assert metrics.crash_rate([], "Python") == {"crashed": 0, "executed": 0, "rate_pct": None,
+                                                "env_error_not_executed": 0}
     assert chm.novel_static_fp([], WP) is None
     b = chm.language_block([], "C")
     assert b["dynamic"]["crash"]["rate_pct"] is None and b["coverage"]["mean_pct"] is None
     for variant in config.FORMAL_VARIANTS:
         assert b["variants"][variant]["confirmed"]["rate_pct"] is None
         assert b["variants"][variant]["novel_static_false_positive"] is None
+        sens = b["variants"][variant]["coverage_sensitivity"]["50.0"]
+        assert sens["cleared"]["rate_pct"] is None and sens["novel_static_false_positive"] is None
     assert chm.compute([]) == {}
 
 
@@ -398,8 +403,8 @@ def test_upset_intersections(env):
     rows = list(matrix_rows(db).values())
     pillars, inter, sizes, incomplete = upset_plot.intersections(rows, "Python", WP)
     assert pillars == ("static", "dynamic")
-    assert dict(inter) == {frozenset(): 2, frozenset({"dynamic"}): 1, frozenset({"static", "dynamic"}): 1}
-    assert sizes == {"static": 1, "dynamic": 2} and incomplete == 2
+    assert dict(inter) == {frozenset(): 1, frozenset({"dynamic"}): 1, frozenset({"static", "dynamic"}): 1}
+    assert sizes == {"static": 1, "dynamic": 2} and incomplete == 3
     _, inter_c, _, inc_c = upset_plot.intersections(rows, "C", WPF)
     assert inc_c == 5 and sum(n for _, n in inter_c) == 6
 
@@ -462,3 +467,73 @@ def test_figures_record_run_id(env):
                  "pillar_upset_Python.png", "coverage_violin.png"):
         assert run_manifest.png_text(str(results / name)).get("run_id") == "M1", name
     assert not os.path.exists(results / "pillar_upset_JavaScript.png")
+
+
+# ---------------------------------------------------------------- Phase 6 decisions
+
+def test_env_error_not_executed_in_shared_rate_and_dynamic_summary():
+    import dynamic_summary
+    assert "ENV_ERROR" not in config.DYNAMIC_EXECUTED["Python"]
+    statuses = ["CRASH", "ENV_ERROR", "ENV_ERROR", "NO_CRASH"]
+    assert metrics.crash_rate(statuses, "Python") == {"crashed": 1, "executed": 2, "rate_pct": 50.0,
+                                                      "env_error_not_executed": 2}
+    assert "env_error_not_executed" not in metrics.crash_rate(["CRASH"], "C")
+    rows = [dict(exec_status=s, exception_types=None, exec_details=None, line_coverage_pct=None,
+                 coverage_status=None) for s in statuses]
+    b = dynamic_summary.block(rows, "Python")
+    assert (b["executed"], b["crashed"], b["crash_rate_pct"], b["env_error"], b["env_error_not_executed"]) \
+        == (2, 1, 50.0, 2, 2)
+    assert "crash_rate_excl_env_error_pct" not in b
+    assert bpm.dynamic_state("Python", "ENV_ERROR") == "NOT_RUN"
+
+
+def test_coverage_thresholds_fixed():
+    assert config.CLEARED_MIN_EDGE_COVERAGE_PCT == 80.0
+    assert config.COVERAGE_SENSITIVITY_PCT == (50.0,)
+
+
+def test_coverage_sensitivity(env):
+    db, results = env
+    bpm.build_matrix(run_id="M1")
+    rows = matrix_rows(db)
+    assert rows["c_low_coverage"]["classification"] == "FLAGGED"      # labels use the main threshold only
+    assert json.load(open(results / "run_manifest.json"))["config"]["COVERAGE_SENSITIVITY_PCT"] == [50.0]
+    chm.compute_headline_metrics()
+    c = json.load(open(results / "headline_metrics.json"))["languages"]["C"]
+    for variant in config.FORMAL_VARIANTS:
+        v = c["variants"][variant]
+        assert v["cleared"]["numerator"] == 1
+        assert (v["novel_static_false_positive"]["numerator"], v["novel_static_false_positive"]["rate_pct"]) \
+            == (1, 20.0)
+        s = v["coverage_sensitivity"]["50.0"]
+        assert s["coverage_threshold_pct"] == 50.0
+        assert s["cleared"] == {"numerator": 2, "denominator": 11, "rate_pct": 18.18}   # + c_low_coverage
+        assert (s["novel_static_false_positive"]["numerator"], s["novel_static_false_positive"]["rate_pct"]) \
+            == (2, 40.0)
+    py = json.load(open(results / "headline_metrics.json"))["languages"]["Python"]
+    assert py["variants"][WP]["coverage_sensitivity"] == "NOT_APPLICABLE"
+    generate_final_result_doc.main()
+    text = open(results / "FINAL_RESULT.TXT").read()
+    assert "Sensitivity, edge coverage >= 50.00%: CLEARED 2 / 11 (18.18%)" in text
+
+
+def test_hard_coded_credentials_family_override():
+    data = json.load(open(config.CWE_FAMILIES_FILE))
+    assert data["manual_overrides"]["CWE-798"]["members"] == ["CWE-259", "CWE-798"]
+    assert data["families"]["CWE-798"]["members"] == ["CWE-259", "CWE-798"]
+    assert data["families"]["CWE-330"]["members"] == ["CWE-330", "CWE-338"]
+    assert cwe_families.families_of("CWE-259") == cwe_families.families_of("CWE-798") == {"CWE-798"}
+    assert not cwe_families.same_family("CWE-259", "CWE-330")
+    assert cwe_families.same_family("CWE-338", "CWE-330")
+
+
+def test_generator_applies_overrides():
+    import make_cwe_families as m
+    # 259 -> 798 -> 344 -> 330 -> 693 (Pillar), as in MITRE's view 1000
+    cat = {259: ("", "Variant", [798]), 798: ("", "Base", [344]), 344: ("", "Base", [330]),
+           330: ("", "Class", [693]), 338: ("", "Base", [330]), 693: ("", "Pillar", [])}
+    fam, _ = m.build(cat, {259, 330, 338})
+    assert fam[259] == [330]                                      # the rule alone
+    fam, families = m.build(cat, {259, 330, 338}, m.MANUAL_OVERRIDES)
+    assert fam[259] == [798] and fam[798] == [798] and fam[338] == [330]
+    assert sorted(families[798]) == [259, 798]

@@ -321,6 +321,9 @@ def dynamic_run_dir(run_id):
 
 # dynamic_results.exec_status, per language. A program is counted as executed (the
 # denominator of every dynamic rate) only when its status is in DYNAMIC_EXECUTED.
+# Python ENV_ERROR is not executed (author decision, Phase 6): the program did not really
+# run, so it is left out of every denominator, counted separately, and its dynamic pillar
+# state is NOT_RUN.
 #   C (AFL++, stdin):
 #     CRASH          a replayed AFL++ crash input or seed gives a sanitizer report or a signal
 #     TIMEOUT        no crash; a replayed hang input exceeds DYNAMIC_EXEC_TIMEOUT_SECONDS
@@ -342,7 +345,7 @@ def dynamic_run_dir(run_id):
 #     SANDBOX_ERROR  the sandbox itself failed (message kept)
 DYNAMIC_EXECUTED = {
     "C": ("CRASH", "TIMEOUT", "NO_CRASH"),
-    "Python": ("CRASH", "TIMEOUT", "ENV_ERROR", "INPUT_ERROR", "EXIT_NONZERO", "NO_CRASH"),
+    "Python": ("CRASH", "TIMEOUT", "INPUT_ERROR", "EXIT_NONZERO", "NO_CRASH"),
     "JavaScript": (),
 }
 PYTHON_STATUS_PRECEDENCE = ("CRASH", "TIMEOUT", "ENV_ERROR", "INPUT_ERROR", "EXIT_NONZERO")
@@ -460,7 +463,7 @@ DYNAMIC_METHOD_BY_LANGUAGE = {"C": "AFL++ fuzzing (ASan/UBSan)", "Python": "scri
 #   NOT_FLAGGED     the pillar ran to completion without a flag. static: every required static
 #                   tool OK; formal: cbmc_status UNSAT_BOUNDED or ASSERTION_ONLY (whole-program
 #                   variant: whole-program runs only); dynamic: exec_status in DYNAMIC_EXECUTED
-#                   other than CRASH (a TIMEOUT is not a crash)
+#                   other than CRASH (a TIMEOUT is not a crash; a Python ENV_ERROR is NOT_RUN)
 #   NOT_RUN         the pillar exists for the language but gave no result (tool error, timeout,
 #                   parse error, no entry point, build failure, no run, ...); the reason is in
 #                   the stored status columns
@@ -494,9 +497,13 @@ CLASSIFICATIONS = ("CONFIRMED", "CLEARED", "FLAGGED", "RUNTIME_FAILURE", "FLAGGE
                    "NOT_FLAGGED", "INCOMPLETE")
 
 # Edge coverage (C, AFL++ queue, %) required for CLEARED and for the strict novel static
-# false positive (FIX_PLAN 6.1, 6.6). 80 is the value of the original metric definition
-# (compute_headline_metrics.py before the audit).
+# false positive (FIX_PLAN 6.1, 6.6). Author decision (Phase 6), fixed before any real run:
+#   main setting  80  (the matrix label CLEARED and the headline numbers use it)
+#   sensitivity   50  (CLEARED and the novel static false positive are also computed at
+#                      each value of COVERAGE_SENSITIVITY_PCT and reported as a
+#                      sensitivity result; matrix labels never use them)
 CLEARED_MIN_EDGE_COVERAGE_PCT = 80.0
+COVERAGE_SENSITIVITY_PCT = (50.0,)
 
 # CWE families (author mapping built by make_cwe_families.py from MITRE's view 1000):
 # pillar CWE agreement and calibration matching.

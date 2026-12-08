@@ -141,7 +141,8 @@ def main():
                 if "runtime_failure" in dyn:
                     c = dyn["runtime_failure"] or {}
                     w(f"    Runtime failures / executed: {fmt(c.get('crashed'))} / {fmt(c.get('executed'))} "
-                      f"({fmt(c.get('rate_pct'), '%')}); robustness results, not confirmed vulnerabilities")
+                      f"({fmt(c.get('rate_pct'), '%')}); robustness results, not confirmed vulnerabilities; "
+                      f"ENV_ERROR (did not really run, not in the denominator): {fmt(c.get('env_error_not_executed'))}")
             cov = b.get("coverage")
             if cov == NA:
                 w(f"  Coverage: {NA}")
@@ -155,7 +156,7 @@ def main():
                 w(f"    Classification: {counts_text(var.get('classification', {}))}")
                 w(f"    Statically flagged / programs: {ratio_text(var.get('static_flagged'))}")
                 w(f"    CONFIRMED / programs:          {ratio_text(var.get('confirmed'))}")
-                w(f"    CLEARED / programs:            {ratio_text(var.get('cleared'))}")
+                w(f"    CLEARED / programs (main coverage threshold): {ratio_text(var.get('cleared'))}")
                 nfp = var.get("novel_static_false_positive")
                 if nfp == NA:
                     w(f"    Novel static false positives:  {NA}")
@@ -168,6 +169,16 @@ def main():
                       f"edge coverage threshold {fmt(nfp['coverage_threshold_pct'], '%')}")
                 else:
                     w(f"    Novel static false positives:  {NM}")
+                sens = var.get("coverage_sensitivity")
+                if sens == NA:
+                    w(f"    Coverage sensitivity:          {NA}")
+                elif isinstance(sens, dict):
+                    for s in sens.values():
+                        snfp = s.get("novel_static_false_positive") or {}
+                        w(f"    Sensitivity, edge coverage >= {fmt(s.get('coverage_threshold_pct'), '%')}: "
+                          f"CLEARED {ratio_text(s.get('cleared'))}; novel static false positives "
+                          f"{fmt(snfp.get('numerator'))} / {fmt(snfp.get('denominator_static_flagged'))} "
+                          f"({fmt(snfp.get('rate_pct'), '%')})")
                 pa = var.get("pillar_agreement", {})
                 w(f"    Two or more pillars flagged:   {fmt(pa.get('programs_two_or_more_pillars_flagged'))}; "
                   f"CWE-family agreement {counts_text(pa.get('cwe_family_status', {}))}")
@@ -256,7 +267,7 @@ def main():
             if lang == "Python":
                 w(f"  Runtime failures (exec_status CRASH): {v(b, 'crashed')} ({v(b, 'crash_rate_pct', '%')}); "
                   f"robustness results, not confirmed vulnerabilities")
-                w(f"  Runtime-failure rate without ENV_ERROR: {v(b, 'crash_rate_excl_env_error_pct', '%')}")
+                w(f"  ENV_ERROR (did not really run; not in the denominator): {v(b, 'env_error_not_executed')}")
                 cov = b.get("line_coverage_pct", {})
                 w(f"  Line coverage N / mean / median: {v(cov, 'n')} / {v(cov, 'mean', '%')} / {v(cov, 'median', '%')}")
             else:
