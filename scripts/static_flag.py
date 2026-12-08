@@ -1,55 +1,117 @@
 """
-static_flag.py - the one definition of "statically flagged".
+static_flag.py - the one definition of a security finding and of "statically flagged".
 
-A finding counts toward the flag when
-  - its tool is not a candidate-only tool (config.STATIC_CANDIDATE_TOOLS),
-  - its (tool, rule) is not excluded (config.STATIC_FLAG_EXCLUDED_RULES),
-  - its CWE is in config.STATIC_FLAG_CWE_ALLOWLIST, and
-  - its mapped severity is at least config.STATIC_FLAG_MIN_SEVERITY.
-A program is flagged when it has at least one such finding.
+Author decision for FIX_PLAN 3.9; every rule and threshold lives in config.py
+(STATIC_FLAG_EXCLUDED_CWES, STATIC_FLAG_EXCLUDED_RULES, STATIC_FLAG_SETTINGS).
 
-The allowlist and the minimum severity are research decisions (FIX_PLAN 3.9).
-Until both are set in config.py, require_flag_config() exits with an error, so
-no flag is ever computed from an unstated rule.
+A finding is ELIGIBLE when
+  - its tool is not candidate-only (config.STATIC_CANDIDATE_TOOLS),
+  - it comes from a security rule of its tool (static_results.security_rule = 1),
+  - it has a CWE (not UNMAPPED) that is not in STATIC_FLAG_EXCLUDED_CWES,
+  - its (tool, rule_id) is not in STATIC_FLAG_EXCLUDED_RULES,
+  - and, in a variant without author mapping, its cwe_source is not 'author_mapping'.
+An eligible finding QUALIFIES under a setting when its tool is part of the setting and
+  - it meets the tool's threshold on the native scale, or
+  - the setting has min_agreeing_tools and at least that many distinct tools of the
+    setting have eligible findings with the same program and CWE within
+    config.STATIC_AGREEMENT_LINE_WINDOW lines of it.
+A program is flagged when it has at least one qualifying finding.
+
+Variants: every setting in STATIC_FLAG_SETTINGS, with author-mapped findings included
+(variant name = setting) and left out (variant name = setting + "_without_author_mapping").
 """
-import sys
-
 import config
 
-
-def require_flag_config(allowlist=None, min_severity=None):
-    """Return (allowlist, min_severity), or exit if either is not configured."""
-    allowlist = config.STATIC_FLAG_CWE_ALLOWLIST if allowlist is None else allowlist
-    min_severity = config.STATIC_FLAG_MIN_SEVERITY if min_severity is None else min_severity
-    if not allowlist or min_severity is None:
-        sys.exit("ERROR: the static flag is not configured. Set STATIC_FLAG_CWE_ALLOWLIST and "
-                 "STATIC_FLAG_MIN_SEVERITY in scripts/config.py (research decision, FIX_PLAN 3.9).")
-    if min_severity not in config.SEVERITY_ORDER:
-        sys.exit(f"ERROR: STATIC_FLAG_MIN_SEVERITY={min_severity!r} is not one of {config.SEVERITY_ORDER}.")
-    return frozenset(allowlist), min_severity
+FINDING_COLS = ("program_id", "tool", "rule_id", "cwe", "cwe_source", "line_number",
+                "severity_native", "confidence_native", "security_rule", "security_severity")
 
 
-def finding_counts(tool, rule_id, cwe, severity, allowlist, min_severity):
-    """True when one finding counts toward the static flag."""
-    if tool in config.STATIC_CANDIDATE_TOOLS:
+def variants():
+    """[(variant_name, setting, author_mapping_included), ...] in a fixed order."""
+    out = []
+    for setting in config.STATIC_FLAG_SETTINGS:
+        out.append((setting, setting, True))
+        out.append((f"{setting}_without_author_mapping", setting, False))
+    return out
+
+
+def eligible(f, include_author_mapping=True):
+    if f["tool"] in config.STATIC_CANDIDATE_TOOLS or f["security_rule"] != 1:
         return False
-    if (tool, rule_id) in config.STATIC_FLAG_EXCLUDED_RULES:
+    if not f["cwe"] or f["cwe"] == config.UNMAPPED_CWE or f["cwe"] in config.STATIC_FLAG_EXCLUDED_CWES:
         return False
-    if cwe not in allowlist:
+    if (f["tool"], f["rule_id"]) in config.STATIC_FLAG_EXCLUDED_RULES:
         return False
-    if severity not in config.SEVERITY_ORDER:
+    if not include_author_mapping and f["cwe_source"] == "author_mapping":
         return False
-    return config.SEVERITY_ORDER.index(severity) >= config.SEVERITY_ORDER.index(min_severity)
+    return True
 
 
-def flagged_programs(conn, allowlist=None, min_severity=None):
-    """Set of program_ids of the analysis set with at least one counting finding."""
-    allowlist, min_severity = require_flag_config(allowlist, min_severity)
+def meets_threshold(f, spec):
+    """True when finding f meets one tool's threshold spec (native scale)."""
+    if spec.get("any"):
+        return True
+    if "severity_native" in spec and f["severity_native"] not in spec["severity_native"]:
+        return False
+    if "confidence_native" in spec and f["confidence_native"] not in spec["confidence_native"]:
+        return False
+    if "min_level" in spec:
+        try:
+            if int(f["severity_native"]) < spec["min_level"]:
+                return False
+        except (TypeError, ValueError):
+            return False
+    if "min_security_severity" in spec:
+        if f["security_severity"] is None or f["security_severity"] < spec["min_security_severity"]:
+            return False
+    return True
+
+
+def qualifying(findings, setting, include_author_mapping=True):
+    """The findings (dicts with FINDING_COLS) that qualify under `setting`."""
+    cfg = config.STATIC_FLAG_SETTINGS[setting]
+    tools = cfg["tools"]
+    pool = [f for f in findings if eligible(f, include_author_mapping) and f["tool"] in tools]
+    need = cfg.get("min_agreeing_tools")
+    groups = {}
+    if need:
+        for f in pool:
+            groups.setdefault((f["program_id"], f["cwe"]), []).append(f)
+    window = config.STATIC_AGREEMENT_LINE_WINDOW
+    out = []
+    for f in pool:
+        if meets_threshold(f, tools[f["tool"]]):
+            out.append(f)
+            continue
+        if need and f["line_number"] is not None:
+            agreeing = {g["tool"] for g in groups[(f["program_id"], f["cwe"])]
+                        if g["line_number"] is not None and abs(g["line_number"] - f["line_number"]) <= window}
+            if len(agreeing) >= need:
+                out.append(f)
+    return out
+
+
+def load_findings(conn):
+    """Findings of the stored run for programs of the analysis set, as dicts."""
     rows = conn.execute(
-        f"SELECT s.program_id, s.tool, s.rule_id, s.cwe, s.severity FROM static_results s "
+        "SELECT " + ", ".join(f"s.{c}" for c in FINDING_COLS) + " FROM static_results s "
         f"JOIN {config.ANALYSIS_SET} a ON a.program_id = s.program_id").fetchall()
-    return {pid for pid, tool, rule, cwe, sev in rows
-            if finding_counts(tool, rule, cwe, sev, allowlist, min_severity)}
+    return [dict(zip(FINDING_COLS, r)) for r in rows]
+
+
+def program_counts(qualified):
+    """{program_id: (qualifying_findings, distinct_tools)} for flagged programs."""
+    out = {}
+    for f in qualified:
+        n, tools = out.get(f["program_id"], (0, set()))
+        out[f["program_id"]] = (n + 1, tools | {f["tool"]})
+    return {p: (n, len(t)) for p, (n, t) in out.items()}
+
+
+def flagged_programs(conn, setting=None, include_author_mapping=True):
+    """Set of flagged program_ids of the analysis set (default: the main setting)."""
+    setting = setting or config.STATIC_FLAG_MAIN_SETTING
+    return set(program_counts(qualifying(load_findings(conn), setting, include_author_mapping)))
 
 
 def static_ran(conn):
@@ -63,3 +125,25 @@ def static_ran(conn):
         required = len(config.STATIC_TOOLS.get(lang, ()))
         out[pid] = bool(required) and n == required and n_ok == required
     return out
+
+
+def store_flags(conn, run_id):
+    """Replace static_program_flags with one row per analysis-set program per variant.
+
+    Runs on the caller's connection (inside its transaction). Returns
+    {variant: number of flagged programs}.
+    """
+    findings = load_findings(conn)
+    complete = static_ran(conn)
+    programs = [r[0] for r in conn.execute(f"SELECT program_id FROM {config.ANALYSIS_SET} ORDER BY program_id")]
+    conn.execute("DELETE FROM static_program_flags")
+    totals = {}
+    for name, setting, inc in variants():
+        counts = program_counts(qualifying(findings, setting, inc))
+        totals[name] = len(counts)
+        conn.executemany(
+            "INSERT INTO static_program_flags (run_id, program_id, setting, author_mapping_included, "
+            "static_complete, flagged, qualifying_findings, distinct_tools) VALUES (?,?,?,?,?,?,?,?)",
+            [(run_id, pid, setting, int(inc), int(complete.get(pid, False)), int(pid in counts),
+              counts.get(pid, (0, 0))[0], counts.get(pid, (0, 0))[1]) for pid in programs])
+    return totals

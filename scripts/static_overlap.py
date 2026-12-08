@@ -2,12 +2,13 @@
 static_overlap.py
 -------------------------------------------
 Analyzes multi-engine static analysis tool overlap and generates Figure 4:
-1. Cross-tabulates findings of the static tools (run_static.py) over the analysis set;
-   candidate-only tools (TaintTracker) are left out.
+1. Cross-tabulates the qualifying static findings (static_flag.py) over the analysis
+   set, once per flag variant (main, strict, loose, each with and without
+   author-mapped findings).
 2. Identifies unique vs agreed static findings across engines.
-3. Renders publication Figure 4:
-   - results/static_tool_overlap.png
-   - results/static_tool_overlap.pdf
+3. Renders Figure 4 per variant:
+   - results/static_tool_overlap_<variant>.png
+   - results/static_tool_overlap_<variant>.pdf
 """
 
 import os
@@ -15,41 +16,28 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import seaborn as sns
-from config import RESULTS_DIR, CORPUS_DB, STATIC_CANDIDATE_TOOLS, connect
+from config import RESULTS_DIR, CORPUS_DB, connect
+import static_flag
 
 DB_PATH = CORPUS_DB
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
-def generate_static_tool_overlap_figure():
+def generate_static_tool_overlap_figure(variant, setting, include_author_mapping):
     print("=" * 70)
-    print("GENERATING FIGURE 4 (STATIC TOOL OVERLAP)")
+    print(f"GENERATING FIGURE 4 (STATIC TOOL OVERLAP), variant {variant}")
     print("=" * 70)
-    
-    conn = connect()
-    cur = conn.cursor()
-    
-    # Query tool finding counts
-    cand = tuple(STATIC_CANDIDATE_TOOLS)
-    ph = ",".join("?" * len(cand))
-    cur.execute(f"""
-    SELECT s.tool, COUNT(DISTINCT s.program_id) as program_count, COUNT(*) as total_findings
-    FROM static_results s JOIN analysis_set a ON a.program_id = s.program_id
-    WHERE s.tool NOT IN ({ph})
-    GROUP BY s.tool
-    ORDER BY total_findings DESC
-    """, cand)
-    rows = cur.fetchall()
-    
-    # Query multi-tool agreement counts
-    cur.execute(f"""
-    SELECT s.program_id, COUNT(DISTINCT s.tool) as tool_count
-    FROM static_results s JOIN analysis_set a ON a.program_id = s.program_id
-    WHERE s.tool NOT IN ({ph})
-    GROUP BY s.program_id
-    """, cand)
-    prog_tool_counts = cur.fetchall()
+
+    conn = connect(read_only=True)
+    q = static_flag.qualifying(static_flag.load_findings(conn), setting, include_author_mapping)
     conn.close()
-    
+    per_tool = {}
+    for f in q:
+        progs, n = per_tool.get(f["tool"], (set(), 0))
+        per_tool[f["tool"]] = (progs | {f["program_id"]}, n + 1)
+    rows = sorted(((t, len(p), n) for t, (p, n) in per_tool.items()), key=lambda r: -r[2])
+    prog_tool_counts = sorted(static_flag.program_counts(q).items())
+    prog_tool_counts = [(pid, tools) for pid, (_, tools) in prog_tool_counts]
+
     agreement_dist = {}
     for pid, tc in prog_tool_counts:
         agreement_dist[f"{tc} Tool{'s' if tc > 1 else ''}"] = agreement_dist.get(f"{tc} Tool{'s' if tc > 1 else ''}", 0) + 1
@@ -67,9 +55,7 @@ def generate_static_tool_overlap_figure():
     ax1.set_title("A: Programs Flagged by Static Engine", fontsize=12, fontweight='bold', pad=12)
     ax1.set_ylabel("Unique Programs Flagged", fontsize=11, fontweight='bold')
     ax1.tick_params(axis='x', rotation=30)
-    for b in bars1:
-        h = b.get_height()
-        ax1.text(b.get_x() + b.get_width()/2., h + 15, f"{int(h):,}", ha='center', va='bottom', fontsize=9, fontweight='bold')
+    ax1.bar_label(bars1, labels=[f"{int(b.get_height()):,}" for b in bars1], padding=3, fontsize=9, fontweight='bold')
 
     # Panel B: Inter-Engine Agreement Distribution
     labels = list(agreement_dist.keys())
@@ -79,15 +65,13 @@ def generate_static_tool_overlap_figure():
     ax2.set_title("B: Static Inter-Tool Program Agreement", fontsize=12, fontweight='bold', pad=12)
     ax2.set_ylabel("Number of Programs", fontsize=11, fontweight='bold')
     ax2.set_xlabel("Engine Concurrence", fontsize=11, fontweight='bold')
-    for b in bars2:
-        h = b.get_height()
-        ax2.text(b.get_x() + b.get_width()/2., h + 15, f"{int(h):,}", ha='center', va='bottom', fontsize=9, fontweight='bold')
+    ax2.bar_label(bars2, labels=[f"{int(b.get_height()):,}" for b in bars2], padding=3, fontsize=9, fontweight='bold')
 
-    plt.suptitle("Figure 4: Multi-Tool Static Analysis Volume & Inter-Tool Overlap", fontsize=14, fontweight='bold', y=1.02)
+    plt.suptitle(f"Figure 4: Static Tool Volume & Inter-Tool Overlap (qualifying findings, {variant})", fontsize=14, fontweight='bold', y=1.02)
     plt.tight_layout()
     
-    png_path = os.path.join(RESULTS_DIR, "static_tool_overlap.png")
-    pdf_path = os.path.join(RESULTS_DIR, "static_tool_overlap.pdf")
+    png_path = os.path.join(RESULTS_DIR, f"static_tool_overlap_{variant}.png")
+    pdf_path = os.path.join(RESULTS_DIR, f"static_tool_overlap_{variant}.pdf")
     plt.savefig(png_path, dpi=300, bbox_inches='tight')
     plt.savefig(pdf_path, dpi=300, bbox_inches='tight')
     plt.close()
@@ -97,4 +81,5 @@ def generate_static_tool_overlap_figure():
     print("=" * 70)
 
 if __name__ == "__main__":
-    generate_static_tool_overlap_figure()
+    for name, setting, inc in static_flag.variants():
+        generate_static_tool_overlap_figure(name, setting, inc)

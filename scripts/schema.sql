@@ -39,9 +39,12 @@ CREATE TABLE IF NOT EXISTS filtered_files (
 -- cwe comes from the tool's metadata (Bandit: bandit_cwe_corrections.json first);
 -- 'UNMAPPED' when the tool gives none. tool_count = distinct tools reporting the same
 -- program and CWE within config.STATIC_AGREEMENT_LINE_WINDOW lines (NULL for UNMAPPED
--- CWEs and candidate tools). Columns fp_risk_level, flawfinder_flagged and
--- static_flagged are no longer written (left NULL); the flag is computed by
--- static_flag.py from config.
+-- CWEs and candidate tools). cwe_source: 'tool' (tool metadata, Bandit after
+-- bandit_cwe_corrections.json) or 'author_mapping' (eslint_cwe_map.json); NULL when
+-- UNMAPPED. security_rule: 1 when the rule is a security rule of its tool (see
+-- config.py, static flag). security_severity: CodeQL rule security-severity.
+-- Columns fp_risk_level, flawfinder_flagged and static_flagged are no longer written
+-- (left NULL); flags are in static_program_flags.
 CREATE TABLE IF NOT EXISTS static_results (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     program_id TEXT REFERENCES filtered_files(program_id),
@@ -60,7 +63,24 @@ CREATE TABLE IF NOT EXISTS static_results (
     run_id TEXT,
     severity_native TEXT,
     confidence_native TEXT,
-    cwe_native TEXT
+    cwe_native TEXT,
+    cwe_source TEXT,
+    security_rule INTEGER,
+    security_severity REAL
+);
+
+-- Static flag per program per run, under each setting of config.STATIC_FLAG_SETTINGS,
+-- with and without author-mapped findings (static_flag.py). static_complete = 1 when
+-- every required static tool ran with status OK on the program.
+CREATE TABLE IF NOT EXISTS static_program_flags (
+    run_id TEXT NOT NULL,
+    program_id TEXT NOT NULL REFERENCES filtered_files(program_id),
+    setting TEXT NOT NULL,
+    author_mapping_included INTEGER NOT NULL,
+    static_complete INTEGER NOT NULL,
+    flagged INTEGER NOT NULL,
+    qualifying_findings INTEGER NOT NULL,
+    distinct_tools INTEGER NOT NULL
 );
 
 -- One row per program per tool per run: did the tool run on it?
@@ -181,3 +201,4 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_dynamic_results_program ON dynamic_results(
 CREATE UNIQUE INDEX IF NOT EXISTS ux_rater_decisions_file_rater ON rater_decisions(file_id, rater_id) WHERE superseded IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_overconfidence_proxy_program ON overconfidence_proxy(program_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_static_tool_runs ON static_tool_runs(run_id, program_id, tool);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_static_program_flags ON static_program_flags(run_id, program_id, setting, author_mapping_included);

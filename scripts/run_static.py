@@ -24,10 +24,15 @@ Steps
        ERROR    the tool failed or reported an error for this program (message kept)
        TIMEOUT  the tool exceeded its time limit (config.STATIC_*_TIMEOUT_SECONDS)
   6. One transaction replaces static_results and static_tool_runs with this run.
-     CWE: from the tool's own metadata (Bandit: bandit_cwe_corrections.json first);
-     UNMAPPED when the tool gives none. Severity: native value plus the mapping in
-     config.SEVERITY_MAP. tool_count: distinct tools reporting the same program and
-     CWE within config.STATIC_AGREEMENT_LINE_WINDOW lines.
+     CWE: from the tool's own metadata (Bandit: bandit_cwe_corrections.json first),
+     cwe_source 'tool'; for ESLint from the author mapping eslint_cwe_map.json,
+     cwe_source 'author_mapping'; UNMAPPED otherwise. Severity: native value plus the
+     mapping in config.SEVERITY_MAP; CodeQL security-severity and "security" tag kept.
+     tool_count: distinct tools reporting the same program and CWE within
+     config.STATIC_AGREEMENT_LINE_WINDOW lines. In the same transaction
+     static_program_flags gets the static flag of every program under every setting
+     of config.STATIC_FLAG_SETTINGS, with and without author-mapped findings
+     (static_flag.py).
   7. results/static/<run_id>/manifest.json records tool versions, configuration,
      program count and status counts.
 
@@ -36,6 +41,7 @@ failed as a whole (its programs are stored as ERROR/TIMEOUT); 2 on preflight err
 """
 import argparse
 import csv
+import functools
 import hashlib
 import io
 import json
@@ -49,6 +55,7 @@ from datetime import datetime, timezone
 
 import config
 from cwe_util import cwe_from_text, program_id_from_path, sarif_rule_cwes, semgrep_cwe
+import static_flag
 import taint_tracker
 
 EXT = {"C": ".c", "Python": ".py", "JavaScript": ".js"}
@@ -69,15 +76,26 @@ def map_severity(tool, native):
 
 
 def finding(pid, tool, path, line, rule_id, cwe, severity_native, message,
-            cwe_native=None, cwe_corrected=0, confidence_native=None, severity=None):
+            cwe_native=None, cwe_corrected=0, confidence_native=None, severity=None,
+            security_rule=None, security_severity=None, cwe_source="tool"):
+    cwe = cwe or config.UNMAPPED_CWE
     return {
         "program_id": pid, "tool": tool, "file_path": os.path.basename(path or ""),
-        "line_number": line, "rule_id": rule_id, "cwe": cwe or config.UNMAPPED_CWE,
+        "line_number": line, "rule_id": rule_id, "cwe": cwe,
         "cwe_native": cwe_native, "cwe_corrected": cwe_corrected,
+        "cwe_source": None if cwe == config.UNMAPPED_CWE else cwe_source,
+        "security_rule": security_rule, "security_severity": security_severity,
         "severity_native": None if severity_native is None else str(severity_native),
         "severity": severity if severity is not None else map_severity(tool, severity_native),
         "confidence_native": confidence_native, "message": message,
     }
+
+
+@functools.lru_cache(maxsize=None)
+def load_eslint_cwe_map(path=None):
+    """{eslint rule id: CWE} from the author mapping (config.ESLINT_CWE_MAP_FILE)."""
+    with open(path or config.ESLINT_CWE_MAP_FILE, encoding="utf-8") as f:
+        return dict(json.load(f)["rules"])
 
 
 def load_bandit_corrections(path=CORRECTIONS_FILE):
@@ -119,7 +137,8 @@ def parse_bandit(text, pid, corrections):
         out.append(finding(pid, "Bandit", r.get("filename"), r.get("line_number"), rule, cwe,
                            r.get("issue_severity"), r.get("issue_text"), cwe_native=cwe_native,
                            cwe_corrected=int(cwe_native is not None and cwe != cwe_native),
-                           confidence_native=r.get("issue_confidence")))
+                           confidence_native=r.get("issue_confidence"),
+                           security_rule=int(bool(rule) and rule.startswith("B"))))
     errors = data.get("errors") or []
     if errors:
         return "ERROR", out, "; ".join(str(e.get("reason", e)) for e in errors)[:2000]
@@ -138,15 +157,18 @@ def parse_flawfinder(text, pid):
             return "ERROR", [], "Flawfinder CSV lacks Line/Level columns"
         cwe = cwe_from_text(r.get("CWEs"))
         out.append(finding(pid, "Flawfinder", r.get("File"), int(r["Line"]) if r["Line"].isdigit() else None,
-                           r.get("Name"), cwe, r.get("Level"), r.get("Warning"), cwe_native=cwe))
+                           r.get("Name"), cwe, r.get("Level"), r.get("Warning"), cwe_native=cwe,
+                           security_rule=1))
     return "OK", out, None
 
 
-def parse_eslint(text, pid):
+def parse_eslint(text, pid, cwe_map=None):
     """ESLint --format json -> (status, findings, error_text).
 
-    eslint-plugin-security has no CWE metadata, so ESLint findings are UNMAPPED.
+    eslint-plugin-security publishes no CWEs: the CWE comes from the author mapping
+    eslint_cwe_map.json (cwe_source 'author_mapping'); unlisted rules are UNMAPPED.
     """
+    cwe_map = load_eslint_cwe_map() if cwe_map is None else cwe_map
     try:
         data = json.loads(text)
     except ValueError as e:
@@ -157,8 +179,10 @@ def parse_eslint(text, pid):
             if m.get("fatal") or not m.get("ruleId"):
                 fatal.append(f"line {m.get('line')}: {m.get('message')}")
                 continue
-            out.append(finding(pid, "ESLint", fr.get("filePath"), m.get("line"), m["ruleId"], None,
-                               m.get("severity"), m.get("message")))
+            out.append(finding(pid, "ESLint", fr.get("filePath"), m.get("line"), m["ruleId"],
+                               cwe_map.get(m["ruleId"]), m.get("severity"), m.get("message"),
+                               security_rule=int(m["ruleId"].startswith("security/")),
+                               cwe_source="author_mapping"))
     if fatal:
         return "ERROR", out, "; ".join(fatal)[:2000]
     return "OK", out, None
@@ -178,7 +202,9 @@ def parse_semgrep(data, pids):
         found[pid].append(finding(pid, "Semgrep", r.get("path"), r.get("start", {}).get("line"),
                                   r.get("check_id"), cwe, extra.get("severity"), extra.get("message"),
                                   cwe_native=None if cwe == config.UNMAPPED_CWE else cwe,
-                                  confidence_native=extra.get("metadata", {}).get("confidence")))
+                                  confidence_native=extra.get("metadata", {}).get("confidence"),
+                                  # only security rule sets are run (config.SEMGREP_CONFIGS)
+                                  security_rule=1))
     for e in data.get("errors", []):
         pid = program_id_from_path(os.path.basename(e.get("path", "") or ""))
         if pid not in found or e.get("level") != "error":
@@ -206,6 +232,12 @@ def parse_sarif(data, pids, tool="CodeQL"):
             # SARIF 2.1.0 §3.27.10: level defaults to the rule's configured level, else "warning".
             level = res.get("level") or rule.get("defaultConfiguration", {}).get("level") or "warning"
             cwe = rule_cwes.get(rid)
+            props = rule.get("properties", {})
+            sec_rule = int("security" in props.get("tags", []))
+            try:
+                sec_sev = float(props["security-severity"]) if "security-severity" in props else None
+            except (TypeError, ValueError):
+                sec_sev = None
             for loc in res.get("locations", [])[:1]:
                 phys = loc.get("physicalLocation", {})
                 uri = phys.get("artifactLocation", {}).get("uri", "")
@@ -214,7 +246,8 @@ def parse_sarif(data, pids, tool="CodeQL"):
                     print(f"  SKIPPED {tool} finding: path {uri!r} is not a program of this run")
                     continue
                 found[pid].append(finding(pid, tool, uri, phys.get("region", {}).get("startLine"), rid, cwe,
-                                          level, res.get("message", {}).get("text"), cwe_native=cwe))
+                                          level, res.get("message", {}).get("text"), cwe_native=cwe,
+                                          security_rule=sec_rule, security_severity=sec_sev))
         for inv in run.get("invocations", []):
             for n in inv.get("toolExecutionNotifications", []):
                 if n.get("level") != "error":
@@ -330,7 +363,7 @@ def run_per_file(tool, tools, pid, src, raw_dir, corrections):
             json.dump({"status": status, "error": err, "candidate_flows": flows}, f, indent=2)
         found = [finding(pid, tool, src, fl["line"], f"taint-candidate:{fl['sink']}", fl["cwe"],
                          "CANDIDATE", f"candidate flow into {fl['sink']}({fl['argument']})",
-                         cwe_native=fl["cwe"]) for fl in flows]
+                         cwe_native=fl["cwe"], security_rule=0) for fl in flows]
         return {"status": status, "findings": found, "error": err, "raw_path": raw}
 
     path = tools[tool]["path"]
@@ -430,9 +463,11 @@ def ingest(db_path, run_id, programs, records, tools):
     findings = agreement_counts([f for r in records.values() for f in r["findings"]])
     conn = config.connect(db_path)
     have = {r[1] for r in conn.execute("PRAGMA table_info(static_results)")}
-    if not {"run_id", "severity_native"} <= have or not conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='static_tool_runs'").fetchone():
-        sys.exit("ERROR: static_results.run_id or static_tool_runs missing. Run scripts/migrate.py first.")
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if not {"run_id", "severity_native", "cwe_source", "security_rule", "security_severity"} <= have \
+            or not {"static_tool_runs", "static_program_flags"} <= tables:
+        sys.exit("ERROR: static tables/columns missing (static_results.cwe_source, static_tool_runs, "
+                 "static_program_flags ...). Run scripts/migrate.py first.")
     lang = {pid: l for pid, l, _ in programs}
     conn.isolation_level = None
     conn.execute("BEGIN IMMEDIATE")
@@ -441,25 +476,27 @@ def ingest(db_path, run_id, programs, records, tools):
         conn.execute("DELETE FROM static_tool_runs")
         conn.executemany(
             "INSERT INTO static_results (run_id, program_id, file_path, tool, line_number, rule_id, cwe, "
-            "cwe_native, cwe_corrected, severity_native, severity, confidence_native, message, tool_count, "
-            "fp_risk_level, flawfinder_flagged, static_flagged) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)",
+            "cwe_native, cwe_corrected, cwe_source, security_rule, security_severity, severity_native, "
+            "severity, confidence_native, message, tool_count, fp_risk_level, flawfinder_flagged, static_flagged) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)",
             [(run_id, f["program_id"], f["file_path"], f["tool"], f["line_number"], f["rule_id"], f["cwe"],
-              f["cwe_native"], f["cwe_corrected"], f["severity_native"], f["severity"],
-              f["confidence_native"], f["message"], f["tool_count"]) for f in findings])
+              f["cwe_native"], f["cwe_corrected"], f["cwe_source"], f["security_rule"], f["security_severity"],
+              f["severity_native"], f["severity"], f["confidence_native"], f["message"], f["tool_count"])
+             for f in findings])
         conn.executemany(
             "INSERT INTO static_tool_runs (run_id, program_id, language, tool, tool_version, status, "
             "finding_count, error_text, raw_path) VALUES (?,?,?,?,?,?,?,?,?)",
             [(run_id, pid, lang[pid], tool, tools[tool]["version"], r["status"], len(r["findings"]),
               r["error"], os.path.relpath(r["raw_path"], config.RESULTS_DIR))
              for (pid, tool), r in sorted(records.items())])
+        flag_totals = static_flag.store_flags(conn, run_id)
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")
         raise
     finally:
         conn.close()
-    return len(findings)
+    return len(findings), flag_totals
 
 
 # ---------------------------------------------------------------------------
@@ -544,7 +581,7 @@ def main(argv=None):
                 for pid, r in res.items():
                     records[(pid, tool)] = r
 
-    n = ingest(a.db, run_id, programs, records, tools)
+    n, flag_totals = ingest(a.db, run_id, programs, records, tools)
 
     status_counts = {}
     for (pid, tool), r in records.items():
@@ -557,18 +594,24 @@ def main(argv=None):
         "programs_per_language": {l: sum(1 for p in programs if p[1] == l) for l in languages},
         "tools": tools, "status_counts": status_counts, "batch_runs_ok": batch_ok,
         "findings_stored": n,
+        "flagged_programs_per_variant": flag_totals,
         "config": {
             "STATIC_TOOLS": config.STATIC_TOOLS, "SEMGREP_CONFIGS": config.SEMGREP_CONFIGS,
             "CODEQL_SUITES": config.CODEQL_SUITES, "SEVERITY_MAP": config.SEVERITY_MAP,
             "STATIC_AGREEMENT_LINE_WINDOW": config.STATIC_AGREEMENT_LINE_WINDOW,
             "STATIC_FILE_TIMEOUT_SECONDS": config.STATIC_FILE_TIMEOUT_SECONDS,
             "STATIC_BATCH_TIMEOUT_SECONDS": config.STATIC_BATCH_TIMEOUT_SECONDS,
+            "STATIC_FLAG_SETTINGS": config.STATIC_FLAG_SETTINGS,
+            "STATIC_FLAG_EXCLUDED_CWES": sorted(config.STATIC_FLAG_EXCLUDED_CWES),
+            "STATIC_FLAG_EXCLUDED_RULES": sorted(config.STATIC_FLAG_EXCLUDED_RULES),
+            "ESLINT_CWE_MAP": load_eslint_cwe_map(),
         },
     }
     with open(os.path.join(run_dir, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2, default=list)
 
     print(f"Stored {n} findings for run {run_id}.")
+    print("Flagged programs: " + ", ".join(f"{k}={v}" for k, v in flag_totals.items()))
     for tool, c in sorted(status_counts.items()):
         print(f"  {tool:<12} " + ", ".join(f"{k}={v}" for k, v in sorted(c.items())))
     print(f"Manifest: {os.path.join(run_dir, 'manifest.json')}")

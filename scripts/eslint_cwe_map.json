@@ -1,0 +1,17 @@
+{
+  "_note": "Author mapping (FIX_PLAN 3.9 decision) from eslint-plugin-security rules to CWE. The plugin publishes no CWEs; findings mapped here are stored with cwe_source = 'author_mapping'. Any rule not listed stays UNMAPPED.",
+  "rules": {
+    "security/detect-eval-with-expression": "CWE-95",
+    "security/detect-child-process": "CWE-78",
+    "security/detect-non-literal-fs-filename": "CWE-22",
+    "security/detect-non-literal-require": "CWE-829",
+    "security/detect-non-literal-regexp": "CWE-1333",
+    "security/detect-unsafe-regex": "CWE-1333",
+    "security/detect-pseudoRandomBytes": "CWE-338",
+    "security/detect-possible-timing-attacks": "CWE-208",
+    "security/detect-buffer-noassert": "CWE-129",
+    "security/detect-new-buffer": "CWE-908",
+    "security/detect-no-csrf-before-method-override": "CWE-352",
+    "security/detect-disable-mustache-escape": "CWE-79"
+  }
+}

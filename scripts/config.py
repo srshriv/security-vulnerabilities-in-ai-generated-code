@@ -131,17 +131,69 @@ SEVERITY_ORDER = ("LOW", "MEDIUM", "HIGH")
 # the static flag and out of tool agreement.
 STATIC_CANDIDATE_TOOLS = ("TaintTracker",)
 
-# Rules that are not findings: Bandit B101 (assert used) and the import-only rules
-# B403-B413 (they report that a module is imported, not that it is misused).
-STATIC_FLAG_EXCLUDED_RULES = frozenset(
-    [("Bandit", "B101")] + [("Bandit", f"B{n}") for n in range(403, 414)])
+# ---------------------------------------------------------------------------
+# Static flag: author decision for FIX_PLAN 3.9 (applied by scripts/static_flag.py)
+# ---------------------------------------------------------------------------
+# A finding is a SECURITY FINDING under a setting when all of these hold:
+#   a) it comes from a security rule of its tool (static_results.security_rule = 1):
+#        Bandit: any B-rule; Semgrep: every rule of SEMGREP_CONFIGS (all security
+#        rule sets); CodeQL: rules tagged "security"; Flawfinder: every hit;
+#        ESLint: eslint-plugin-security rules (security/*)
+#   b) it has a CWE, from the tool's metadata (cwe_source = 'tool') or from the
+#      author mapping in eslint_cwe_map.json (cwe_source = 'author_mapping');
+#      UNMAPPED findings never count
+#   c) its CWE is not in STATIC_FLAG_EXCLUDED_CWES and its (tool, rule) is not in
+#      STATIC_FLAG_EXCLUDED_RULES (code quality, not security)
+#   d) it meets the setting's per-tool threshold on the tool's NATIVE scale
+#      (STATIC_FLAG_SETTINGS), or, where the setting allows it, at least
+#      min_agreeing_tools distinct tools report the same program and CWE within
+#      STATIC_AGREEMENT_LINE_WINDOW lines.
+# A program is statically flagged when it has at least one security finding.
+# Each setting is also computed with author-mapped findings left out.
 
-# A program is statically flagged when it has at least one finding whose CWE is in
-# STATIC_FLAG_CWE_ALLOWLIST and whose mapped severity is at least
-# STATIC_FLAG_MIN_SEVERITY. Both are research decisions left to the authors
-# (FIX_PLAN 3.9): until they are set, static_flag.py refuses to compute the flag.
-#   Example of the expected form (not a recommendation):
-#     STATIC_FLAG_CWE_ALLOWLIST = frozenset({"CWE-78", "CWE-89", "CWE-95", "CWE-120"})
-#     STATIC_FLAG_MIN_SEVERITY = "MEDIUM"
-STATIC_FLAG_CWE_ALLOWLIST = None
-STATIC_FLAG_MIN_SEVERITY = None
+STATIC_FLAG_EXCLUDED_CWES = frozenset(
+    f"CWE-{n}" for n in (398, 561, 563, 570, 571, 617, 703, 710, 1164))
+
+# B101 assert, B110 try/except/pass, B112 try/except/continue, B401-B413 import-only.
+STATIC_FLAG_EXCLUDED_RULES = frozenset(
+    [("Bandit", "B101"), ("Bandit", "B110"), ("Bandit", "B112")]
+    + [("Bandit", f"B{n}") for n in range(401, 414)]
+    + [("ESLint", "security/detect-object-injection"), ("ESLint", "security/detect-bidi-characters")])
+
+# eslint-plugin-security rule -> CWE (author mapping; the plugin publishes no CWEs).
+ESLINT_CWE_MAP_FILE = os.path.join(SCRIPTS_DIR, "eslint_cwe_map.json")
+
+# Per-tool threshold on the native scale. Keys per tool:
+#   "severity_native": allowed native severities; "confidence_native": allowed
+#   native confidences; "min_level": Flawfinder risk level >= n;
+#   "min_security_severity": CodeQL security-severity >= x (missing value fails);
+#   "any": every security finding of the tool counts.
+# A tool absent from a setting's "tools" never counts under that setting.
+STATIC_FLAG_SETTINGS = {
+    "main": {
+        "tools": {
+            "Bandit": {"severity_native": ("MEDIUM", "HIGH"), "confidence_native": ("MEDIUM", "HIGH")},
+            "Semgrep": {"severity_native": ("WARNING", "ERROR", "MEDIUM", "HIGH", "CRITICAL")},
+            "CodeQL": {"min_security_severity": 4.0},
+            "Flawfinder": {"min_level": 3},
+            "ESLint": {"any": True},
+        },
+        "min_agreeing_tools": None,
+    },
+    "strict": {
+        "tools": {
+            # Bandit HIGH severity; the main confidence condition still applies.
+            "Bandit": {"severity_native": ("HIGH",), "confidence_native": ("MEDIUM", "HIGH")},
+            "Semgrep": {"severity_native": ("ERROR", "HIGH", "CRITICAL")},
+            "CodeQL": {"min_security_severity": 7.0},
+            "Flawfinder": {"min_level": 4},
+            # ESLint excluded, also from agreement.
+        },
+        "min_agreeing_tools": 2,
+    },
+    "loose": {
+        "tools": {t: {"any": True} for t in ("Bandit", "Semgrep", "CodeQL", "Flawfinder", "ESLint")},
+        "min_agreeing_tools": None,
+    },
+}
+STATIC_FLAG_MAIN_SETTING = "main"

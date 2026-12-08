@@ -35,9 +35,9 @@ EXPECTED_OUTPUTS = [
     
     # Publication Figures
     ('pillar_agreement_upset.png', 'Figure 1: Three-Pillar Agreement Overlap'),
-    ('cwe_heatmap.png', 'Figure 2: Top CWE Frequency by Model Heatmap'),
+    ('cwe_heatmap_main.png', 'Figure 2: Top CWE Frequency by Model Heatmap (main setting)'),
     ('coverage_violin.png', 'Figure 3: Edge Coverage Violin Distribution'),
-    ('static_tool_overlap.png', 'Figure 4: Multi-Tool Static Overlap Plot')
+    ('static_tool_overlap_main.png', 'Figure 4: Multi-Tool Static Overlap Plot (main setting)')
 ]
 
 def run_qa():

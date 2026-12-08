@@ -4,8 +4,8 @@ build_pillar_matrix.py
 Reconstructs the Three-Pillar Matrix (Static, Formal, Dynamic) across all analyzed programs:
 1. Performs three-way LEFT JOIN:
    - analysis_set (view built by build_analysis_set.py)
-   - static_results, through static_flag.flagged_programs (configured CWE allowlist
-     and minimum severity)
+   - static_results, through static_flag.flagged_programs (main setting of
+     config.STATIC_FLAG_SETTINGS)
    - formal_results (CBMC SAT, KLEE)
    - dynamic_results (AFL crash, scripted Python execution)
 2. Classifies each program into one of 8 mutually exclusive cells:
@@ -38,8 +38,8 @@ def build_matrix():
     conn = connect()
     cur = conn.cursor()
     
-    # Statically flagged = a finding with an allowlisted CWE at or above the minimum
-    # severity (static_flag.py; exits if the flag is not configured).
+    # Statically flagged = at least one security finding under the main setting
+    # (static_flag.py, config.STATIC_FLAG_SETTINGS).
     flagged = static_flag.flagged_programs(conn)
 
     cur.execute("DELETE FROM pillar_matrix")

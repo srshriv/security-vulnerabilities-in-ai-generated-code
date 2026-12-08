@@ -1,18 +1,24 @@
 """
 static_summary.py - summary of the stored static run (read-only).
 
-Over the analysis_set view only:
-  - status per tool (OK / ERROR / TIMEOUT) from static_tool_runs
-  - findings per tool, per CWE (UNMAPPED kept out of CWE tables), per mapped severity
-  - findings per 100 LOC by attributed_tool x language, where LOC = non-blank lines
-    of the analysed source (analysis_set.file_content) and only programs on which
-    every required static tool ran with status OK are counted
-  - tool agreement: distribution of tool_count
-  - statically flagged programs (static_flag.py), or "NOT CONFIGURED" while the
-    flag allowlist / minimum severity are unset in config.py
-Candidate-only tools (TaintTracker) are reported separately and never counted as findings.
+Over the analysis_set view only. Every number is reported under each variant of the
+static flag (static_flag.variants(): main, strict, loose, each with and without
+author-mapped findings); the unfiltered tool output is reported once, separately.
 
-Outputs: results/static_summary.json, results/static_density.csv
+Per variant:
+  - programs flagged (all, and among programs on which every required static tool
+    ran OK), flagged share of those programs
+  - qualifying findings: total, per tool, per CWE, per cwe_source
+  - distinct tools per flagged program
+  - per attributed_tool x language: programs, LOC, qualifying findings per 100 LOC,
+    flagged programs and share. LOC = non-blank lines of the analysed source; only
+    programs on which every required static tool ran OK are counted.
+The flags stored by run_static.py (static_program_flags: flagged programs, their
+qualifying findings and distinct tools) must match those recomputed from the current
+config, otherwise the summary stops: rerun run_static.py.
+
+Outputs: results/static_summary.json, results/static_density.csv (one row per
+variant x attributed_tool x language).
 """
 import csv
 import json
@@ -27,8 +33,15 @@ def loc(text):
     return sum(1 for line in (text or "").splitlines() if line.strip())
 
 
-def per_100(n, lines):
-    return None if not lines else 100.0 * n / lines
+def pct(n, d):
+    return None if not d else 100.0 * n / d
+
+
+def tally(items):
+    out = {}
+    for k in items:
+        out[k] = out.get(k, 0) + 1
+    return dict(sorted(out.items(), key=lambda kv: (-kv[1], str(kv[0]))))
 
 
 def compute_summary(db_path=None):
@@ -39,88 +52,111 @@ def compute_summary(db_path=None):
     if len(run_ids) > 1:
         sys.exit(f"ERROR: static_tool_runs holds several runs {run_ids}; expected one.")
     run_id = run_ids[0]
-    cand = tuple(config.STATIC_CANDIDATE_TOOLS)
-    ph = ",".join("?" * len(cand))
 
     programs = conn.execute(f"SELECT program_id, language, attributed_tool, file_content "
-                            f"FROM {config.ANALYSIS_SET}").fetchall()
+                            f"FROM {config.ANALYSIS_SET} ORDER BY program_id").fetchall()
     complete = static_flag.static_ran(conn)
-    findings = conn.execute(
-        f"SELECT s.program_id, s.tool, s.rule_id, s.cwe, s.severity, s.tool_count FROM static_results s "
-        f"JOIN {config.ANALYSIS_SET} a ON a.program_id = s.program_id "
-        f"WHERE s.tool NOT IN ({ph})", cand).fetchall()
-    candidates = conn.execute(
-        f"SELECT COUNT(*), COUNT(DISTINCT s.program_id) FROM static_results s "
-        f"JOIN {config.ANALYSIS_SET} a ON a.program_id = s.program_id WHERE s.tool IN ({ph})", cand).fetchone()
+    n_complete = sum(1 for p in programs if complete.get(p[0]))
+    lines = {pid: loc(content) for pid, _, _, content in programs}
+    findings = static_flag.load_findings(conn)
+
+    stored = {}
+    for pid, setting, inc, flagged, nq, nt in conn.execute(
+            "SELECT program_id, setting, author_mapping_included, flagged, qualifying_findings, distinct_tools "
+            "FROM static_program_flags WHERE run_id = ?", (run_id,)):
+        if flagged:
+            stored.setdefault((setting, bool(inc)), {})[pid] = (nq, nt)
 
     status = {}
     for tool, st, n in conn.execute(
             f"SELECT t.tool, t.status, COUNT(*) FROM static_tool_runs t "
             f"JOIN {config.ANALYSIS_SET} a ON a.program_id = t.program_id GROUP BY t.tool, t.status"):
         status.setdefault(tool, {})[st] = n
+    conn.close()
 
-    def count(key):
-        out = {}
-        for f in findings:
-            k = key(f)
-            out[k] = out.get(k, 0) + 1
-        return dict(sorted(out.items(), key=lambda kv: (-kv[1], str(kv[0]))))
+    real = [f for f in findings if f["tool"] not in config.STATIC_CANDIDATE_TOOLS]
+    unfiltered = {
+        "findings_total": len(real),
+        "findings_by_tool": tally(f["tool"] for f in real),
+        "findings_by_cwe": {k: v for k, v in tally(f["cwe"] for f in real).items() if k != config.UNMAPPED_CWE},
+        "findings_unmapped_cwe": sum(1 for f in real if f["cwe"] == config.UNMAPPED_CWE),
+        "findings_by_cwe_source": tally(str(f["cwe_source"]) for f in real),
+        "programs_with_any_finding": len({f["program_id"] for f in real}),
+        "candidates": {"tools": list(config.STATIC_CANDIDATE_TOOLS),
+                       "candidates": len(findings) - len(real),
+                       "programs": len({f["program_id"] for f in findings
+                                        if f["tool"] in config.STATIC_CANDIDATE_TOOLS})},
+    }
 
-    by_cwe = {k: v for k, v in count(lambda f: f[3]).items() if k != config.UNMAPPED_CWE}
-    per_prog = {}
-    for f in findings:
-        per_prog[f[0]] = per_prog.get(f[0], 0) + 1
-
-    groups = {}
-    for pid, lang, tool, content in programs:
-        g = groups.setdefault((tool, lang), {"programs": 0, "programs_static_complete": 0, "loc": 0, "findings": 0})
-        g["programs"] += 1
-        if complete.get(pid):
-            g["programs_static_complete"] += 1
-            g["loc"] += loc(content)
-            g["findings"] += per_prog.get(pid, 0)
-    density = [{"attributed_tool": t, "language": l, **g, "findings_per_100_loc": per_100(g["findings"], g["loc"])}
-               for (t, l), g in sorted(groups.items(), key=lambda kv: (str(kv[0][0]), kv[0][1]))]
-
-    if config.STATIC_FLAG_CWE_ALLOWLIST and config.STATIC_FLAG_MIN_SEVERITY:
-        flagged = static_flag.flagged_programs(conn)
-        flag = {"programs_flagged": len(flagged),
-                "programs_static_complete": sum(1 for p in programs if complete.get(p[0])),
-                "cwe_allowlist": sorted(config.STATIC_FLAG_CWE_ALLOWLIST),
-                "min_severity": config.STATIC_FLAG_MIN_SEVERITY}
-    else:
-        flag = "NOT CONFIGURED (set STATIC_FLAG_CWE_ALLOWLIST and STATIC_FLAG_MIN_SEVERITY in config.py)"
+    variants, density_rows = {}, []
+    for name, setting, inc in static_flag.variants():
+        q = static_flag.qualifying(findings, setting, inc)
+        counts = static_flag.program_counts(q)
+        if counts != stored.get((setting, inc), {}):
+            sys.exit(f"ERROR: stored flags for {name} differ from flags under the current config. "
+                     f"Rerun scripts/run_static.py.")
+        flagged_complete = [p for p in counts if complete.get(p)]
+        groups = {}
+        for pid, lang, tool, _ in programs:
+            g = groups.setdefault((tool, lang), {"programs": 0, "programs_static_complete": 0, "loc": 0,
+                                                 "qualifying_findings": 0, "programs_flagged": 0})
+            g["programs"] += 1
+            if complete.get(pid):
+                g["programs_static_complete"] += 1
+                g["loc"] += lines[pid]
+                g["qualifying_findings"] += counts.get(pid, (0, 0))[0]
+                g["programs_flagged"] += int(pid in counts)
+        density = []
+        for (tool, lang), g in sorted(groups.items(), key=lambda kv: (str(kv[0][0]), kv[0][1])):
+            row = {"variant": name, "attributed_tool": tool, "language": lang, **g,
+                   "qualifying_findings_per_100_loc": pct(g["qualifying_findings"], g["loc"]),
+                   "programs_flagged_pct": pct(g["programs_flagged"], g["programs_static_complete"])}
+            density.append(row)
+            density_rows.append(row)
+        variants[name] = {
+            "setting": setting,
+            "author_mapping_included": inc,
+            "programs_flagged": len(counts),
+            "programs_flagged_static_complete": len(flagged_complete),
+            "programs_static_complete": n_complete,
+            "programs_flagged_pct_of_static_complete": pct(len(flagged_complete), n_complete),
+            "qualifying_findings": len(q),
+            "qualifying_findings_by_tool": tally(f["tool"] for f in q),
+            "qualifying_findings_by_cwe": tally(f["cwe"] for f in q),
+            "qualifying_findings_by_cwe_source": tally(f["cwe_source"] for f in q),
+            "flagged_programs_by_distinct_tools": tally(t for _, t in counts.values()),
+            "density": density,
+        }
 
     summary = {
         "run_id": run_id,
         "programs_in_analysis_set": len(programs),
-        "programs_with_every_static_tool_ok": sum(1 for p in programs if complete.get(p[0])),
+        "programs_with_every_static_tool_ok": n_complete,
         "tool_status": status,
-        "findings_total": len(findings),
-        "findings_by_tool": count(lambda f: f[1]),
-        "findings_by_severity": count(lambda f: f[4]),
-        "findings_by_cwe": by_cwe,
-        "findings_unmapped_cwe": sum(1 for f in findings if f[3] == config.UNMAPPED_CWE),
-        "programs_with_any_finding": len(per_prog),
-        "tool_agreement_tool_count": count(lambda f: f[5]),
-        "density_per_100_loc": density,
-        "static_flag": flag,
-        "candidate_tools": {"tools": list(cand), "candidates": candidates[0], "programs": candidates[1]},
+        "flag_definition": {
+            "settings": config.STATIC_FLAG_SETTINGS,
+            "excluded_cwes": sorted(config.STATIC_FLAG_EXCLUDED_CWES),
+            "excluded_rules": sorted(list(r) for r in config.STATIC_FLAG_EXCLUDED_RULES),
+            "agreement_line_window": config.STATIC_AGREEMENT_LINE_WINDOW,
+        },
+        "unfiltered_tool_output": unfiltered,
+        "variants": variants,
     }
-    conn.close()
 
     json_path = results_path("static_summary.json")
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     csv_path = results_path("static_density.csv")
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(density[0].keys()) if density else ["attributed_tool"])
+        w = csv.DictWriter(f, fieldnames=list(density_rows[0].keys()) if density_rows else ["variant"])
         w.writeheader()
-        w.writerows(density)
-    print(f"Static run {run_id}: {len(findings)} findings over {len(programs)} programs")
+        w.writerows(density_rows)
+
+    print(f"Static run {run_id}: {len(programs)} programs, {n_complete} with every static tool OK")
     for tool, st in sorted(status.items()):
         print(f"  {tool:<12} " + ", ".join(f"{k}={v}" for k, v in sorted(st.items())))
-    print(f"Static flag: {flag if isinstance(flag, str) else flag['programs_flagged']}")
+    for name, v in variants.items():
+        print(f"  {name:<34} flagged={v['programs_flagged']:<6} qualifying findings={v['qualifying_findings']}")
     print(f"Written: {json_path}, {csv_path}")
     return summary
 

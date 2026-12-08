@@ -88,33 +88,33 @@ def main():
     w("=" * 100)
     w("2. STATIC ANALYSIS SUMMARY (results/static_summary.json)")
     w("=" * 100)
+    unf = static_sum.get('unfiltered_tool_output', {})
     w(f"Static Run ID:                     {v(static_sum, 'run_id')}")
     w(f"Programs in Analysis Set:          {v(static_sum, 'programs_in_analysis_set')}")
     w(f"Programs, Every Static Tool OK:    {v(static_sum, 'programs_with_every_static_tool_ok')}")
-    w(f"Total Static Findings:             {v(static_sum, 'findings_total')}")
-    w(f"Findings Without a Tool CWE:       {v(static_sum, 'findings_unmapped_cwe')}")
-    flag = static_sum.get('static_flag')
-    w(f"Statically Flagged Programs:       {flag.get('programs_flagged') if isinstance(flag, dict) else (flag or NM)}")
+    w(f"Unfiltered Tool Findings:          {v(unf, 'findings_total')}")
+    w(f"  of which without a CWE:          {v(unf, 'findings_unmapped_cwe')}")
     w()
     w("Tool Status (OK / ERROR / TIMEOUT per program):")
     for tool, st in static_sum.get('tool_status', {}).items():
         w(f"  - {tool:<25}: " + ", ".join(f"{k}={n}" for k, n in sorted(st.items())))
     w()
-    w("Findings by Tool:")
-    for tool, count in static_sum.get('findings_by_tool', {}).items():
-        w(f"  - {tool:<25}: {count:>6} findings")
-    w()
-    w("Static CWEs (tool metadata):")
-    for cwe, count in static_sum.get('findings_by_cwe', {}).items():
-        w(f"  - {cwe:<15}: {count:>6} findings")
-    w()
-    w("Static Finding Density (per 100 non-blank LOC, programs with every static tool OK):")
-    for item in static_sum.get('density_per_100_loc', []):
-        d = item.get('findings_per_100_loc')
-        w(f"  - {item['attributed_tool']} [{item['language']}]: {item['programs_static_complete']} progs, "
-          f"{item['findings']} findings, {item['loc']} LOC "
-          f"({NM if d is None else format(d, '.2f')} per 100 LOC)")
-    w()
+    for name, var in static_sum.get('variants', {}).items():
+        share = var.get('programs_flagged_pct_of_static_complete')
+        w(f"Static flag, setting '{name}':")
+        w(f"  Flagged programs:                {var['programs_flagged_static_complete']} of "
+          f"{var['programs_static_complete']} with every static tool OK "
+          f"({NM if share is None else format(share, '.2f') + '%'})")
+        w(f"  Qualifying findings:             {var['qualifying_findings']}")
+        w("  By tool: " + (", ".join(f"{t}={n}" for t, n in var['qualifying_findings_by_tool'].items()) or "none"))
+        w("  By CWE:  " + (", ".join(f"{c}={n}" for c, n in var['qualifying_findings_by_cwe'].items()) or "none"))
+        for item in var.get('density', []):
+            d = item.get('qualifying_findings_per_100_loc')
+            fp = item.get('programs_flagged_pct')
+            w(f"  - {item['attributed_tool']} [{item['language']}]: {item['programs_flagged']} of "
+              f"{item['programs_static_complete']} flagged ({NM if fp is None else format(fp, '.2f') + '%'}), "
+              f"{NM if d is None else format(d, '.2f')} qualifying findings per 100 LOC")
+        w()
 
     # SECTION 3
     w("=" * 100)

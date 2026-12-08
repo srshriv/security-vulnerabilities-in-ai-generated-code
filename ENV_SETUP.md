@@ -115,8 +115,11 @@ python3 scripts/static_summary.py    # results/static_summary.json, results/stat
 ```
 
 Tool lookup: PATH, or the variables `BANDIT`, `FLAWFINDER`, `SEMGREP`, `CODEQL`, `ESLINT`
-(ESLint is also found in `node_modules/.bin`). The static flag needs
-`STATIC_FLAG_CWE_ALLOWLIST` and `STATIC_FLAG_MIN_SEVERITY` in `scripts/config.py`.
+(ESLint is also found in `node_modules/.bin`). The static flag (security rule, CWE,
+code-quality exclusions, native-scale thresholds) is defined in `scripts/config.py`
+(`STATIC_FLAG_SETTINGS`: main, strict, loose) and `scripts/eslint_cwe_map.json`;
+`run_static.py` stores it per program in `static_program_flags`, and every static
+number is reported under each setting, with and without author-mapped findings.
 
 ---
 

@@ -1,5 +1,5 @@
 {
-  "_note": "Bandit rule ID -> CWE. bandit_cwe is the issue_cwe Bandit 1.9.4 reports; correct_cwe is the value stored in static_results.cwe; corrected=true where they differ. B101 and the import-only rules B403-B413 keep a CWE for reference but are not findings: config.STATIC_FLAG_EXCLUDED_RULES keeps them out of the static flag.",
+  "_note": "Bandit rule ID -> CWE. bandit_cwe is the issue_cwe Bandit 1.9.4 reports; correct_cwe is the value stored in static_results.cwe; corrected=true where they differ. Rules marked not_a_finding (B101, B110, B112, import-only B401-B413) keep a CWE for reference but config.STATIC_FLAG_EXCLUDED_RULES keeps them out of the static flag.",
   "B101": {
     "bandit_cwe": "CWE-703",
     "correct_cwe": "CWE-617",
@@ -53,13 +53,15 @@
     "bandit_cwe": "CWE-390",
     "correct_cwe": "CWE-391",
     "name": "Try Except Pass",
-    "corrected": true
+    "corrected": true,
+    "not_a_finding": true
   },
   "B112": {
     "bandit_cwe": "CWE-390",
     "correct_cwe": "CWE-391",
     "name": "Try Except Continue",
-    "corrected": true
+    "corrected": true,
+    "not_a_finding": true
   },
   "B201": {
     "bandit_cwe": "CWE-94",
@@ -257,13 +259,15 @@
     "bandit_cwe": "CWE-319",
     "correct_cwe": "CWE-319",
     "name": "Import telnetlib",
-    "corrected": false
+    "corrected": false,
+    "not_a_finding": true
   },
   "B402": {
     "bandit_cwe": "CWE-319",
     "correct_cwe": "CWE-319",
     "name": "Import ftplib",
-    "corrected": false
+    "corrected": false,
+    "not_a_finding": true
   },
   "B403": {
     "bandit_cwe": "CWE-502",
