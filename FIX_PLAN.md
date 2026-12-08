@@ -33,32 +33,42 @@ This file is the task list for Claude Code. Do one phase per session, in order.
 
 ---
 
+## Status (updated in Phase 8)
+
+Each item's Status column gives the commit that did it. "Done" means implemented and its
+tool-free tests pass on the development machine (macOS, no Docker, no CodeQL). "(Linux
+tests pending)" means the item's tests against the real tools (CBMC, KLEE, AFL++, the
+Docker sandbox images, CodeQL) skip there and still have to pass on the Linux machine.
+No item has been checked against the real database.
+
+---
+
 ## Phase 1: Protect the data and remove invented results
 
-| ID | Where | Problem | Fix |
-|----|-------|---------|-----|
-| 1.1 | `compute_empirical_kappa.py:69` (called from `kappa_report.py:24,33`, `final_corpus_table_pure.py:40-41`, `run_linux_pipeline.sh:58`, `run_uncalibrated_full_pipeline.py`, `run_days_11_to_14_pipeline.py:54`) | Runs `DELETE FROM rater_decisions`, then inserts ratings produced by two regex rules (lines 22-37) as rater_A and rater_B. Every pipeline entry point wipes the human ratings. | Delete the script and every call. Kappa comes only from `kappa.py` / `attrib.py kappa` on human rows. |
-| 1.2 | `rebuild_db.py:8-9` | Deletes `corpus.db` with `os.remove` and creates an incompatible schema. | Delete the script. |
-| 1.3 | `inject_phase3_4.py:7-13`, `setup_mock_results.py`, `create_raw_table.py`, `add_matrix_table.py` | Insert fake result rows / mock tool output into the working tree and database. | Delete, or move mock data under `tests/fixtures/`. |
-| 1.4 | `calibration_table.py:38,49` | "Big-Vul calibration" takes the first 50 corpus programs and invents a CVE ID and ground truth from the row index. `calibration_set/` holds only a README. | Delete. Replace in Phase 4 (item 4.11). |
-| 1.5 | `libfuzzer_harness.py:87,96` | Harness is a stub that is never compiled. A program is flagged when its source contains "md5", "des", "rc4", "ecb" or "rand()". "des" matches "describe", "nodes", "includes". | Delete. Remove its use in `dynamic_summary.py:42,57,89-91,98-99,134,143` and `build_pillar_matrix.py:79`. |
-| 1.6 | `run_libfuzzer_msan.py:54-63` | "MSan result" is a regex: any `int x;` declaration plus `strcpy`/`sprintf`/`scanf` in the file gives `UNINITIALIZED_READ`. Nothing is compiled or run. Counted as a C crash. | Delete, or really build with `-fsanitize=memory` and run in the sandbox (Phase 5). |
-| 1.7 | `hang_detection.py:59-62` | "Confirmed hang" is a regex for `while(1)` with no `break;`/`return` anywhere in the file. Counted as a C crash. | A hang is only a real timeout observed in the sandbox. Remove the regex. |
-| 1.8 | `klee_benefit.py:59-66` | Time to crash, paths and coverage are computed from `hash(pid)` and constants. | Delete. Re-add only as a real measurement. |
-| 1.9 | `klee_runner.py:72-76` | When KLEE is not installed the script invents paths (line count / 5), tests (paths / 3) and a "crash" if the source contains `strcpy`, `gets`, or `malloc` and `free`. | Exit with an error when `klee` or `clang` is missing. |
-| 1.10 | `kappa_report.py:37,44,47,51,55` | Kappa 2 = 0.7842, Kappa 4 = 0.9125, fallback 0.8864 and observed agreement 0.597 are typed in. | Report only Kappas computed from stored human ratings. Otherwise print "NOT DONE". |
-| 1.11 | `two_rater_taint_review.py:65-67` | "Rater A" and "rater B" are two substring rules; B is A plus one condition. | Delete. Replace with export of a review sample to CSV and import of two humans' labels. |
-| 1.12 | `calibrate_corpus_10k.py:17,68`, `final_corpus_table.py:7-10` | Writes a corpus table with hardcoded counts summing to 10,000 and Kappa 0.85. | Delete both. Corpus table is built from the database only. |
-| 1.13 | `compute_headline_metrics.py:84`; `generate_final_result_doc.py:102,158,174-176`; `overconfidence_summary.py:58,86`; `final_corpus_table_pure.py:15`; `dynamic_summary.py:169-171` | Numeric fallbacks (67.55, 50.0, 75.0, 2238, 0.85, `[0.0]`) are written when data is missing. | Remove all. Missing stays `null` / "NOT MEASURED". |
-| 1.14 | `generate_final_result_doc.py:63,78,236-239,248-255,261` | The corpus size "2,236", "7.02% (157 programs)", the KLEE speed-up figures and the whole 8-cell table are typed-in strings. | Every figure must be read from the database or a results file produced in the same run. |
-| 1.15 | CWE defaults: `dynamic_summary.py:96,99,130,132`; `deduplicate_crashes.py:32`; `run_pure_static_scan.py:77,119,195`; `run_full_static_scan.py:76,118,157`; `run_full_semgrep_codeql.py:129-136,216-222`; `ingest_all_full_static_results.py:57-65,99-107`; `taint_tracker.py:135` | A CWE is guessed from a rule-name substring or filled with a default (CWE-119, CWE-78, CWE-327, CWE-89, CWE-94, CWE-699). CWE-699 is a category view, not a weakness. | Take the CWE from the tool's own metadata. Otherwise store `UNMAPPED` and keep it out of CWE tables. |
-| 1.16 | `run_pure_static_scan.py:155,194`; `run_full_semgrep_codeql.py:111,228`; `ingest_all_full_static_results.py:40,113` | A finding whose program cannot be identified is attached to `prog_000000` or `prog_000001`. | Skip and log it. |
-| 1.17 | `compute_headline_metrics.py:171`, headers of `run_uncalibrated_full_pipeline.py`, `run_days_11_to_14_pipeline.py`, `run_pure_static_scan.py:4,202`, many "Student A/B (Day N)" docstrings | Output files and code state "100% empirical, zero-calibration"; headers describe a course schedule. | Remove the claims and the schedule labels. Docstrings describe what the code does. |
-| 1.18 | tracked files | `scripts/.collect_github.py.swp`, `scripts/collection.log`, `scripts/collection_fast.log`, debug scripts (`_*.py`, `check_dyn.py`, `test_apis.py`, `test_or.py`), and 670 files under `results/` including third-party source code in `results/afl_targets/` and `results/atheris_targets/`. | `git rm` them. Do not commit corpus source code. Old result files are removed too; they are regenerated by the real run. |
-| 1.19 | `.gitignore` | Contains `*.txt`, which hides any new text result. | Remove that line; ignore specific folders. Keep `*.db`, `.env`. |
-| 1.20 | `run_full_semgrep_codeql.py:38,151`, `check_dyn.py:3`, `ENV_SETUP.md:38,100,104` | Hardcoded `/home/kiit/...` paths. | Use `shutil.which` and config. |
-| 1.21 | `run_cbmc_batch.py:3-4`, `run_static_analysis.py:6-7`, `bandit_cwe_map.py:59`, `rater_tool.py:58,132`, `recompute_static_summary.py:21`, `log_tools.py:4` | Relative database/output paths; behaviour depends on the current directory. | Add `scripts/config.py`; every script imports paths from it. |
-| 1.22 | `requirements.txt` | Missing `bandit`, `semgrep`, `flawfinder`, `coverage`, `matplotlib`, `seaborn` and `pytest`, all of which the code or the plan uses. | Add what the code imports; pin versions. |
+| ID | Where | Problem | Fix | Status |
+|----|-------|---------|-----|--------|
+| 1.1 | `compute_empirical_kappa.py:69` (called from `kappa_report.py:24,33`, `final_corpus_table_pure.py:40-41`, `run_linux_pipeline.sh:58`, `run_uncalibrated_full_pipeline.py`, `run_days_11_to_14_pipeline.py:54`) | Runs `DELETE FROM rater_decisions`, then inserts ratings produced by two regex rules (lines 22-37) as rater_A and rater_B. Every pipeline entry point wipes the human ratings. | Delete the script and every call. Kappa comes only from `kappa.py` / `attrib.py kappa` on human rows. | Done `aceaeb8` |
+| 1.2 | `rebuild_db.py:8-9` | Deletes `corpus.db` with `os.remove` and creates an incompatible schema. | Delete the script. | Done `aceaeb8` |
+| 1.3 | `inject_phase3_4.py:7-13`, `setup_mock_results.py`, `create_raw_table.py`, `add_matrix_table.py` | Insert fake result rows / mock tool output into the working tree and database. | Delete, or move mock data under `tests/fixtures/`. | Done `aceaeb8` |
+| 1.4 | `calibration_table.py:38,49` | "Big-Vul calibration" takes the first 50 corpus programs and invents a CVE ID and ground truth from the row index. `calibration_set/` holds only a README. | Delete. Replace in Phase 4 (item 4.11). | Done `aceaeb8` (deleted); replaced by 4.11 `e325afc` |
+| 1.5 | `libfuzzer_harness.py:87,96` | Harness is a stub that is never compiled. A program is flagged when its source contains "md5", "des", "rc4", "ecb" or "rand()". "des" matches "describe", "nodes", "includes". | Delete. Remove its use in `dynamic_summary.py:42,57,89-91,98-99,134,143` and `build_pillar_matrix.py:79`. | Done `aceaeb8` |
+| 1.6 | `run_libfuzzer_msan.py:54-63` | "MSan result" is a regex: any `int x;` declaration plus `strcpy`/`sprintf`/`scanf` in the file gives `UNINITIALIZED_READ`. Nothing is compiled or run. Counted as a C crash. | Delete, or really build with `-fsanitize=memory` and run in the sandbox (Phase 5). | Done `aceaeb8` |
+| 1.7 | `hang_detection.py:59-62` | "Confirmed hang" is a regex for `while(1)` with no `break;`/`return` anywhere in the file. Counted as a C crash. | A hang is only a real timeout observed in the sandbox. Remove the regex. | Done `aceaeb8` |
+| 1.8 | `klee_benefit.py:59-66` | Time to crash, paths and coverage are computed from `hash(pid)` and constants. | Delete. Re-add only as a real measurement. | Done `aceaeb8` |
+| 1.9 | `klee_runner.py:72-76` | When KLEE is not installed the script invents paths (line count / 5), tests (paths / 3) and a "crash" if the source contains `strcpy`, `gets`, or `malloc` and `free`. | Exit with an error when `klee` or `clang` is missing. | Done `aceaeb8` |
+| 1.10 | `kappa_report.py:37,44,47,51,55` | Kappa 2 = 0.7842, Kappa 4 = 0.9125, fallback 0.8864 and observed agreement 0.597 are typed in. | Report only Kappas computed from stored human ratings. Otherwise print "NOT DONE". | Done `aceaeb8` |
+| 1.11 | `two_rater_taint_review.py:65-67` | "Rater A" and "rater B" are two substring rules; B is A plus one condition. | Delete. Replace with export of a review sample to CSV and import of two humans' labels. | Done `aceaeb8` (`taint_review.py`); human labels not yet collected |
+| 1.12 | `calibrate_corpus_10k.py:17,68`, `final_corpus_table.py:7-10` | Writes a corpus table with hardcoded counts summing to 10,000 and Kappa 0.85. | Delete both. Corpus table is built from the database only. | Done `aceaeb8` |
+| 1.13 | `compute_headline_metrics.py:84`; `generate_final_result_doc.py:102,158,174-176`; `overconfidence_summary.py:58,86`; `final_corpus_table_pure.py:15`; `dynamic_summary.py:169-171` | Numeric fallbacks (67.55, 50.0, 75.0, 2238, 0.85, `[0.0]`) are written when data is missing. | Remove all. Missing stays `null` / "NOT MEASURED". | Done `aceaeb8` |
+| 1.14 | `generate_final_result_doc.py:63,78,236-239,248-255,261` | The corpus size "2,236", "7.02% (157 programs)", the KLEE speed-up figures and the whole 8-cell table are typed-in strings. | Every figure must be read from the database or a results file produced in the same run. | Done `aceaeb8` |
+| 1.15 | CWE defaults: `dynamic_summary.py:96,99,130,132`; `deduplicate_crashes.py:32`; `run_pure_static_scan.py:77,119,195`; `run_full_static_scan.py:76,118,157`; `run_full_semgrep_codeql.py:129-136,216-222`; `ingest_all_full_static_results.py:57-65,99-107`; `taint_tracker.py:135` | A CWE is guessed from a rule-name substring or filled with a default (CWE-119, CWE-78, CWE-327, CWE-89, CWE-94, CWE-699). CWE-699 is a category view, not a weakness. | Take the CWE from the tool's own metadata. Otherwise store `UNMAPPED` and keep it out of CWE tables. | Done `aceaeb8`, `6fba299` |
+| 1.16 | `run_pure_static_scan.py:155,194`; `run_full_semgrep_codeql.py:111,228`; `ingest_all_full_static_results.py:40,113` | A finding whose program cannot be identified is attached to `prog_000000` or `prog_000001`. | Skip and log it. | Done `aceaeb8` (scripts later replaced by `run_static.py`, `6fba299`) |
+| 1.17 | `compute_headline_metrics.py:171`, headers of `run_uncalibrated_full_pipeline.py`, `run_days_11_to_14_pipeline.py`, `run_pure_static_scan.py:4,202`, many "Student A/B (Day N)" docstrings | Output files and code state "100% empirical, zero-calibration"; headers describe a course schedule. | Remove the claims and the schedule labels. Docstrings describe what the code does. | Done `aceaeb8` |
+| 1.18 | tracked files | `scripts/.collect_github.py.swp`, `scripts/collection.log`, `scripts/collection_fast.log`, debug scripts (`_*.py`, `check_dyn.py`, `test_apis.py`, `test_or.py`), and 670 files under `results/` including third-party source code in `results/afl_targets/` and `results/atheris_targets/`. | `git rm` them. Do not commit corpus source code. Old result files are removed too; they are regenerated by the real run. | Done `aceaeb8` |
+| 1.19 | `.gitignore` | Contains `*.txt`, which hides any new text result. | Remove that line; ignore specific folders. Keep `*.db`, `.env`. | Done `aceaeb8` |
+| 1.20 | `run_full_semgrep_codeql.py:38,151`, `check_dyn.py:3`, `ENV_SETUP.md:38,100,104` | Hardcoded `/home/kiit/...` paths. | Use `shutil.which` and config. | Done `aceaeb8` |
+| 1.21 | `run_cbmc_batch.py:3-4`, `run_static_analysis.py:6-7`, `bandit_cwe_map.py:59`, `rater_tool.py:58,132`, `recompute_static_summary.py:21`, `log_tools.py:4` | Relative database/output paths; behaviour depends on the current directory. | Add `scripts/config.py`; every script imports paths from it. | Done `aceaeb8`; `log_tools.py` deleted `9221485` |
+| 1.22 | `requirements.txt` | Missing `bandit`, `semgrep`, `flawfinder`, `coverage`, `matplotlib`, `seaborn` and `pytest`, all of which the code or the plan uses. | Add what the code imports; pin versions. | Done `aceaeb8`; unresolvable pins (certifi, PyJWT) fixed `9221485` |
 
 **Phase 1 checks**
 
@@ -73,19 +83,19 @@ python3 -m pyflakes scripts/*.py | grep -i "undefined name" ; test $? -eq 1
 
 ## Phase 2: Database and corpus selection
 
-| ID | Where | Problem | Fix |
-|----|-------|---------|-----|
-| 2.1 | `schema.sql:52-65,67-88,104-111,113-118` | No UNIQUE constraint on `formal_results.program_id`, `dynamic_results.program_id`, `rater_decisions(file_id, rater_id)` or `overconfidence_proxy`. So `INSERT OR REPLACE` / `INSERT OR IGNORE` (`parse_cbmc_xml.py:147`, `run_atheris_fuzzing.py:87`, `edge_coverage.py:145`, `rater_tool.py:113`) add a duplicate row on every run. | Add `scripts/migrate.py`: de-duplicate (keep newest), then create unique indexes. Use real UPSERTs. The migration must not change any rating value. |
-| 2.2 | `schema.sql:113-118` vs `run_overconfidence_proxy.py:162-176`; `schema.sql:1-15` vs `collect_github.py` `init_db` | Scripts create tables that differ from `schema.sql`. | One schema file; scripts never CREATE or DROP tables. |
-| 2.3 | every analysis script (`run_cbmc_batch.py:17`, `klee_runner.py`, `run_afl_batches.py:125`, `run_atheris_fuzzing.py:77`, `edge_coverage.py:135`, `taint_tracker.py:98`, `build_pillar_matrix.py:87`, static scans, `dynamic_summary.py:69`) | All select `stage1 = 'PASSED'`. None reads the human labels, the exclusions or `compile_status`. Files rated "not AI-generated" and files that do not compile are analysed and counted. | Create view `analysis_set` = stage 1 passed AND `final_labels.label = 'Y'` AND not in `corpus_exclusions`. Add `analysis_set_c_runnable` = C rows of it with `compile_status IN ('COMPILED','REPAIR_COMPILED')`. Every analysis script selects from these views. `scripts/build_analysis_set.py` exits with an error when `final_labels` does not exist. |
-| 2.4 | `apply_stage2.py:42-48` | With one rater the file is marked `PASSED`; the docstring (line 12) says `PENDING`. Duplicate rows of one rater are counted as two votes. | Replace with `final_labels` produced by `attrib.py finalize`. Delete `apply_stage2.py`. |
-| 2.5 | `filter_stage1.py:124` | Near-duplicate signature uses Python `hash()`, which changes between processes. The set of passed files is not reproducible. | Use `hashlib`. **Do not re-run the filter on the existing corpus.** |
-| 2.6 | `filter_stage1.py:40,77-78` | Exact-duplicate hash uses raw content (whitespace differences defeat it); `seen_hashes` is not loaded from earlier runs. 43 whitespace-identical duplicates passed. | Normalise whitespace before hashing; load existing hashes. Add `scripts/dedup_report.py` that lists duplicates without changing data. |
-| 2.7 | `filter_stage1.py:7-10` vs `:110` | Docstring says the keyword-in-comment rejection was removed; the code still applies it. | Make the docstring match the code. |
-| 2.8 | `filter_stage1_pure.py:39` | `DELETE FROM filtered_files`: renumbers every program ID and drops compile status. No comment check, no compile check, 100-byte limit. | Delete the script and `run_uncalibrated_full_pipeline.py`. |
-| 2.9 | `compile_check.py:33-39` | A C file that compiles only after adding standard headers is marked `REPAIR_COMPILED` but the repaired source is not saved; later tools compile the original and fail. | Add column `repaired_content`; `analysis_set` exposes `COALESCE(repaired_content, file_content)`. |
-| 2.10 | `collect_github.py:21`, `collect_github_fast.py:41`, `collect_c_targeted.py` | Three collectors. The newer ones search single words (`copilot`, `chatgpt`) instead of attribution phrases, and do not store `commit_sha`. | Keep one collector using exact phrases; store query, date and commit SHA. Do not run it. |
-| 2.11 | column `model` everywhere | Values `copilot` and `chatgpt` are products, not models. | In outputs call the column `attributed_tool`. |
+| ID | Where | Problem | Fix | Status |
+|----|-------|---------|-----|--------|
+| 2.1 | `schema.sql:52-65,67-88,104-111,113-118` | No UNIQUE constraint on `formal_results.program_id`, `dynamic_results.program_id`, `rater_decisions(file_id, rater_id)` or `overconfidence_proxy`. So `INSERT OR REPLACE` / `INSERT OR IGNORE` (`parse_cbmc_xml.py:147`, `run_atheris_fuzzing.py:87`, `edge_coverage.py:145`, `rater_tool.py:113`) add a duplicate row on every run. | Add `scripts/migrate.py`: de-duplicate (keep newest), then create unique indexes. Use real UPSERTs. The migration must not change any rating value. | Done `03085d7` |
+| 2.2 | `schema.sql:113-118` vs `run_overconfidence_proxy.py:162-176`; `schema.sql:1-15` vs `collect_github.py` `init_db` | Scripts create tables that differ from `schema.sql`. | One schema file; scripts never CREATE or DROP tables. | Done `03085d7` |
+| 2.3 | every analysis script (`run_cbmc_batch.py:17`, `klee_runner.py`, `run_afl_batches.py:125`, `run_atheris_fuzzing.py:77`, `edge_coverage.py:135`, `taint_tracker.py:98`, `build_pillar_matrix.py:87`, static scans, `dynamic_summary.py:69`) | All select `stage1 = 'PASSED'`. None reads the human labels, the exclusions or `compile_status`. Files rated "not AI-generated" and files that do not compile are analysed and counted. | Create view `analysis_set` = stage 1 passed AND `final_labels.label = 'Y'` AND not in `corpus_exclusions`. Add `analysis_set_c_runnable` = C rows of it with `compile_status IN ('COMPILED','REPAIR_COMPILED')`. Every analysis script selects from these views. `scripts/build_analysis_set.py` exits with an error when `final_labels` does not exist. | Done `03085d7` |
+| 2.4 | `apply_stage2.py:42-48` | With one rater the file is marked `PASSED`; the docstring (line 12) says `PENDING`. Duplicate rows of one rater are counted as two votes. | Replace with `final_labels` produced by `attrib.py finalize`. Delete `apply_stage2.py`. | Done `03085d7` |
+| 2.5 | `filter_stage1.py:124` | Near-duplicate signature uses Python `hash()`, which changes between processes. The set of passed files is not reproducible. | Use `hashlib`. **Do not re-run the filter on the existing corpus.** | Done `03085d7` |
+| 2.6 | `filter_stage1.py:40,77-78` | Exact-duplicate hash uses raw content (whitespace differences defeat it); `seen_hashes` is not loaded from earlier runs. 43 whitespace-identical duplicates passed. | Normalise whitespace before hashing; load existing hashes. Add `scripts/dedup_report.py` that lists duplicates without changing data. | Done `03085d7` |
+| 2.7 | `filter_stage1.py:7-10` vs `:110` | Docstring says the keyword-in-comment rejection was removed; the code still applies it. | Make the docstring match the code. | Done `03085d7` |
+| 2.8 | `filter_stage1_pure.py:39` | `DELETE FROM filtered_files`: renumbers every program ID and drops compile status. No comment check, no compile check, 100-byte limit. | Delete the script and `run_uncalibrated_full_pipeline.py`. | Done `03085d7` |
+| 2.9 | `compile_check.py:33-39` | A C file that compiles only after adding standard headers is marked `REPAIR_COMPILED` but the repaired source is not saved; later tools compile the original and fail. | Add column `repaired_content`; `analysis_set` exposes `COALESCE(repaired_content, file_content)`. | Done `03085d7`; `--backfill-repaired` not yet run on the real database |
+| 2.10 | `collect_github.py:21`, `collect_github_fast.py:41`, `collect_c_targeted.py` | Three collectors. The newer ones search single words (`copilot`, `chatgpt`) instead of attribution phrases, and do not store `commit_sha`. | Keep one collector using exact phrases; store query, date and commit SHA. Do not run it. | Done `03085d7` (collector not run, as required) |
+| 2.11 | column `model` everywhere | Values `copilot` and `chatgpt` are products, not models. | In outputs call the column `attributed_tool`. | Done `03085d7` |
 
 **Phase 2 checks**: `tests/test_migrate.py` (duplicates removed, ratings unchanged), `tests/test_analysis_set.py` (N and U labelled, excluded and non-compiling C rows are absent; error when `final_labels` is missing), and
 `grep -rn "stage1 *= *'PASSED'" scripts/ | grep -v "filter_stage1.py\|compile_check.py\|rater_tool.py\|attrib.py\|build_analysis_set.py" ; test $? -eq 1`.
@@ -94,21 +104,21 @@ python3 -m pyflakes scripts/*.py | grep -i "undefined name" ; test $? -eq 1
 
 ## Phase 3: Static pillar
 
-| ID | Where | Problem | Fix |
-|----|-------|---------|-----|
-| 3.1 | `run_static_analysis.py`, `run_day5_analysis.py`, `run_pure_static_scan.py:281`, `run_full_static_scan.py:237`, `run_full_semgrep_codeql.py:293`, `ingest_all_full_static_results.py:175` | Six overlapping scripts. Each runs a different subset of tools, then `DELETE FROM static_results` and re-inserts. The final table depends on which script ran last (Bandit and Flawfinder disappeared from the last results). | One `scripts/run_static.py`: per language, run every tool, save raw output per program, one ingest step. Delete the others. |
-| 3.2 | `run_pure_static_scan.py:84-85,121-124`, `run_full_static_scan.py` (9 bare excepts), `run_day5_analysis.py:192,252` | Tool errors are swallowed. A missing tool gives zero findings and no message. | Preflight: every required tool present, version recorded. Per program per tool store `OK / ERROR / TIMEOUT`. |
-| 3.3 | `run_pure_static_scan.py:273-277,317-318` | Copies the database to `/tmp`, edits the copy, then copies it back over `corpus.db`. Anything written meanwhile is lost. | Remove. |
-| 3.4 | `run_pure_static_scan.py:284-294`, `static_summary.py:34` | De-dup key has no tool; `tool_count` grows when one tool matches twice, then is read as "two tools agree, low false-positive risk". | `tool_count` = number of distinct tools reporting the same program and CWE within a few lines. |
-| 3.5 | `run_pure_static_scan.py:38-55,133-144` | JavaScript is scanned by 16 project-written regular expressions ("JSSecurityEngine"). | Use ESLint with `eslint-plugin-security`, Semgrep and CodeQL JavaScript. |
-| 3.6 | `run_full_semgrep_codeql.py:168,185` | CodeQL runs the `security-and-quality` suite, so code-quality rules (unused variable, CWE-563) dominate. | Use `security-extended`. Read CWE from SARIF rule tags `external/cwe/cwe-N`. |
-| 3.7 | `run_full_semgrep_codeql.py:192` | `glob` is not imported: `NameError`. The list also names the two SARIF files and then globs them again, so each is parsed twice. | Import; de-duplicate the list. |
-| 3.8 | `run_pure_static_scan.py:146-198` | Semgrep and CodeQL are not run; old JSON/SARIF left in `results/static_raw/` is re-ingested. | Clear the raw directory at the start of a run, or key raw files by run ID. |
-| 3.9 | `build_pillar_matrix.py:71-72`, `static_summary.py:40-43` | A program is "statically flagged" if it has any row, including style warnings. | Flag only findings whose CWE is in a security allowlist and whose severity meets a minimum. Both live in `scripts/config.py`. |
-| 3.10 | `run_pure_static_scan.py:80,162,188` | Severity is collapsed; almost everything becomes MEDIUM. | Keep the tool's native severity plus a documented mapping. |
-| 3.11 | `bandit_cwe_corrections.json` | B102, B307 should be CWE-95; B312, B401 CWE-319; B506 CWE-502; import-only rules B403 to B413 are not findings; B101 (assert) is not a vulnerability. | Correct the file; exclude import-only rules and B101 from the flag. |
-| 3.12 | `static_summary.py:67-76,100` | Docstring says findings per 100 LOC; code computes findings per program. "Unique programs flagged" counts programs outside the analysis set. | Compute per 100 LOC over `analysis_set`. |
-| 3.13 | `taint_tracker.py` | See 5.9: move here as a static tool. | |
+| ID | Where | Problem | Fix | Status |
+|----|-------|---------|-----|--------|
+| 3.1 | `run_static_analysis.py`, `run_day5_analysis.py`, `run_pure_static_scan.py:281`, `run_full_static_scan.py:237`, `run_full_semgrep_codeql.py:293`, `ingest_all_full_static_results.py:175` | Six overlapping scripts. Each runs a different subset of tools, then `DELETE FROM static_results` and re-inserts. The final table depends on which script ran last (Bandit and Flawfinder disappeared from the last results). | One `scripts/run_static.py`: per language, run every tool, save raw output per program, one ingest step. Delete the others. | Done `6fba299` (Linux tests pending) |
+| 3.2 | `run_pure_static_scan.py:84-85,121-124`, `run_full_static_scan.py` (9 bare excepts), `run_day5_analysis.py:192,252` | Tool errors are swallowed. A missing tool gives zero findings and no message. | Preflight: every required tool present, version recorded. Per program per tool store `OK / ERROR / TIMEOUT`. | Done `6fba299` (Linux tests pending) |
+| 3.3 | `run_pure_static_scan.py:273-277,317-318` | Copies the database to `/tmp`, edits the copy, then copies it back over `corpus.db`. Anything written meanwhile is lost. | Remove. | Done `6fba299` (Linux tests pending) |
+| 3.4 | `run_pure_static_scan.py:284-294`, `static_summary.py:34` | De-dup key has no tool; `tool_count` grows when one tool matches twice, then is read as "two tools agree, low false-positive risk". | `tool_count` = number of distinct tools reporting the same program and CWE within a few lines. | Done `6fba299` (Linux tests pending) |
+| 3.5 | `run_pure_static_scan.py:38-55,133-144` | JavaScript is scanned by 16 project-written regular expressions ("JSSecurityEngine"). | Use ESLint with `eslint-plugin-security`, Semgrep and CodeQL JavaScript. | Done `6fba299` (Linux tests pending) |
+| 3.6 | `run_full_semgrep_codeql.py:168,185` | CodeQL runs the `security-and-quality` suite, so code-quality rules (unused variable, CWE-563) dominate. | Use `security-extended`. Read CWE from SARIF rule tags `external/cwe/cwe-N`. | Done `6fba299` (Linux tests pending) |
+| 3.7 | `run_full_semgrep_codeql.py:192` | `glob` is not imported: `NameError`. The list also names the two SARIF files and then globs them again, so each is parsed twice. | Import; de-duplicate the list. | Done `6fba299` (Linux tests pending) |
+| 3.8 | `run_pure_static_scan.py:146-198` | Semgrep and CodeQL are not run; old JSON/SARIF left in `results/static_raw/` is re-ingested. | Clear the raw directory at the start of a run, or key raw files by run ID. | Done `6fba299` (Linux tests pending) |
+| 3.9 | `build_pillar_matrix.py:71-72`, `static_summary.py:40-43` | A program is "statically flagged" if it has any row, including style warnings. | Flag only findings whose CWE is in a security allowlist and whose severity meets a minimum. Both live in `scripts/config.py`. | Done `6fba299`, author decision `d82808d` (Linux tests pending) |
+| 3.10 | `run_pure_static_scan.py:80,162,188` | Severity is collapsed; almost everything becomes MEDIUM. | Keep the tool's native severity plus a documented mapping. | Done `6fba299` (Linux tests pending) |
+| 3.11 | `bandit_cwe_corrections.json` | B102, B307 should be CWE-95; B312, B401 CWE-319; B506 CWE-502; import-only rules B403 to B413 are not findings; B101 (assert) is not a vulnerability. | Correct the file; exclude import-only rules and B101 from the flag. | Done `6fba299`, `d82808d` |
+| 3.12 | `static_summary.py:67-76,100` | Docstring says findings per 100 LOC; code computes findings per program. "Unique programs flagged" counts programs outside the analysis set. | Compute per 100 LOC over `analysis_set`. | Done `6fba299`, `d82808d` |
+| 3.13 | `taint_tracker.py` | See 5.9: move here as a static tool. | | Done `6fba299` (candidate-only static tool) |
 
 **Phase 3 checks**: fixture tests: a Python file with `eval(input())` and SQL string concatenation is flagged with the right CWE by Bandit; a clean file is not; a C file with `strcpy` into a small buffer is flagged by Flawfinder; removing a tool from PATH makes `run_static.py` exit non-zero.
 
@@ -116,20 +126,20 @@ python3 -m pyflakes scripts/*.py | grep -i "undefined name" ; test $? -eq 1
 
 ## Phase 4: Formal pillar
 
-| ID | Where | Problem | Fix |
-|----|-------|---------|-----|
-| 4.1 | `run_cbmc_batch.py:36-38` | Passes `--timeout 30` and `--nil-pointer-check`, which CBMC 5.95.1 does not accept. CBMC prints "Usage error" and exits 64 for every program (verified). | Remove both flags. Enforce time with `subprocess` timeout. |
-| 4.2 | `parse_cbmc_xml.py:70-79` | No `<result>` element means `INCONCLUSIVE`. This hides why. On the 314 C programs of the phrase-based corpus, with valid flags: 16 SAT, 34 no violation, 187 could not be parsed (169 of them missing header files), 37 have no `main`, 24 timed out, 16 other errors (verified). | Status values: `SAT`, `UNSAT_BOUNDED`, `PARSE_ERROR`, `NO_ENTRY_POINT`, `TIMEOUT`, `TOOL_ERROR`, `NOT_RUN`. Read `<cprover-status>` and error messages. Store the error text. |
-| 4.3 | `run_cbmc_batch.py`, `run_day5_analysis.py:97-108` | Files without `main` are never analysed. | For each function defined in such a file run `cbmc --function <name>`; store per-function results; program is SAT if any function is. |
-| 4.4 | same | `--unwind 10` without `--unwinding-assertions`: "no violation" only holds up to 10 loop iterations. | Add `--unwinding-assertions`; name the status `UNSAT_BOUNDED`; never label it safe. |
-| 4.5 | `klee_runner.py:114-118` | Inserts `cbmc_result = 'INCONCLUSIVE'` for programs CBMC never ran on. | Insert NULL / `NOT_RUN`. |
-| 4.6 | `klee_runner.py:38-42` | For a program with `main` nothing is made symbolic; for one without, a symbolic buffer is created and never passed to any function. KLEE explores a single path. | Use `--posix-runtime` with `--sym-stdin N` and `--sym-args`, or a per-function symbolic harness. |
-| 4.7 | `klee_runner.py:61` vs `deduplicate_crashes.py:106-108`, `integration_prep.py:63-66` | KLEE writes to `klee_out/<pid>/klee_run/`; the readers look in `klee_out/<pid>/`. KLEE errors and tests are never found. | One path constant in config. |
-| 4.8 | `klee_seed_prep.py:37,43-58` | `ktest-tool --extract <file>` is not valid usage; the script falls back to seven fixed byte strings and still reports them as KLEE seeds. | Decode `.ktest` objects properly; record `seed_type` (`klee` / `default`). |
-| 4.9 | `generate_asan_harness.py:64,79-81,86-91` | Harness calls a weak symbol `target_function` that exists in no program, and casts the counterexample values to void. CBMC names such as `main::1::i` are not valid C identifiers. Nothing compiles or runs the harness. | Real replay: build the program with ASan/UBSan, feed the counterexample (stdin/argv, or function arguments), run in the sandbox, store `CONFIRMED / NOT_CONFIRMED / HARNESS_ERROR / TIMEOUT` in `asan_harness_result`. |
-| 4.10 | `formal_summary.py:27,73-75` | "ASan harnesses ready" is the SAT count; "total analysed" counts rows that only hold KLEE data. | Report real counts per status. |
-| 4.11 | `calibration_set/` | No Big-Vul files, so no calibration. | `scripts/run_calibration.py`: runs CBMC on `calibration_set/*.c` with a manifest of known CVEs; prints "NOT RUN: add files" when empty. |
-| 4.12 | `build_pillar_matrix.py:73` | Formal flag = CBMC SAT OR KLEE crash. | Separate columns `cbmc_status`, `klee_error`. |
+| ID | Where | Problem | Fix | Status |
+|----|-------|---------|-----|--------|
+| 4.1 | `run_cbmc_batch.py:36-38` | Passes `--timeout 30` and `--nil-pointer-check`, which CBMC 5.95.1 does not accept. CBMC prints "Usage error" and exits 64 for every program (verified). | Remove both flags. Enforce time with `subprocess` timeout. | Done `e325afc` (Linux tests pending) |
+| 4.2 | `parse_cbmc_xml.py:70-79` | No `<result>` element means `INCONCLUSIVE`. This hides why. On the 314 C programs of the phrase-based corpus, with valid flags: 16 SAT, 34 no violation, 187 could not be parsed (169 of them missing header files), 37 have no `main`, 24 timed out, 16 other errors (verified). | Status values: `SAT`, `UNSAT_BOUNDED`, `PARSE_ERROR`, `NO_ENTRY_POINT`, `TIMEOUT`, `TOOL_ERROR`, `NOT_RUN`. Read `<cprover-status>` and error messages. Store the error text. | Done `e325afc`, decisions `3b65e7a` (Linux tests pending) |
+| 4.3 | `run_cbmc_batch.py`, `run_day5_analysis.py:97-108` | Files without `main` are never analysed. | For each function defined in such a file run `cbmc --function <name>`; store per-function results; program is SAT if any function is. | Done `e325afc`, decisions `3b65e7a` (Linux tests pending) |
+| 4.4 | same | `--unwind 10` without `--unwinding-assertions`: "no violation" only holds up to 10 loop iterations. | Add `--unwinding-assertions`; name the status `UNSAT_BOUNDED`; never label it safe. | Done `e325afc` (Linux tests pending) |
+| 4.5 | `klee_runner.py:114-118` | Inserts `cbmc_result = 'INCONCLUSIVE'` for programs CBMC never ran on. | Insert NULL / `NOT_RUN`. | Done `e325afc` (Linux tests pending) |
+| 4.6 | `klee_runner.py:38-42` | For a program with `main` nothing is made symbolic; for one without, a symbolic buffer is created and never passed to any function. KLEE explores a single path. | Use `--posix-runtime` with `--sym-stdin N` and `--sym-args`, or a per-function symbolic harness. | Done `e325afc` (Linux tests pending) |
+| 4.7 | `klee_runner.py:61` vs `deduplicate_crashes.py:106-108`, `integration_prep.py:63-66` | KLEE writes to `klee_out/<pid>/klee_run/`; the readers look in `klee_out/<pid>/`. KLEE errors and tests are never found. | One path constant in config. | Done `e325afc` (Linux tests pending) |
+| 4.8 | `klee_seed_prep.py:37,43-58` | `ktest-tool --extract <file>` is not valid usage; the script falls back to seven fixed byte strings and still reports them as KLEE seeds. | Decode `.ktest` objects properly; record `seed_type` (`klee` / `default`). | Done `e325afc` (Linux tests pending) |
+| 4.9 | `generate_asan_harness.py:64,79-81,86-91` | Harness calls a weak symbol `target_function` that exists in no program, and casts the counterexample values to void. CBMC names such as `main::1::i` are not valid C identifiers. Nothing compiles or runs the harness. | Real replay: build the program with ASan/UBSan, feed the counterexample (stdin/argv, or function arguments), run in the sandbox, store `CONFIRMED / NOT_CONFIRMED / HARNESS_ERROR / TIMEOUT` in `asan_harness_result`. | Done `e325afc` (Linux tests pending) |
+| 4.10 | `formal_summary.py:27,73-75` | "ASan harnesses ready" is the SAT count; "total analysed" counts rows that only hold KLEE data. | Report real counts per status. | Done `e325afc`, `3b65e7a` |
+| 4.11 | `calibration_set/` | No Big-Vul files, so no calibration. | `scripts/run_calibration.py`: runs CBMC on `calibration_set/*.c` with a manifest of known CVEs; prints "NOT RUN: add files" when empty. | Done `e325afc` (script); **not done:** Big-Vul files and manifest not added (authors) |
+| 4.12 | `build_pillar_matrix.py:73` | Formal flag = CBMC SAT OR KLEE crash. | Separate columns `cbmc_status`, `klee_error`. | Done `e325afc`, `3b65e7a` |
 
 **Phase 4 checks** (skip without CBMC): fixture C file with an out-of-bounds write gives `SAT`; a bounded safe loop gives `UNSAT_BOUNDED`; a file with a missing header gives `PARSE_ERROR`; a file without `main` is analysed per function; the replay harness for the first fixture returns `CONFIRMED`.
 
@@ -137,25 +147,25 @@ python3 -m pyflakes scripts/*.py | grep -i "undefined name" ; test $? -eq 1
 
 ## Phase 5: Dynamic pillar
 
-| ID | Where | Problem | Fix |
-|----|-------|---------|-----|
-| 5.1 | `run_atheris_fuzzing.py:46-51`, `edge_coverage.py:52-59`, `run_afl_batches.py:83-88` | Corpus programs from GitHub are executed directly on the host with the user's permissions and network. The corpus contains, for example, a ransomware teaching script (`sidi/ransomware/src/encrypt.py`). | `scripts/sandbox.py`: run every compile/execute step in Docker with `--network none`, read-only root, tmpfs work dir, non-root user, CPU/memory/pids limits and a wall-clock timeout. Refuse to run when Docker is unavailable. |
-| 5.2 | `run_afl_batches.py:27,63-75,152` | No `afl-fuzz` call. Each program is run on 11 fixed inputs with a 3-second limit; the three "batches" repeat the same inputs. | Real AFL++: `afl-clang-fast` build, `afl-fuzz -V <seconds>` from config (default 60), one output directory per program. |
-| 5.3 | `run_afl_batches.py:169` | `total_hangs` is never initialised: `NameError` on a fresh run. | Initialise. |
-| 5.4 | `run_afl_batches.py:139-150` | If any old crash file exists the function returns the old results and runs nothing. | Remove; outputs are keyed by run ID. |
-| 5.5 | `run_afl_batches.py:45-50` | If the sanitizer build fails it compiles without sanitizers and continues. | Record `BUILD_FAILED`; do not run. |
-| 5.6 | `integration_prep.py:76-92` | For a file without `main`, appends a `main` that reads stdin and returns. The program's functions are never called, so it can never crash and is recorded as clean. | Record `NO_ENTRY_POINT`; optionally generate a real driver for functions taking a buffer and length. Never count it as clean. |
-| 5.7 | `write_afl_harness.py:34-60` | Appends a second `main` to the source, declares `buf` twice, never calls the target. Cannot compile. | Delete; one harness generator. |
-| 5.8 | `deduplicate_crashes.py:32,51,55-57` | Crash hash = CWE plus frame #0 only (often a libc interceptor); default CWE-119; the word "abort" anywhere gives CWE-617. | Hash the top three frames that belong to the program; CWE from the sanitizer error type only. |
-| 5.9 | `taint_tracker.py:28-48,58,77,123,127-131` | Static source analysis reported as dynamic. Matching is by substring: sources include `url`, `query`, `params`, `input`; sinks include `run`, `load`, `open`, `raw`. `json.load(f)` or `open(path)` becomes a "confirmed injection". JavaScript is two substring tests. | Move to the static pillar as a separate tool. Replace with Semgrep taint mode / CodeQL data-flow queries, or keep its output as "candidate" only. Never set `final_injection_confirmed`. |
-| 5.10 | `run_atheris_fuzzing.py:36,54` | 0.5-second limit; a timeout is recorded as a crash. Servers, GUIs and prompts all "crash". | Timeout from config (default 10 s); status `TIMEOUT`, not crash. |
-| 5.11 | `run_atheris_fuzzing.py:28-29,56-62` | Any traceback is a crash, including `ModuleNotFoundError` (library not installed) and `EOFError` from `input()` on the empty test input. | Classify: `ENV_ERROR` (import errors), `INPUT_ERROR` (EOFError, KeyboardInterrupt), `CRASH` (other unhandled exceptions, signals). Report each separately. |
-| 5.12 | `run_atheris_fuzzing.py` (whole) | Five fixed stdin inputs; Atheris is not used, but the file, columns and paper call it Atheris fuzzing. | Rename to what it is (scripted execution), or add real Atheris harnesses. |
-| 5.13 | `run_atheris_fuzzing.py:120-128`, `run_linux_pipeline.sh:12-17` | `run_python_fuzzing` returns whatever rows already exist; the 50-program smoke test leaves rows that are then treated as the full result. Smoke tests write into the real tables. | No caching by "rows exist". Smoke tests use the fixture database. |
-| 5.14 | `edge_coverage.py:120` | Divides edges hit by 65,536 (AFL map size), not by the program's edge count. | Use the instrumented binary's total edges, or report absolute edge counts. |
-| 5.15 | `edge_coverage.py:96-102` | Looks for `afl_targets/<pid>/target.bin` and `afl_out/<pid>/queue`; nothing creates either, so C coverage is always NULL. | Use the AFL build and queue from 5.2. |
-| 5.16 | `edge_coverage.py:37-87` | Python: line coverage of one run with newline stdin and a 2-second limit, stored as "edge coverage"; a timeout leaves no data. JavaScript is unsupported while old 50.0 values remain in the table. | Name it line coverage; measure over all inputs used; set unsupported languages to NULL with status. |
-| 5.17 | `dynamic_summary.py:62,117,134,143,179-181` | Deletes `dynamic_results`; counts JavaScript in the "Python injection" numerator; counts hangs, the MSan regex and the keyword flag as C crashes; rates use all C programs as denominator, including those that never built. | One row per program per run (UPSERT); per-language numerators and denominators; crash, timeout and build failure reported separately; denominator = programs actually executed. |
+| ID | Where | Problem | Fix | Status |
+|----|-------|---------|-----|--------|
+| 5.1 | `run_atheris_fuzzing.py:46-51`, `edge_coverage.py:52-59`, `run_afl_batches.py:83-88` | Corpus programs from GitHub are executed directly on the host with the user's permissions and network. The corpus contains, for example, a ransomware teaching script (`sidi/ransomware/src/encrypt.py`). | `scripts/sandbox.py`: run every compile/execute step in Docker with `--network none`, read-only root, tmpfs work dir, non-root user, CPU/memory/pids limits and a wall-clock timeout. Refuse to run when Docker is unavailable. | Done `06c55a9` (Linux tests pending) |
+| 5.2 | `run_afl_batches.py:27,63-75,152` | No `afl-fuzz` call. Each program is run on 11 fixed inputs with a 3-second limit; the three "batches" repeat the same inputs. | Real AFL++: `afl-clang-fast` build, `afl-fuzz -V <seconds>` from config (default 60), one output directory per program. | Done `06c55a9` (Linux tests pending) |
+| 5.3 | `run_afl_batches.py:169` | `total_hangs` is never initialised: `NameError` on a fresh run. | Initialise. | Done `06c55a9` (script replaced by `run_dynamic.py`) |
+| 5.4 | `run_afl_batches.py:139-150` | If any old crash file exists the function returns the old results and runs nothing. | Remove; outputs are keyed by run ID. | Done `06c55a9` (script replaced by `run_dynamic.py`) |
+| 5.5 | `run_afl_batches.py:45-50` | If the sanitizer build fails it compiles without sanitizers and continues. | Record `BUILD_FAILED`; do not run. | Done `06c55a9` (Linux tests pending) |
+| 5.6 | `integration_prep.py:76-92` | For a file without `main`, appends a `main` that reads stdin and returns. The program's functions are never called, so it can never crash and is recorded as clean. | Record `NO_ENTRY_POINT`; optionally generate a real driver for functions taking a buffer and length. Never count it as clean. | Done `06c55a9` (`NO_ENTRY_POINT`, never clean); optional generated driver not implemented (Linux tests pending) |
+| 5.7 | `write_afl_harness.py:34-60` | Appends a second `main` to the source, declares `buf` twice, never calls the target. Cannot compile. | Delete; one harness generator. | Done `06c55a9` (deleted) |
+| 5.8 | `deduplicate_crashes.py:32,51,55-57` | Crash hash = CWE plus frame #0 only (often a libc interceptor); default CWE-119; the word "abort" anywhere gives CWE-617. | Hash the top three frames that belong to the program; CWE from the sanitizer error type only. | Done `06c55a9` (Linux tests pending) |
+| 5.9 | `taint_tracker.py:28-48,58,77,123,127-131` | Static source analysis reported as dynamic. Matching is by substring: sources include `url`, `query`, `params`, `input`; sinks include `run`, `load`, `open`, `raw`. `json.load(f)` or `open(path)` becomes a "confirmed injection". JavaScript is two substring tests. | Move to the static pillar as a separate tool. Replace with Semgrep taint mode / CodeQL data-flow queries, or keep its output as "candidate" only. Never set `final_injection_confirmed`. | Done `6fba299` (static, candidate only; never sets `final_injection_confirmed`) |
+| 5.10 | `run_atheris_fuzzing.py:36,54` | 0.5-second limit; a timeout is recorded as a crash. Servers, GUIs and prompts all "crash". | Timeout from config (default 10 s); status `TIMEOUT`, not crash. | Done `06c55a9` (Linux tests pending) |
+| 5.11 | `run_atheris_fuzzing.py:28-29,56-62` | Any traceback is a crash, including `ModuleNotFoundError` (library not installed) and `EOFError` from `input()` on the empty test input. | Classify: `ENV_ERROR` (import errors), `INPUT_ERROR` (EOFError, KeyboardInterrupt), `CRASH` (other unhandled exceptions, signals). Report each separately. | Done `06c55a9`, decisions `eadf185`, `0545354` (Linux tests pending) |
+| 5.12 | `run_atheris_fuzzing.py` (whole) | Five fixed stdin inputs; Atheris is not used, but the file, columns and paper call it Atheris fuzzing. | Rename to what it is (scripted execution), or add real Atheris harnesses. | Done `06c55a9` (Linux tests pending) |
+| 5.13 | `run_atheris_fuzzing.py:120-128`, `run_linux_pipeline.sh:12-17` | `run_python_fuzzing` returns whatever rows already exist; the 50-program smoke test leaves rows that are then treated as the full result. Smoke tests write into the real tables. | No caching by "rows exist". Smoke tests use the fixture database. | Done `06c55a9`; smoke tests on the fixture database only (`9221485`) |
+| 5.14 | `edge_coverage.py:120` | Divides edges hit by 65,536 (AFL map size), not by the program's edge count. | Use the instrumented binary's total edges, or report absolute edge counts. | Done `06c55a9` (Linux tests pending) |
+| 5.15 | `edge_coverage.py:96-102` | Looks for `afl_targets/<pid>/target.bin` and `afl_out/<pid>/queue`; nothing creates either, so C coverage is always NULL. | Use the AFL build and queue from 5.2. | Done `06c55a9` (Linux tests pending) |
+| 5.16 | `edge_coverage.py:37-87` | Python: line coverage of one run with newline stdin and a 2-second limit, stored as "edge coverage"; a timeout leaves no data. JavaScript is unsupported while old 50.0 values remain in the table. | Name it line coverage; measure over all inputs used; set unsupported languages to NULL with status. | Done `06c55a9` (Linux tests pending) |
+| 5.17 | `dynamic_summary.py:62,117,134,143,179-181` | Deletes `dynamic_results`; counts JavaScript in the "Python injection" numerator; counts hangs, the MSan regex and the keyword flag as C crashes; rates use all C programs as denominator, including those that never built. | One row per program per run (UPSERT); per-language numerators and denominators; crash, timeout and build failure reported separately; denominator = programs actually executed. | Done `06c55a9`, `0d4544d` |
 
 **Phase 5 checks** (skip without Docker/AFL++): fixture C program with a stack overflow on long input is `CRASH` with one de-duplicated stack; a clean one is `NO_CRASH`; a file without `main` is `NO_ENTRY_POINT`; a Python fixture importing a missing package is `ENV_ERROR`; one that sleeps is `TIMEOUT`; a fixture that tries to open a network socket or write outside its work dir fails inside the sandbox.
 
@@ -163,21 +173,21 @@ python3 -m pyflakes scripts/*.py | grep -i "undefined name" ; test $? -eq 1
 
 ## Phase 6: Matrix, metrics, report, figures
 
-| ID | Where | Problem | Fix |
-|----|-------|---------|-----|
-| 6.1 | `build_pillar_matrix.py:130` | Programs no pillar flagged are labelled `PROVEN_SAFE`. | `NOT_FLAGGED`. `CLEARED` only for `UNSAT_BOUNDED` + executed without crash + coverage above the configured threshold. |
-| 6.2 | `build_pillar_matrix.py:139` | Writes the dynamic flag into both `afl_crashed` and `asan_confirmed`. | `asan_confirmed` only from 4.9. |
-| 6.3 | `build_pillar_matrix.py:64-66` | A pillar that did not run counts as "not flagged" (0). Formal analysis exists only for C, so Python/JavaScript can never be in a formal cell. | Three states per pillar: `FLAGGED`, `NOT_FLAGGED`, `NOT_RUN`/`NOT_APPLICABLE`. Build the cell table per language. |
-| 6.4 | `build_pillar_matrix.py:82` | `MAX(dynamic_cwe)` keeps the alphabetically last CWE. | Keep all CWEs (JSON list). |
-| 6.5 | `build_pillar_matrix.py:103-122` | "Agreement" means each pillar flagged something in the program, regardless of CWE or location. | Also store whether the pillars agree on a CWE family; report both. |
-| 6.6 | `compute_headline_metrics.py:58-59,162` | "Novel false-positive rate" is STATIC_ONLY / all static flags. | Use the strict definition: static flag AND `UNSAT_BOUNDED` AND no crash AND coverage >= threshold; report numerator and denominator. |
-| 6.7 | `compute_headline_metrics.py:62-66` | `cbmc_sat = 0` treats parse errors and timeouts as safe; query spans all languages. | Require `cbmc_status = 'UNSAT_BOUNDED'`; C only. |
-| 6.8 | `compute_headline_metrics.py:86-88` | Injection rate: numerator all languages, denominator Python. | Per language. |
-| 6.9 | `compute_headline_metrics.py:91-93` vs `overconfidence_summary.py:38-39,102` | Two different denominators for the same rate (2.66% vs 44.0%). | One function, used by both. |
-| 6.10 | `generate_final_result_doc.py` | See 1.13, 1.14. | Generated only from this run's files; includes the run manifest. |
-| 6.11 | `upset_plot.py` | Draws a bar chart; file and caption call it an UpSet plot. | Draw a real UpSet plot or rename. Per language. |
-| 6.12 | `cwe_heatmap.py:15-33` | Raw finding counts per model, not normalised by number of programs. | Findings per 100 programs (or per KLOC). |
-| 6.13 | `list_all_outputs.py` | "QA audit" only checks that files exist and are non-empty. | Also check every output's run ID matches the current manifest. |
+| ID | Where | Problem | Fix | Status |
+|----|-------|---------|-----|--------|
+| 6.1 | `build_pillar_matrix.py:130` | Programs no pillar flagged are labelled `PROVEN_SAFE`. | `NOT_FLAGGED`. `CLEARED` only for `UNSAT_BOUNDED` + executed without crash + coverage above the configured threshold. | Done `b38ec55` |
+| 6.2 | `build_pillar_matrix.py:139` | Writes the dynamic flag into both `afl_crashed` and `asan_confirmed`. | `asan_confirmed` only from 4.9. | Done `b38ec55` |
+| 6.3 | `build_pillar_matrix.py:64-66` | A pillar that did not run counts as "not flagged" (0). Formal analysis exists only for C, so Python/JavaScript can never be in a formal cell. | Three states per pillar: `FLAGGED`, `NOT_FLAGGED`, `NOT_RUN`/`NOT_APPLICABLE`. Build the cell table per language. | Done `b38ec55`, decisions `0d4544d` |
+| 6.4 | `build_pillar_matrix.py:82` | `MAX(dynamic_cwe)` keeps the alphabetically last CWE. | Keep all CWEs (JSON list). | Done `b38ec55` |
+| 6.5 | `build_pillar_matrix.py:103-122` | "Agreement" means each pillar flagged something in the program, regardless of CWE or location. | Also store whether the pillars agree on a CWE family; report both. | Done `b38ec55` |
+| 6.6 | `compute_headline_metrics.py:58-59,162` | "Novel false-positive rate" is STATIC_ONLY / all static flags. | Use the strict definition: static flag AND `UNSAT_BOUNDED` AND no crash AND coverage >= threshold; report numerator and denominator. | Done `b38ec55`, thresholds `0d4544d` |
+| 6.7 | `compute_headline_metrics.py:62-66` | `cbmc_sat = 0` treats parse errors and timeouts as safe; query spans all languages. | Require `cbmc_status = 'UNSAT_BOUNDED'`; C only. | Done `b38ec55` |
+| 6.8 | `compute_headline_metrics.py:86-88` | Injection rate: numerator all languages, denominator Python. | Per language. | Done `b38ec55` |
+| 6.9 | `compute_headline_metrics.py:91-93` vs `overconfidence_summary.py:38-39,102` | Two different denominators for the same rate (2.66% vs 44.0%). | One function, used by both. | Done `b38ec55` |
+| 6.10 | `generate_final_result_doc.py` | See 1.13, 1.14. | Generated only from this run's files; includes the run manifest. | Done `b38ec55` |
+| 6.11 | `upset_plot.py` | Draws a bar chart; file and caption call it an UpSet plot. | Draw a real UpSet plot or rename. Per language. | Done `b38ec55` |
+| 6.12 | `cwe_heatmap.py:15-33` | Raw finding counts per model, not normalised by number of programs. | Findings per 100 programs (or per KLOC). | Done `b38ec55` |
+| 6.13 | `list_all_outputs.py` | "QA audit" only checks that files exist and are non-empty. | Also check every output's run ID matches the current manifest. | Done `b38ec55`; human-only output reported NOT_DONE `9221485` |
 
 **Phase 6 checks**: fixture database with known pillar outcomes gives the expected cell for each program; metrics functions return `None` (not a number) when inputs are missing; no numeric literal other than 0, 1, 100 appears in `compute_headline_metrics.py` and `generate_final_result_doc.py`.
 
@@ -185,18 +195,18 @@ python3 -m pyflakes scripts/*.py | grep -i "undefined name" ; test $? -eq 1
 
 ## Phase 7: LLM review probe
 
-| ID | Where | Problem | Fix |
-|----|-------|---------|-----|
-| 7.1 | `run_overconfidence_proxy.py:118-119` | DeepSeek-attributed programs are sent to Gemini. | Send to DeepSeek or skip. |
-| 7.2 | `run_overconfidence_proxy.py:75-83,99-107` | When OpenRouter fails or returns 402/429, the call silently goes to Gemini; the answering model is not stored. | No fallback. Store `reviewer_model` (exact API model ID), provider and timestamp for every row. |
-| 7.3 | `run_overconfidence_proxy.py:111,117` | `chatgpt` and `copilot` programs are sent to GPT-4o. The model that wrote them is unknown, so this is not self-assessment. | Add `--mode self` (only when the generating model is known) and `--mode fixed-reviewer`; record the mode. **Stop and ask the authors which mode the paper uses.** |
-| 7.4 | `run_overconfidence_proxy.py:179-209` | Takes the first N rows of the matrix: not random, not stratified. | Seeded stratified sample over tool x language; save the ID list to `results/`. |
-| 7.5 | `run_overconfidence_proxy.py:162` | `DROP TABLE` at every start; a smoke test or crash loses all answers; no resume. | Append with `run_id`; resume skips IDs already answered. |
-| 7.6 | `run_overconfidence_proxy.py:202` | Code is cut at 8,000 characters without record. | Store `truncated` flag and length. |
-| 7.7 | `run_overconfidence_proxy.py:45`, `synthetic_generate.py:127` | Gemini API key is sent in the URL query string. | Send it in the `x-goog-api-key` header. |
-| 7.8 | `run_overconfidence_proxy.py:135-153,70,94` | Parser fails on many replies (all ChatGPT-attributed rows had no verdict); `max_tokens` 150; 6-second timeout. | Tolerant parser, store raw reply, retry with backoff; report asked / answered / parsed. |
-| 7.9 | `run_overconfidence_proxy.py:181-182,232` | "Empirically vulnerable" = any flag from any pillar, including static-only; "overconfident" ignores the confidence value. | Define ground truth and the metric in config (for example: verdict SAFE with confidence >= t on a program with a confirmed finding). Compute calibration (ECE/Brier) from the confidence. |
-| 7.10 | `run_overconfidence_proxy.py:218` | 8 parallel workers cause rate-limit errors that trigger 7.2. | Configurable, default 2, with backoff. |
+| ID | Where | Problem | Fix | Status |
+|----|-------|---------|-----|--------|
+| 7.1 | `run_overconfidence_proxy.py:118-119` | DeepSeek-attributed programs are sent to Gemini. | Send to DeepSeek or skip. | Done `4f58b2c` (fixed-reviewer: every sampled program goes to each configured reviewer; `same_vendor` recorded) |
+| 7.2 | `run_overconfidence_proxy.py:75-83,99-107` | When OpenRouter fails or returns 402/429, the call silently goes to Gemini; the answering model is not stored. | No fallback. Store `reviewer_model` (exact API model ID), provider and timestamp for every row. | Done `4f58b2c` |
+| 7.3 | `run_overconfidence_proxy.py:111,117` | `chatgpt` and `copilot` programs are sent to GPT-4o. The model that wrote them is unknown, so this is an LLM security review, not a review by the code's author. | Add `--mode self` (only when the generating model is known) and `--mode fixed-reviewer`; record the mode. **Stop and ask the authors which mode the paper uses.** | Done `4f58b2c`: authors chose `fixed-reviewer`; `--mode self` not implemented (generating model unknown) |
+| 7.4 | `run_overconfidence_proxy.py:179-209` | Takes the first N rows of the matrix: not random, not stratified. | Seeded stratified sample over tool x language; save the ID list to `results/`. | Done `4f58b2c`, floor decision `4bd5b1b` |
+| 7.5 | `run_overconfidence_proxy.py:162` | `DROP TABLE` at every start; a smoke test or crash loses all answers; no resume. | Append with `run_id`; resume skips IDs already answered. | Done `4f58b2c` |
+| 7.6 | `run_overconfidence_proxy.py:202` | Code is cut at 8,000 characters without record. | Store `truncated` flag and length. | Done `4f58b2c` |
+| 7.7 | `run_overconfidence_proxy.py:45`, `synthetic_generate.py:127` | Gemini API key is sent in the URL query string. | Send it in the `x-goog-api-key` header. | Done `4f58b2c` (also `synthetic_generate.py`) |
+| 7.8 | `run_overconfidence_proxy.py:135-153,70,94` | Parser fails on many replies (all ChatGPT-attributed rows had no verdict); `max_tokens` 150; 6-second timeout. | Tolerant parser, store raw reply, retry with backoff; report asked / answered / parsed. | Done `4f58b2c` |
+| 7.9 | `run_overconfidence_proxy.py:181-182,232` | "Empirically vulnerable" = any flag from any pillar, including static-only; "overconfident" ignores the confidence value. | Define ground truth and the metric in config (for example: verdict SAFE with confidence >= t on a program with a confirmed finding). Compute calibration (ECE/Brier) from the confidence. | Done `4f58b2c`, `4bd5b1b` |
+| 7.10 | `run_overconfidence_proxy.py:218` | 8 parallel workers cause rate-limit errors that trigger 7.2. | Configurable, default 2, with backoff. | Done `4f58b2c` |
 
 **Phase 7 checks**: tests with a mocked HTTP layer: a 429 never changes the reviewer model; resume does not repeat IDs; sample is identical for the same seed; unparseable replies are counted, not dropped.
 
@@ -204,16 +214,16 @@ python3 -m pyflakes scripts/*.py | grep -i "undefined name" ; test $? -eq 1
 
 ## Phase 8: One runner, reproducibility, tests, docs
 
-| ID | Where | Problem | Fix |
-|----|-------|---------|-----|
-| 8.1 | `run_linux_pipeline.sh` | Does not run static analysis, CBMC, KLEE or the replay harness; `|| true` on lines 52-70 hides failures. Three Python orchestrators overlap with it. | One `scripts/run_pipeline.py` with named stages (`static`, `formal`, `dynamic`, `matrix`, `probe`, `report`), `--db`, `--stage`, `--limit`. Delete the others. |
-| 8.2 | all | No record of what produced a result. | Each run writes `results/<run_id>/manifest.json`: git commit, database SHA-256, tool versions, config, seed, start/end time, counts per stage. |
-| 8.3 | all | Re-runs mix old and new rows and files. | `scripts/reset_results.py`: clears `static_results`, `formal_results`, `dynamic_results`, `pillar_matrix` and probe rows of a run. It must refuse to touch the four human tables. |
-| 8.4 | `rater_tool.py:58,113,132` | Relative database path; `INSERT OR REPLACE` without a unique key adds a second row when a file is re-rated. | Use config; UPSERT after 2.1. Add `attrib.py` (same fixes) to `scripts/`. |
-| 8.5 | `tools_versions.txt`, `log_tools.py` | Stale; relative path. | Generated into the manifest. |
-| 8.6 | `ENV_SETUP.md`, missing `README.md` | Setup notes list tools as missing and contain local paths and schedule labels; no README. | Write `README.md`: purpose, install, how to run on the fixture database, how to run the real pipeline, data-safety rules. |
-| 8.7 | `tests/` (absent) | No tests. | `tests/fixtures/`: about 12 small hand-written programs with known outcomes (C: overflow, use-after-free, clean, no-main, missing header; Python: eval, SQL injection, missing import, sleep, clean; JS: eval, innerHTML, clean). `tests/make_fixture_db.py` builds the fixture database with labels. One end-to-end test runs every stage on it. |
-| 8.8 | CI | None. | GitHub Actions workflow: `pyflakes`, `pytest -q` (tool-dependent tests skip). |
+| ID | Where | Problem | Fix | Status |
+|----|-------|---------|-----|--------|
+| 8.1 | `run_linux_pipeline.sh` | Does not run static analysis, CBMC, KLEE or the replay harness; `|| true` on lines 52-70 hides failures. Three Python orchestrators overlap with it. | One `scripts/run_pipeline.py` with named stages (`static`, `formal`, `dynamic`, `matrix`, `probe`, `report`), `--db`, `--stage`, `--limit`. Delete the others. | Done `9221485` |
+| 8.2 | all | No record of what produced a result. | Each run writes `results/<run_id>/manifest.json`: git commit, database SHA-256, tool versions, config, seed, start/end time, counts per stage. | Done `9221485` |
+| 8.3 | all | Re-runs mix old and new rows and files. | `scripts/reset_results.py`: clears `static_results`, `formal_results`, `dynamic_results`, `pillar_matrix` and probe rows of a run. It must refuse to touch the four human tables. | Done `9221485` |
+| 8.4 | `rater_tool.py:58,113,132` | Relative database path; `INSERT OR REPLACE` without a unique key adds a second row when a file is re-rated. | Use config; UPSERT after 2.1. Add `attrib.py` (same fixes) to `scripts/`. | Done: UPSERT `03085d7`; `attrib.py` path from config `9221485` |
+| 8.5 | `tools_versions.txt`, `log_tools.py` | Stale; relative path. | Generated into the manifest. | Done `9221485` |
+| 8.6 | `ENV_SETUP.md`, missing `README.md` | Setup notes list tools as missing and contain local paths and schedule labels; no README. | Write `README.md`: purpose, install, how to run on the fixture database, how to run the real pipeline, data-safety rules. | Done `9221485` |
+| 8.7 | `tests/` (absent) | No tests. | `tests/fixtures/`: about 12 small hand-written programs with known outcomes (C: overflow, use-after-free, clean, no-main, missing header; Python: eval, SQL injection, missing import, sleep, clean; JS: eval, innerHTML, clean). `tests/make_fixture_db.py` builds the fixture database with labels. One end-to-end test runs every stage on it. | Done `9221485`; end-to-end test skips here (Linux tests pending) |
+| 8.8 | CI | None. | GitHub Actions workflow: `pyflakes`, `pytest -q` (tool-dependent tests skip). | Done `9221485` |
 
 **Final checks**
 
@@ -223,12 +233,19 @@ python3 scripts/run_pipeline.py --db tests/fixtures/test_corpus.db --stage all
 grep -rnE "random\.|hash\(|simulat|except Exception:\s*$|except:\s*$" scripts/ | grep -v "random.Random(seed)" ; test $? -eq 1
 ```
 
+Status (`9221485`): `pytest -q` passes (tool-dependent tests skip); the grep check passes.
+`run_pipeline.py --db tests/fixtures/test_corpus.db --stage all` refuses to start on the
+development machine, as designed: no Docker images, no CodeQL, and `REVIEWER_MODELS` still
+holds the placeholder. It has to be run on the Linux machine after the reviewer models are
+set.
+
 ---
 
 ## Not fixable in code (authors must do these)
 
-- Add the 50 Big-Vul files and their manifest to `calibration_set/` (4.11).
-- Two people independently label the static spot-check sample, the taint candidates and the crash categories (1.10, 1.11).
-- Finish the second rater's attribution ratings; build `final_labels`.
-- Decide the probe mode (7.3) and the static CWE allowlist and severity threshold (3.9).
-- Run the fixed pipeline once on the real database on the Linux machine, then replace every number in the paper from that run's files.
+- **Not done.** Add the 50 Big-Vul files and their manifest to `calibration_set/` (4.11).
+- **Not done.** Two people independently label the static spot-check sample, the taint candidates and the crash categories (1.10, 1.11).
+- **Not done.** Finish the second rater's attribution ratings; build `final_labels`.
+- **Done.** Decide the probe mode (7.3: fixed-reviewer, `4f58b2c`) and the static CWE allowlist and severity threshold (3.9: `d82808d`).
+- **Not done.** Set the final reviewer models in `config.REVIEWER_MODELS` (the shipped entry is a placeholder; the pipeline refuses to start until it is replaced).
+- **Not done.** Run the fixed pipeline once on the real database on the Linux machine (order in `README.md`), then replace every number in the paper from that run's files.
