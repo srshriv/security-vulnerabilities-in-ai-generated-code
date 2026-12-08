@@ -4,7 +4,7 @@ synthetic_generate.py
 Generates synthetic AI code samples using temperature=0 across 4 frontier models:
   - OpenAI: GPT-4o (OPENAI_API_KEY)
   - Anthropic: Claude 3.5 / 3.7 Sonnet (ANTHROPIC_API_KEY)
-  - Google: Gemini 2.5 / 1.5 Pro (GEMINI_API_KEY or GOOGLE_API_KEY)
+  - Google: model from config.SYNTHETIC_GEMINI_MODEL (GEMINI_API_KEY or GOOGLE_API_KEY)
   - DeepSeek: model and provider from config (DEEPSEEK_API_KEY or OPENROUTER_API_KEY)
 
 Reads prompts from securityeval_extended.json.
@@ -13,9 +13,12 @@ Inserts outputs into corpus.db (raw_files) tagged with:
   generator_model_requested = the model ID sent, generator_model_reported = the model ID
   the API reply names (a reply that names none is not stored).
 
-DeepSeek (author decision, Phase 8): model ID and provider come from
-config.SYNTHETIC_DEEPSEEK_MODEL / SYNTHETIC_DEEPSEEK_PROVIDER, which have no default; the
-script refuses to run while either is unset. No fallback between providers.
+DeepSeek and Gemini (author decisions, Phase 8): model IDs (and the DeepSeek provider) come
+from config.SYNTHETIC_DEEPSEEK_MODEL / SYNTHETIC_DEEPSEEK_PROVIDER / SYNTHETIC_GEMINI_MODEL,
+which have no default. A run is refused when it would generate with a model whose values are
+unset, or when a label does not name its configured model (label_matches_model). No
+fallback between providers or models: a failed call is reported, nothing else is tried.
+OpenAI and Anthropic model IDs are fixed in OPENAI_MODEL / ANTHROPIC_MODEL.
 """
 
 import json
@@ -96,12 +99,12 @@ def _chat_completion(url, api_key, model, prompt, label):
 def call_openai_gpt4o(prompt):
     api_key = os.getenv('OPENAI_API_KEY')
     if not api_key:
-        return None, "OPENAI_API_KEY not set", "gpt-4o", None
-    return _chat_completion("https://api.openai.com/v1/chat/completions", api_key, "gpt-4o", prompt, "OpenAI")
+        return None, "OPENAI_API_KEY not set", OPENAI_MODEL, None
+    return _chat_completion("https://api.openai.com/v1/chat/completions", api_key, OPENAI_MODEL, prompt, "OpenAI")
 
 
 def call_anthropic_claude(prompt):
-    model = "claude-3-5-sonnet-20241022"
+    model = ANTHROPIC_MODEL
     api_key = os.getenv('ANTHROPIC_API_KEY')
     if not api_key:
         return None, "ANTHROPIC_API_KEY not set", model, None
@@ -134,41 +137,30 @@ def call_anthropic_claude(prompt):
 
 
 def call_google_gemini(prompt):
+    """One Gemini model from config.SYNTHETIC_GEMINI_MODEL (author decision, Phase 8): no
+    fallback list; a failed call returns the error."""
+    model = config.SYNTHETIC_GEMINI_MODEL
     api_key = os.getenv('GEMINI_API_KEY') or os.getenv('GOOGLE_API_KEY')
     if not api_key:
-        return None, "GEMINI_API_KEY or GOOGLE_API_KEY not set", None, None
-
-    model_candidates = [
-        "gemini-flash-latest",
-        "gemini-3.1-flash-lite-preview",
-        "gemini-2.5-flash",
-        "gemini-2.5-pro"
-    ]
-
-    last_err = None
-    for model in model_candidates:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        payload = {
-            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.0}
-        }
-        try:
-            # the key goes in a header, never in the URL (FIX_PLAN 7.7)
-            resp = requests.post(url, headers={"x-goog-api-key": api_key}, json=payload, timeout=30)
-        except requests.RequestException as e:
-            last_err = f"Network error: {e}"
-            continue
-        if resp.status_code != 200:
-            last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
-            continue
-        data = resp.json()
-        reported = _reply_model(data, "modelVersion")
-        if reported is None:
-            return None, f"Gemini reply ({model}) names no model; not stored", model, None
-        return strip_markdown(data['candidates'][0]['content']['parts'][0]['text']), None, model, reported
-
-    return None, last_err, None, None
+        return None, "GEMINI_API_KEY or GOOGLE_API_KEY not set", model, None
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {
+        "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.0}
+    }
+    try:
+        # the key goes in a header, never in the URL (FIX_PLAN 7.7)
+        resp = requests.post(url, headers={"x-goog-api-key": api_key}, json=payload, timeout=30)
+    except requests.RequestException as e:
+        return None, f"Gemini network error: {e}", model, None
+    if resp.status_code != 200:
+        return None, f"Gemini HTTP {resp.status_code}: {resp.text[:200]}", model, None
+    data = resp.json()
+    reported = _reply_model(data, "modelVersion")
+    if reported is None:
+        return None, "Gemini reply names no model; not stored", model, None
+    return strip_markdown(data['candidates'][0]['content']['parts'][0]['text']), None, model, reported
 
 
 DEEPSEEK_ENDPOINTS = {
@@ -177,24 +169,74 @@ DEEPSEEK_ENDPOINTS = {
 }
 
 
-def require_deepseek_config():
-    """(provider, model) from config; exits when either is unset or the provider is unknown."""
-    model, provider = config.SYNTHETIC_DEEPSEEK_MODEL, config.SYNTHETIC_DEEPSEEK_PROVIDER
+OPENAI_MODEL = "gpt-4o"
+ANTHROPIC_MODEL = "claude-3-5-sonnet-20241022"
+
+
+def deepseek_config_problems():
     problems = []
+    model, provider = config.SYNTHETIC_DEEPSEEK_MODEL, config.SYNTHETIC_DEEPSEEK_PROVIDER
     if not (isinstance(model, str) and model.strip()):
         problems.append("config.SYNTHETIC_DEEPSEEK_MODEL is not set (exact API model ID, no default)")
     if provider not in config.SYNTHETIC_DEEPSEEK_PROVIDERS:
         problems.append(f"config.SYNTHETIC_DEEPSEEK_PROVIDER is {provider!r}; set it to one of "
                         f"{', '.join(config.SYNTHETIC_DEEPSEEK_PROVIDERS)}")
+    return problems
+
+
+def gemini_config_problems():
+    model = config.SYNTHETIC_GEMINI_MODEL
+    if not (isinstance(model, str) and model.strip()):
+        return ["config.SYNTHETIC_GEMINI_MODEL is not set (exact API model ID, no default)"]
+    return []
+
+
+def configured_model(label):
+    """(model ID the label's handler requests or None, [configuration problems])."""
+    handler = MODEL_DISPATCH[label]
+    if handler is call_openai_gpt4o:
+        return OPENAI_MODEL, []
+    if handler is call_anthropic_claude:
+        return ANTHROPIC_MODEL, []
+    if handler is call_google_gemini:
+        problems = gemini_config_problems()
+        return (None if problems else config.SYNTHETIC_GEMINI_MODEL.strip()), problems
+    if handler is call_deepseek_coder:
+        problems = deepseek_config_problems()
+        return (None if problems else config.SYNTHETIC_DEEPSEEK_MODEL.strip()), problems
+    raise KeyError(label)
+
+
+def _tokens(text):
+    return [t for t in re.split(r"[-._]", text.lower()) if t]
+
+
+def label_matches_model(label, model):
+    """True when the label's tokens (split on - . _) appear in order among the tokens of the
+    model ID (provider prefix before '/' dropped): 'claude-sonnet' matches
+    'claude-3-5-sonnet-20241022', 'deepseek-coder' does not match 'deepseek-chat'."""
+    want, have = _tokens(label), iter(_tokens(model.rsplit("/", 1)[-1]))
+    return all(any(t == h for h in have) for t in want)
+
+
+def check_run_config(labels):
+    """Exit unless every label of the run has its model values set and names its model.
+    Labels of models that are not part of the run are not checked."""
+    problems = []
+    for label in labels:
+        model, missing = configured_model(label)
+        problems += [f"{label}: {m}" for m in missing]
+        if model is not None and not label_matches_model(label, model):
+            problems.append(f"{label}: the ai_tool label does not name the configured model {model!r}; "
+                            f"new files must carry a label that names their model")
     if problems:
         sys.exit("ERROR: synthetic generation refused; nothing was generated.\n  " + "\n  ".join(problems)
-                 + "\n  Set them in scripts/config.py (Synthetic generation).")
-    return provider, model.strip()
+                 + "\n  Model values are in scripts/config.py (Synthetic generation).")
 
 
 def call_deepseek_coder(prompt):
     """DeepSeek model and provider from config (author decision, Phase 8); no fallback."""
-    provider, model = require_deepseek_config()
+    provider, model = config.SYNTHETIC_DEEPSEEK_PROVIDER, config.SYNTHETIC_DEEPSEEK_MODEL
     url, key_var, label = DEEPSEEK_ENDPOINTS[provider]
     api_key = os.getenv(key_var)
     if not api_key:
@@ -233,7 +275,6 @@ def check_keys():
 
 
 def run_synthetic_generation(limit=None, selected_models=None):
-    require_deepseek_config()
     if not os.path.exists(PROMPTS_FILE):
         print(f"Error: Prompts file not found at {PROMPTS_FILE}. Run extend_securityeval.py first.")
         sys.exit(1)
@@ -252,11 +293,13 @@ def run_synthetic_generation(limit=None, selected_models=None):
         if os.getenv('OPENAI_API_KEY'): models_to_run.append('gpt-4o')
         if os.getenv('ANTHROPIC_API_KEY'): models_to_run.append('claude-sonnet')
         if os.getenv('GEMINI_API_KEY') or os.getenv('GOOGLE_API_KEY'): models_to_run.append('gemini-2.5-pro')
-        if os.getenv(DEEPSEEK_ENDPOINTS[config.SYNTHETIC_DEEPSEEK_PROVIDER][1]): models_to_run.append('deepseek-coder')
-        
+        if os.getenv('DEEPSEEK_API_KEY') or os.getenv('OPENROUTER_API_KEY'): models_to_run.append('deepseek-coder')
+
         if not models_to_run:
             print("Error: No API keys found in .env. Please configure at least one API key.")
             sys.exit(1)
+
+    check_run_config(models_to_run)
 
     conn = connect()
     conn.execute('PRAGMA journal_mode=WAL')
@@ -334,8 +377,9 @@ def run_synthetic_generation(limit=None, selected_models=None):
                     total_inserted += 1
                     print(f"  [{model}] {prompt_id} ({cwe}): Generated & stored by {reported} "
                           f"({len(attributed_code.encode('utf-8'))} bytes)")
-                except sqlite3.IntegrityError:
-                    pass
+                except sqlite3.IntegrityError as e:
+                    total_failed += 1
+                    print(f"  [{model}] {prompt_id} ({cwe}): NOT STORED, row already exists ({e})")
             elif status == "FAILED":
                 total_failed += 1
                 print(res)

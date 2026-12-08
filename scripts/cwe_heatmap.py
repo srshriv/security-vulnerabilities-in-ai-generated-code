@@ -12,6 +12,7 @@ Writes results/cwe_heatmap_<variant>.png with the static run ID in its PNG metad
 import sys
 
 import config
+import model_verification
 import run_manifest
 import static_flag
 from build_pillar_matrix import static_run
@@ -40,8 +41,11 @@ def per_100(den, num, cwes):
 
 
 def generate_heatmap(variant, setting, include_author_mapping, conn, s_run):
+    unverified = model_verification.unverified_ids(conn)
     programs = {p: (str(t), l) for p, t, l in
-                conn.execute(f"SELECT program_id, attributed_tool, language FROM {config.ANALYSIS_SET}")}
+                conn.execute(f"SELECT program_id, attributed_tool, language FROM {config.ANALYSIS_SET}")
+                if p not in unverified}
+    print(model_verification.note(len(unverified), f"heatmap ({variant})"))
     den, num = table(static_flag.load_findings(conn), programs, static_flag.static_ran(conn),
                      setting, include_author_mapping)
     totals = {}

@@ -50,6 +50,7 @@ import sys
 
 import config
 import metrics
+import model_verification
 import run_manifest
 from build_pillar_matrix import VARIANT_SUFFIX, cleared
 from config import RESULTS_DIR, connect
@@ -167,14 +168,18 @@ def language_block(rows, language):
     return out
 
 
-def compute(rows):
-    """{language: block} with by_attributed_tool, from pillar_matrix rows (dicts)."""
+def compute(rows, unverified=frozenset()):
+    """{language: block} with by_attributed_tool, from pillar_matrix rows (dicts). Programs in
+    `unverified` (model unverified synthetic programs) count in the language block but are
+    left out of by_attributed_tool (model_unverified_excluded says how many)."""
     out = {}
     for lang in sorted({r["language"] for r in rows}):
         lrows = [r for r in rows if r["language"] == lang]
         b = language_block(lrows, lang)
-        b["by_attributed_tool"] = {str(t): language_block([r for r in lrows if r["model"] == t], lang)
-                                   for t in sorted({r["model"] for r in lrows}, key=str)}
+        mrows, n_out = model_verification.split(lrows, unverified)
+        b["model_unverified_excluded"] = n_out
+        b["by_attributed_tool"] = {str(t): language_block([r for r in mrows if r["model"] == t], lang)
+                                   for t in sorted({r["model"] for r in mrows}, key=str)}
         out[lang] = b
     return out
 
@@ -216,10 +221,12 @@ def compute_headline_metrics():
     if not rows:
         conn.close()
         raise SystemExit("ERROR: pillar_matrix is empty. Run build_pillar_matrix.py first.")
-    languages = compute(rows)
+    unverified = model_verification.unverified_ids(conn)
+    languages = compute(rows, unverified)
+    n_unverified = sum(b["model_unverified_excluded"] for b in languages.values())
     review_run = metrics.select_review_run(conn)
     review = ({"review_run_id": review_run, "mode": config.REVIEW_MODE,
-               "by_reviewer": metrics.review_by_reviewer(metrics.load_review_rows(conn, review_run))}
+               "by_reviewer": metrics.review_by_reviewer(metrics.load_review_rows(conn, review_run), unverified)}
               if review_run else "NOT RUN")
     conn.close()
     full_run, full_run_source, full_run_reasons = run_manifest.full_run_status(manifest, review_run)
@@ -231,6 +238,8 @@ def compute_headline_metrics():
         "full_run": full_run,
         "full_run_pipeline_run": full_run_source,
         "full_run_reasons": full_run_reasons,
+        "analysis_source": manifest.get("analysis_source"),
+        "model_unverified_excluded_from_per_model": n_unverified,
         "input_runs": manifest["input_runs"],
         "programs": len(rows),
         "formal_variants": list(config.FORMAL_VARIANTS),
@@ -239,6 +248,7 @@ def compute_headline_metrics():
         "llm_review": review,
     }
     per_model = {"run_id": run_id, "full_run": full_run, "full_run_reasons": full_run_reasons,
+                 "model_unverified_excluded": n_unverified,
                  "by_language": {lang: b["by_attributed_tool"] for lang, b in languages.items()}}
 
     json_path = os.path.join(RESULTS_DIR, "headline_metrics.json")
@@ -260,6 +270,7 @@ def compute_headline_metrics():
         print(f"\n{lang}: {b['programs']} programs, pillars {', '.join(b['pillars'])}")
         for variant, v in b["variants"].items():
             print(f"  [{variant}] classification {v['classification']}")
+    print(model_verification.note(n_unverified, "per attributed tool numbers and vendor-relation groups"))
     print(f"\nSaved {json_path}\n      {model_path}\n      {csv_path}")
     print("=" * 100)
 

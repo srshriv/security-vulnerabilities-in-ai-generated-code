@@ -644,16 +644,39 @@ REVIEW_METRIC_DECIMALS = 4            # ECE and Brier
 # ---------------------------------------------------------------------------
 # Synthetic generation (synthetic_generate.py)
 # ---------------------------------------------------------------------------
-# Author decision (Phase 8): the DeepSeek model is not chosen in code. Both values are
-# required and have no default; synthetic_generate.py refuses to run while either is None.
-#   SYNTHETIC_DEEPSEEK_MODEL     exact API model ID sent with every DeepSeek request
+# Author decisions (Phase 8): no model is chosen in code for DeepSeek or Gemini. These values
+# are required and have no default; synthetic_generate.py refuses a run that would generate
+# with a model whose values are unset (a GPT-only run needs neither).
+#   SYNTHETIC_DEEPSEEK_MODEL     exact API model ID of every DeepSeek request
 #                                (DeepSeek API IDs look like "deepseek-chat"; OpenRouter IDs
 #                                like "deepseek/deepseek-chat")
 #   SYNTHETIC_DEEPSEEK_PROVIDER  where it is sent: "deepseek" (api.deepseek.com,
 #                                DEEPSEEK_API_KEY) or "openrouter" (openrouter.ai,
 #                                OPENROUTER_API_KEY). No fallback from one to the other.
-# Every generated file stores the model ID requested (raw_files.generator_model_requested)
-# and the model ID the API reply names (raw_files.generator_model_reported).
+#   SYNTHETIC_GEMINI_MODEL       exact Gemini API model ID. One model, no fallback list: a
+#                                failed call returns the error.
+# The ai_tool label of a new file must name its configured model, otherwise the run is
+# refused (label_matches_model in synthetic_generate.py: the label's tokens, split on - . _,
+# appear in order among the model ID's tokens; e.g. "deepseek-coder" does not match
+# "deepseek-chat"). Every generated file stores the model ID requested
+# (raw_files.generator_model_requested) and the model ID the API reply names
+# (raw_files.generator_model_reported).
 SYNTHETIC_DEEPSEEK_MODEL = None
 SYNTHETIC_DEEPSEEK_PROVIDER = None
 SYNTHETIC_DEEPSEEK_PROVIDERS = ("deepseek", "openrouter")
+SYNTHETIC_GEMINI_MODEL = None
+
+# ---------------------------------------------------------------------------
+# Source of the analysed programs (author decision, Phase 8): GitHub rows and synthetic rows
+# are never pooled into one number. A row is SYNTHETIC when raw_files.repo_name =
+# 'SYNTHETIC' (synthetic_generate.py), otherwise GITHUB; filtered_files.source must agree.
+# analysis_set holds the programs of ANALYSIS_SOURCE only, so every number of a run is over
+# one source; the source is recorded in the matrix manifest and every report. A synthetic
+# analysis is a separate run (ANALYSIS_SOURCE=SYNTHETIC) on its own copy of the database
+# and its own RESULTS_DIR (static and formal tables are replaced per run).
+# Synthetic rows without a recorded model ID (raw_files.generator_model_reported NULL, i.e.
+# generated before it was stored) are "model unverified" (analysis_set.model_verified = 0):
+# every per-model (per attributed tool) number leaves them out and says how many it left out.
+# GitHub rows: model_verified NULL (their tool comes from the attribution comment).
+ANALYSIS_SOURCES = ("GITHUB", "SYNTHETIC")
+ANALYSIS_SOURCE = os.environ.get("ANALYSIS_SOURCE", "GITHUB")

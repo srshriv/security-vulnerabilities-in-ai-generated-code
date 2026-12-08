@@ -25,6 +25,7 @@ import json
 import sys
 
 import config
+import model_verification
 import static_flag
 from config import connect, results_path
 
@@ -58,6 +59,7 @@ def compute_summary(db_path=None):
     complete = static_flag.static_ran(conn)
     n_complete = sum(1 for p in programs if complete.get(p[0]))
     lines = {pid: loc(content) for pid, _, _, content in programs}
+    unverified = model_verification.unverified_ids(conn)
     findings = static_flag.load_findings(conn)
 
     stored = {}
@@ -98,6 +100,8 @@ def compute_summary(db_path=None):
         flagged_complete = [p for p in counts if complete.get(p)]
         groups = {}
         for pid, lang, tool, _ in programs:
+            if pid in unverified:          # per-model table: model unverified programs left out
+                continue
             g = groups.setdefault((tool, lang), {"programs": 0, "programs_static_complete": 0, "loc": 0,
                                                  "qualifying_findings": 0, "programs_flagged": 0})
             g["programs"] += 1
@@ -132,6 +136,7 @@ def compute_summary(db_path=None):
         "run_id": run_id,
         "programs_in_analysis_set": len(programs),
         "programs_with_every_static_tool_ok": n_complete,
+        "model_unverified_excluded_from_density": len(unverified),
         "tool_status": status,
         "flag_definition": {
             "settings": config.STATIC_FLAG_SETTINGS,
@@ -157,6 +162,7 @@ def compute_summary(db_path=None):
         print(f"  {tool:<12} " + ", ".join(f"{k}={v}" for k, v in sorted(st.items())))
     for name, v in variants.items():
         print(f"  {name:<34} flagged={v['programs_flagged']:<6} qualifying findings={v['qualifying_findings']}")
+    print("  " + model_verification.note(len(unverified), "per attributed tool density table"))
     print(f"Written: {json_path}, {csv_path}")
     return summary
 

@@ -8,6 +8,7 @@ kappa is not part of this table; see kappa_report.py.
 
 import pandas as pd
 
+import model_verification
 from config import connect, results_path
 
 
@@ -21,11 +22,14 @@ def generate_pure_corpus_table():
         language,
         COUNT(*) as total_programs
     FROM analysis_set
+    WHERE model_verified IS NOT 0
     GROUP BY source, attributed_tool, language
     ORDER BY language ASC, total_programs DESC
     """
     df = pd.read_sql_query(query, conn)
+    n_unverified = len(model_verification.unverified_ids(conn))
     conn.close()
+    print(model_verification.note(n_unverified, "corpus table (per attributed tool)"))
 
     output_path = results_path('corpus_table.csv')
     df.to_csv(output_path, index=False)

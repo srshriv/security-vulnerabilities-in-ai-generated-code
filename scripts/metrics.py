@@ -199,14 +199,18 @@ def load_review_rows(conn, review_run_id):
     return out
 
 
-def review_by_reviewer(rows):
-    """{reviewer_model: review_metrics(...) + same_vendor / cross_vendor split}."""
+def review_by_reviewer(rows, unverified=frozenset()):
+    """{reviewer_model: review_metrics(...) + same_vendor / cross_vendor split}. The vendor
+    relation comes from the attributed tool, so programs in `unverified` (model unverified
+    synthetic programs) are left out of the split (model_unverified_excluded)."""
     out = {}
     for model in sorted({r["reviewer_model"] for r in rows}):
         mine = [r for r in rows if r["reviewer_model"] == model]
         m = review_metrics(mine)
+        verified = [r for r in mine if r["program_id"] not in unverified]
+        m["model_unverified_excluded"] = len(mine) - len(verified)
         m["by_vendor_relation"] = {
-            name: review_metrics([r for r in mine if r["same_vendor"] == val])
+            name: review_metrics([r for r in verified if r["same_vendor"] == val])
             for name, val in (("same_vendor", 1), ("cross_vendor", 0), ("vendor_unknown", None))}
         out[model] = m
     return out

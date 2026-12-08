@@ -29,17 +29,21 @@ import os
 
 import config
 import metrics
+import model_verification
 import run_manifest
 
 
-def groups(rows):
-    """[(group_type, group, rows)] for one reviewer's rows."""
+def groups(rows, unverified=frozenset()):
+    """[(group_type, group, rows)] for one reviewer's rows. Vendor-relation and attributed-tool
+    groups leave out model unverified synthetic programs (`unverified`)."""
+    verified = [r for r in rows if r["program_id"] not in unverified]
     out = [("all", "all", rows)]
     for name, val in (("same_vendor", 1), ("cross_vendor", 0), ("vendor_unknown", None)):
-        out.append(("vendor_relation", name, [r for r in rows if r["same_vendor"] == val]))
-    for key, gtype in (("language", "language"), ("attributed_tool", "attributed_tool")):
-        for v in sorted({r[key] for r in rows}, key=str):
-            out.append((gtype, v, [r for r in rows if r[key] == v]))
+        out.append(("vendor_relation", name, [r for r in verified if r["same_vendor"] == val]))
+    for v in sorted({r["language"] for r in rows}, key=str):
+        out.append(("language", v, [r for r in rows if r["language"] == v]))
+    for v in sorted({r["attributed_tool"] for r in verified}, key=str):
+        out.append(("attributed_tool", v, [r for r in verified if r["attributed_tool"] == v]))
     return out
 
 
@@ -49,12 +53,14 @@ def summarize(conn, review_run_id):
                        "started_at, finished_at, config_json FROM llm_review_runs WHERE run_id=?", (review_run_id,)).fetchone()
     sampled = conn.execute("SELECT COUNT(*) FROM llm_review_sample WHERE run_id=?", (review_run_id,)).fetchone()[0]
     reviewers = json.loads(run[1])
+    unverified = model_verification.unverified_ids(conn)
     by_reviewer = {}
     for m in reviewers:
         mine = [r for r in rows if r["reviewer_model"] == m["model"]]
         block = {"provider": m["provider"], "vendor": m["vendor"], "sampled_programs": sampled,
-                 "not_asked": sampled - len(mine), "groups": {}}
-        for gtype, g, grows in groups(mine):
+                 "not_asked": sampled - len(mine), "groups": {},
+                 "model_unverified_excluded": sum(1 for r in mine if r["program_id"] in unverified)}
+        for gtype, g, grows in groups(mine, unverified):
             block["groups"].setdefault(gtype, {})[str(g)] = metrics.review_metrics(grows)
         by_reviewer[m["model"]] = block
     return {
@@ -137,6 +143,8 @@ def main(review_run_id=None):
           f"matrix run {summary['run_id']}")
     for model, block in summary["by_reviewer"].items():
         a = block["groups"]["all"]["all"]
+        print("  " + model_verification.note(block["model_unverified_excluded"],
+                                             "attributed-tool and vendor-relation groups"))
         print(f"  {model}: asked {a['asked']}, answered {a['answered']}, parsed {a['parsed']} "
               f"(verdict only {a['verdict_only']}, unparseable {a['unparseable']}); not asked {block['not_asked']}")
         for level, lv in a["levels"].items():

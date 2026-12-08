@@ -44,6 +44,7 @@ the run manifest (results/run_manifest.json, results/matrix/<run_id>/manifest.js
 import argparse
 import csv
 import json
+import sqlite3
 import sys
 from datetime import datetime, timezone
 
@@ -277,6 +278,21 @@ MATRIX_COLUMNS = (
 )
 
 
+def analysis_source(conn):
+    """The one source (GITHUB or SYNTHETIC) of the analysis set; exits when it holds both or
+    when the view predates the source split (author decision, Phase 8: never pooled)."""
+    try:
+        sources = sorted(r[0] for r in conn.execute(f"SELECT DISTINCT source FROM {config.ANALYSIS_SET}"))
+        conn.execute(f"SELECT model_verified FROM {config.ANALYSIS_SET} LIMIT 0")
+    except sqlite3.OperationalError as e:
+        sys.exit(f"ERROR: {config.ANALYSIS_SET} predates the source split ({e}). "
+                 f"Run scripts/migrate.py, then scripts/build_analysis_set.py.")
+    if len(sources) > 1:
+        sys.exit(f"ERROR: {config.ANALYSIS_SET} holds programs of several sources {sources}; GitHub and "
+                 f"synthetic programs are never pooled. Rebuild it with scripts/build_analysis_set.py.")
+    return sources[0] if sources else config.ANALYSIS_SOURCE
+
+
 def build_matrix(run_id=None, dynamic_run=None):
     print("=" * 70)
     print("BUILDING PILLAR MATRIX (per language)")
@@ -286,6 +302,8 @@ def build_matrix(run_id=None, dynamic_run=None):
     started = datetime.now(timezone.utc)
     run_id = run_id or "matrix-" + started.strftime("%Y%m%dT%H%M%S%fZ")
 
+    source = analysis_source(conn)
+    print(f"source   : {source} (GitHub and synthetic programs are never pooled)")
     s_run = static_run(conn)
     f_run = formal_run(conn)
     d_run = dynamic_common.select_run(conn, dynamic_run, required=False)
@@ -329,6 +347,7 @@ def build_matrix(run_id=None, dynamic_run=None):
         "database": config.CORPUS_DB,
         "languages": languages,
         "programs": len(rows),
+        "analysis_source": source,
         "input_runs": {"static": s_run, "formal": f_run, "dynamic": d_run},
         "config": {
             "PILLARS_BY_LANGUAGE": config.PILLARS_BY_LANGUAGE,

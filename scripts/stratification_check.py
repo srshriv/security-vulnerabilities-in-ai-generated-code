@@ -1,3 +1,4 @@
+import model_verification
 from config import CORPUS_DB, connect
 
 DB_PATH = CORPUS_DB
@@ -19,10 +20,12 @@ def run_stratification_check():
         FROM analysis_set
         WHERE language = 'C'
         AND compile_status IN ('COMPILED', 'REPAIR_COMPILED')
+        AND model_verified IS NOT 0
         GROUP BY attributed_tool
         ORDER BY cnt DESC
     ''').fetchall()
 
+    print("  " + model_verification.note(len(model_verification.unverified_ids(c)), "per attributed tool counts"))
     if not model_counts:
         print("  No C programs in analysis_set yet.")
     else:
@@ -55,6 +58,7 @@ def run_stratification_check():
         FROM analysis_set
         WHERE source = 'SYNTHETIC'
         AND cwe_target IS NOT NULL
+        AND model_verified IS NOT 0
         GROUP BY cwe_target, attributed_tool
         ORDER BY cwe_target, attributed_tool
     ''').fetchall()

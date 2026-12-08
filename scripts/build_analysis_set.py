@@ -11,6 +11,13 @@ Creates two views (replacing earlier versions of them; no table is touched):
       attributed_tool = filtered_files.model (a product/tool name such as copilot or
       chatgpt, not necessarily a model).
 
+  Source (author decision, Phase 8): only programs of one source, config.ANALYSIS_SOURCE
+  (GITHUB or SYNTHETIC; --source overrides): GitHub and synthetic rows are never pooled. A row
+  is SYNTHETIC when raw_files.repo_name = 'SYNTHETIC'; a filtered_files.source that disagrees
+  stops the build. model_verified: synthetic rows 1 when the generating model ID was
+  recorded (raw_files.generator_model_reported), 0 otherwise ("model unverified": left out
+  of every per-model number); NULL for GitHub rows.
+
   analysis_set_c_runnable
       C rows of analysis_set with compile_status COMPILED or REPAIR_COMPILED. Every
       step that compiles or executes C code selects from this view.
@@ -36,7 +43,11 @@ SELECT f.id,
        f.language,
        f.model,
        f.model AS attributed_tool,
-       f.source,
+       CASE WHEN r.repo_name = 'SYNTHETIC' THEN 'SYNTHETIC' ELSE 'GITHUB' END AS source,
+       CASE WHEN r.repo_name = 'SYNTHETIC'
+            THEN (r.generator_model_reported IS NOT NULL) END AS model_verified,
+       r.generator_model_requested,
+       r.generator_model_reported,
        f.cwe_target,
        f.prompt_id,
        f.compile_status,
@@ -54,6 +65,7 @@ JOIN final_labels fl ON fl.file_id = f.raw_file_id
 WHERE f.stage1 = 'PASSED'
   AND fl.label = 'Y'
   AND f.raw_file_id NOT IN (SELECT file_id FROM corpus_exclusions WHERE file_id IS NOT NULL)
+  AND (CASE WHEN r.repo_name = 'SYNTHETIC' THEN 'SYNTHETIC' ELSE 'GITHUB' END) = '{{source}}'
 """
 
 C_RUNNABLE_SQL = f"""
@@ -65,7 +77,9 @@ WHERE language = 'C' AND compile_status IN ('COMPILED', 'REPAIR_COMPILED')
 REQUIRED_TABLES = ("raw_files", "filtered_files", "final_labels", "corpus_exclusions")
 
 
-def build(db_path):
+def build(db_path, source=None):
+    """Create the views for one source (default config.ANALYSIS_SOURCE); returns statistics."""
+    source = source or config.ANALYSIS_SOURCE
     conn = config.connect(db_path)
     have = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if "final_labels" not in have:
@@ -75,8 +89,19 @@ def build(db_path):
     if missing:
         sys.exit(f"ERROR: missing table(s): {', '.join(missing)}. Run scripts/migrate.py first.")
     cols = {r[1] for r in conn.execute("PRAGMA table_info(filtered_files)")}
-    if "repaired_content" not in cols:
-        sys.exit("ERROR: filtered_files.repaired_content missing. Run scripts/migrate.py first.")
+    raw_cols = {r[1] for r in conn.execute("PRAGMA table_info(raw_files)")}
+    if "repaired_content" not in cols or "generator_model_reported" not in raw_cols:
+        sys.exit("ERROR: filtered_files.repaired_content or raw_files.generator_model_reported missing. "
+                 "Run scripts/migrate.py first.")
+    if source not in config.ANALYSIS_SOURCES:
+        sys.exit(f"ERROR: analysis source {source!r} unknown; choose one of {', '.join(config.ANALYSIS_SOURCES)}.")
+    mismatch = conn.execute(
+        "SELECT COUNT(*) FROM filtered_files f JOIN raw_files r ON r.id = f.raw_file_id "
+        "WHERE f.source IS NOT NULL AND f.source != (CASE WHEN r.repo_name = 'SYNTHETIC' "
+        "THEN 'SYNTHETIC' ELSE 'GITHUB' END)").fetchone()[0]
+    if mismatch:
+        sys.exit(f"ERROR: {mismatch} filtered_files row(s) have a source that disagrees with raw_files.repo_name "
+                 f"('SYNTHETIC' = synthetic, anything else = GitHub). Views not changed.")
     if conn.execute("SELECT COUNT(*) FROM final_labels").fetchone()[0] == 0:
         sys.exit("ERROR: final_labels is empty. Run attrib.py finalize first.")
 
@@ -84,7 +109,7 @@ def build(db_path):
     conn.execute("BEGIN IMMEDIATE")
     conn.execute(f"DROP VIEW IF EXISTS {config.ANALYSIS_SET_C_RUNNABLE}")
     conn.execute(f"DROP VIEW IF EXISTS {config.ANALYSIS_SET}")
-    conn.execute(ANALYSIS_SET_SQL)
+    conn.execute(ANALYSIS_SET_SQL.replace("{source}", source))
     conn.execute(C_RUNNABLE_SQL)
     unrepaired = conn.execute(
         f"SELECT COUNT(*) FROM {config.ANALYSIS_SET} f JOIN filtered_files ff ON ff.id = f.id "
@@ -97,14 +122,25 @@ def build(db_path):
                  f"Run: python3 scripts/compile_check.py --backfill-repaired")
     conn.execute("COMMIT")
 
+    other = conn.execute(
+        "SELECT CASE WHEN r.repo_name = 'SYNTHETIC' THEN 'SYNTHETIC' ELSE 'GITHUB' END, COUNT(*) "
+        "FROM filtered_files f JOIN raw_files r ON r.id = f.raw_file_id "
+        "JOIN final_labels fl ON fl.file_id = f.raw_file_id "
+        "WHERE f.stage1 = 'PASSED' AND fl.label = 'Y' "
+        "AND f.raw_file_id NOT IN (SELECT file_id FROM corpus_exclusions WHERE file_id IS NOT NULL) "
+        "GROUP BY 1").fetchall()
     stats = {
+        "source": source,
+        "left_out_other_source": {k: n for k, n in other if k != source},
+        "model_unverified": conn.execute(f"SELECT COUNT(*) FROM {config.ANALYSIS_SET} "
+                                         f"WHERE model_verified = 0").fetchone()[0],
         "stage1_passed": conn.execute("SELECT COUNT(*) FROM filtered_files WHERE stage1 = 'PASSED'").fetchone()[0],
         "analysis_set": conn.execute(f"SELECT COUNT(*) FROM {config.ANALYSIS_SET}").fetchone()[0],
         "analysis_set_c_runnable": conn.execute(f"SELECT COUNT(*) FROM {config.ANALYSIS_SET_C_RUNNABLE}").fetchone()[0],
         "by_language": conn.execute(f"SELECT language, COUNT(*) FROM {config.ANALYSIS_SET} "
                                     f"GROUP BY language ORDER BY language").fetchall(),
         "by_tool": conn.execute(f"SELECT attributed_tool, COUNT(*) FROM {config.ANALYSIS_SET} "
-                                f"GROUP BY attributed_tool ORDER BY attributed_tool").fetchall(),
+                                f"WHERE model_verified IS NOT 0 GROUP BY attributed_tool ORDER BY attributed_tool").fetchall(),
     }
     conn.close()
     return stats
@@ -113,14 +149,23 @@ def build(db_path):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--db", default=config.CORPUS_DB)
+    p.add_argument("--source", choices=config.ANALYSIS_SOURCES, default=None,
+                   help=f"programs of this source only (default: config.ANALYSIS_SOURCE = {config.ANALYSIS_SOURCE})")
     a = p.parse_args()
-    s = build(a.db)
+    s = build(a.db, a.source)
     print(f"Database: {os.path.abspath(a.db)}")
+    print(f"Source                  : {s['source']} (GitHub and synthetic rows are never pooled)")
+    for other, n in s["left_out_other_source"].items():
+        print(f"Left out (source {other}): {n} labelled-Y program(s); analyse them in a separate run")
+    if s["model_unverified"]:
+        print(f"Model unverified        : {s['model_unverified']} synthetic program(s) without a recorded "
+              f"model ID; left out of every per-model number")
     print(f"Stage-1 passed          : {s['stage1_passed']}")
     print(f"analysis_set            : {s['analysis_set']}")
     print(f"analysis_set_c_runnable : {s['analysis_set_c_runnable']}")
     print("By language:", ", ".join(f"{k}={v}" for k, v in s["by_language"]))
-    print("By attributed_tool:", ", ".join(f"{k}={v}" for k, v in s["by_tool"]))
+    print("By attributed_tool:", ", ".join(f"{k}={v}" for k, v in s["by_tool"])
+          + (f" (model unverified left out: {s['model_unverified']})" if s["model_unverified"] else ""))
 
 
 if __name__ == "__main__":

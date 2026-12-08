@@ -135,6 +135,11 @@ def main():
         w(why)
     else:
         w(f"Programs in the matrix: {v(headline, 'programs')}")
+        w(f"Source: {headline.get('analysis_source') or 'NOT RECORDED'} "
+          f"(GitHub and synthetic programs are never pooled into one number)")
+        n_unv = headline.get("model_unverified_excluded_from_per_model")
+        w(f"Model unverified (synthetic programs without a recorded model ID): "
+          f"{'NOT RECORDED' if n_unv is None else n_unv}, left out of every per attributed tool number")
         for lang, b in headline.get("languages", {}).items():
             w()
             w(f"--- {lang}: {b['programs']} programs; pillars: {', '.join(b['pillars'])} ---")

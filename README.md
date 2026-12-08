@@ -235,12 +235,30 @@ every inter-rater agreement from stored human ratings only.
 
 ### Synthetic samples
 
-`scripts/synthetic_generate.py` refuses to run until `config.SYNTHETIC_DEEPSEEK_MODEL` (the
-exact API model ID) and `config.SYNTHETIC_DEEPSEEK_PROVIDER` (`deepseek` or `openrouter`)
-are set; neither has a default, and there is no fallback between providers. Every generated
-file stores the model ID requested and the model ID the API reply names
-(`raw_files.generator_model_requested`, `generator_model_reported`; run `scripts/migrate.py`
-first on an existing database). A reply that names no model is not stored.
+`scripts/synthetic_generate.py` takes the model IDs it cannot fix in code from config, with no
+default: `SYNTHETIC_DEEPSEEK_MODEL` and `SYNTHETIC_DEEPSEEK_PROVIDER` (`deepseek` or
+`openrouter`) for DeepSeek, `SYNTHETIC_GEMINI_MODEL` for Gemini. A run is refused only when it
+would generate with a model whose values are unset (a GPT-only run needs none of them), or
+when an `ai_tool` label does not name its configured model (label `deepseek-coder` with model
+`deepseek-chat` is refused). There is no fallback between providers or models: a failed call
+is reported and nothing else is tried. Every generated file stores the model ID requested and
+the model ID the API reply names (`raw_files.generator_model_requested`,
+`generator_model_reported`; run `scripts/migrate.py` first on an existing database). A reply
+that names no model is not stored.
+
+**GitHub and synthetic programs are never pooled.** A row is synthetic when
+`raw_files.repo_name = 'SYNTHETIC'` (`filtered_files.source` must agree, or
+`build_analysis_set.py` stops). `analysis_set` holds one source only: `ANALYSIS_SOURCE`
+(environment, default `GITHUB`) or `build_analysis_set.py --source SYNTHETIC`. It prints how many
+labelled programs of the other source it left out. A synthetic analysis is a separate run on its
+own copy of the database with its own `RESULTS_DIR`; the matrix manifest, `headline_metrics.json`
+and `FINAL_RESULT.TXT` record the source.
+
+**Model unverified.** Synthetic rows generated before the model ID was stored have no
+`generator_model_reported` (`analysis_set.model_verified = 0`). They are not renamed or
+regenerated. Overall numbers keep them; every per-model number (per attributed tool, the
+vendor-relation split of the LLM review, the static density table and the CWE heatmap) leaves
+them out and prints how many it left out.
 
 ### Calibration set
 

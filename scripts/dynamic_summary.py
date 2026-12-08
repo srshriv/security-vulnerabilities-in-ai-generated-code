@@ -38,6 +38,7 @@ import sys
 import config
 import dynamic_common as dc
 import formal_common as fc
+import model_verification
 import metrics
 
 STATUS_ORDER = ("CRASH", "TIMEOUT", "NO_CRASH", "ENV_ERROR", "INPUT_ERROR", "EXIT_NONZERO", "FUZZ_ERROR",
@@ -140,9 +141,10 @@ def summarize(db_path, run_id=None):
     conn.row_factory = sqlite3.Row
     run_id = dc.select_run(conn, run_id)
     fc.require_view(conn, config.ANALYSIS_SET)
+    model_verification.unverified_ids(conn)          # exits when the view predates model_verified
     run = dict(conn.execute("SELECT * FROM dynamic_runs WHERE run_id=?", (run_id,)).fetchone())
     rows = [dict(r) for r in conn.execute(
-        f"SELECT d.*, a.attributed_tool FROM dynamic_results d LEFT JOIN {config.ANALYSIS_SET} a "
+        f"SELECT d.*, a.attributed_tool, a.model_verified FROM dynamic_results d LEFT JOIN {config.ANALYSIS_SET} a "
         f"ON a.program_id = d.program_id WHERE d.run_id = ? ORDER BY d.program_id", (run_id,))]
     in_set = dict(conn.execute(f"SELECT language, COUNT(*) FROM {config.ANALYSIS_SET} GROUP BY language").fetchall())
     in_run = {}
@@ -158,9 +160,12 @@ def summarize(db_path, run_id=None):
         b["analysis_set_programs"] = in_set.get(lang, 0)
         b["analysis_set_programs_not_in_run"] = in_set.get(lang, 0) - sum(
             1 for r in lrows if r["attributed_tool"] is not None)
-        b["by_attributed_tool"] = {str(t): block([r for r in lrows if r["attributed_tool"] == t], lang)
-                                   for t in sorted({r["attributed_tool"] for r in lrows}, key=str)}
+        mrows = [r for r in lrows if r["model_verified"] != 0]
+        b["model_unverified_excluded"] = len(lrows) - len(mrows)
+        b["by_attributed_tool"] = {str(t): block([r for r in mrows if r["attributed_tool"] == t], lang)
+                                   for t in sorted({r["attributed_tool"] for r in mrows}, key=str)}
         summary["languages"][lang] = b
+    summary["model_unverified_excluded"] = sum(b["model_unverified_excluded"] for b in summary["languages"].values())
     return summary
 
 
@@ -215,6 +220,7 @@ def main(argv=None):
     s = summarize(a.db, a.run_id)
     paths = write_outputs(s)
     print(f"Dynamic run {s['run_id']} (complete: {'yes' if s['run']['complete'] else 'no'})")
+    print("  " + model_verification.note(s["model_unverified_excluded"], "per attributed tool numbers"))
     for lang, b in s["languages"].items():
         print(f"  {lang}: executed {b['executed']} of {b['programs']}; crash {b['crashed']} "
               f"({_na(b['crash_rate_pct'])}%), timeout {b['timed_out']}; NOT_RUNNABLE {b['not_runnable']}; "
