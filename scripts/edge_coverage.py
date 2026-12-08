@@ -128,9 +128,10 @@ def run(limit=None):
     conn = connect(timeout=30)
     cur = conn.cursor()
     q = """
-        SELECT f.program_id, f.language, r.file_content
-        FROM filtered_files f JOIN raw_files r ON f.raw_file_id=r.id
-        WHERE f.stage1='PASSED'
+        SELECT f.program_id, f.language, f.file_content
+        FROM analysis_set f
+        WHERE f.language <> 'C'
+           OR f.program_id IN (SELECT program_id FROM analysis_set_c_runnable)
         ORDER BY CASE WHEN f.language='Python' THEN 0 ELSE 1 END, f.id ASC
     """
     if limit:
@@ -140,7 +141,7 @@ def run(limit=None):
 
     # Ensure each program_id has a row in dynamic_results
     for (pid, _, __) in rows:
-        cur.execute("INSERT OR IGNORE INTO dynamic_results (program_id) VALUES (?)", (pid,))
+        cur.execute("INSERT INTO dynamic_results (program_id) VALUES (?) ON CONFLICT(program_id) DO NOTHING", (pid,))
     conn.commit()
 
     measured = skipped = 0

@@ -154,7 +154,8 @@ The database is at: `security-vulnerabilities-in-ai-generated-code/corpus.db`
 - [x] `ingest_sarif.py`, `ingest_bandit.py`, `ingest_devaic.py`, `ingest_eslint.py` (fixed)
 - [x] `parse_cbmc_xml.py` (fixed)
 - [x] `generate_asan_harness.py` (Jinja2, --dry-run)
-- [x] `apply_stage2.py` (majority-vote stage2 propagation)
+- [ ] `scripts/migrate.py` (de-duplicate, unique indexes, new columns) on the real database
+- [ ] `attrib.py finalize` -> `final_labels`, then `scripts/build_analysis_set.py` (views `analysis_set`, `analysis_set_c_runnable`)
 - [x] `rater_tool.py` (--rater flag, cross-rater agreement table)
 - [ ] CBMC calibration on 50 Big-Vul files (Linux)
 - [ ] AFL++ smoke test on 5 calibration SATs (Linux)

@@ -96,10 +96,8 @@ def run(limit: int = None):
     cursor = conn.cursor()
     
     query = """
-        SELECT f.program_id, r.file_content
-        FROM filtered_files f
-        JOIN raw_files r ON f.raw_file_id = r.id
-        WHERE f.language = 'C' AND f.stage1 = 'PASSED'
+        SELECT f.program_id, f.file_content
+        FROM analysis_set_c_runnable f
     """
     if limit:
         query += f" LIMIT {limit}"
@@ -112,19 +110,16 @@ def run(limit: int = None):
     for idx, (pid, content) in enumerate(rows, 1):
         res = run_klee_for_program(pid, content or "", clang, klee)
         
-        existing = cursor.execute("SELECT id FROM formal_results WHERE program_id = ? LIMIT 1", (res["program_id"],)).fetchone()
-        if existing:
-            cursor.execute("""
-                UPDATE formal_results
-                SET klee_paths_explored = ?, klee_test_cases = ?, klee_direct_crash = ?, klee_seeding = ?
-                WHERE id = ?
-            """, (res["klee_paths_explored"], res["klee_test_cases"], res["klee_direct_crash"], res["klee_seeding"], existing[0]))
-        else:
-            cursor.execute("""
-                INSERT INTO formal_results
-                    (program_id, cbmc_result, klee_paths_explored, klee_test_cases, klee_direct_crash, klee_seeding)
-                VALUES (?, 'INCONCLUSIVE', ?, ?, ?, ?)
-            """, (res["program_id"], res["klee_paths_explored"], res["klee_test_cases"], res["klee_direct_crash"], res["klee_seeding"]))
+        cursor.execute("""
+            INSERT INTO formal_results
+                (program_id, cbmc_result, klee_paths_explored, klee_test_cases, klee_direct_crash, klee_seeding)
+            VALUES (?, 'INCONCLUSIVE', ?, ?, ?, ?)
+            ON CONFLICT(program_id) DO UPDATE SET
+                klee_paths_explored = excluded.klee_paths_explored,
+                klee_test_cases = excluded.klee_test_cases,
+                klee_direct_crash = excluded.klee_direct_crash,
+                klee_seeding = excluded.klee_seeding
+        """, (res["program_id"], res["klee_paths_explored"], res["klee_test_cases"], res["klee_direct_crash"], res["klee_seeding"]))
         
         updated += 1
         if idx % 20 == 0 or idx == len(rows):

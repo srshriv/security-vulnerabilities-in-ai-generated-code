@@ -34,7 +34,17 @@ LABELS = ("Y", "N", "U")
 def connect():
     if not os.path.exists(DB):
         sys.exit(f"ERROR: {DB} not found in {os.getcwd()}. cd to the folder that holds it.")
-    return sqlite3.connect(DB)
+    c = sqlite3.connect(DB)
+    require_migrated(c)
+    return c
+
+
+def require_migrated(c):
+    """rater_decisions must have the superseded column and the unique key on current rows."""
+    cols = {r[1] for r in c.execute("PRAGMA table_info(rater_decisions)")}
+    idx = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='rater_decisions'")}
+    if "superseded" not in cols or "ux_rater_decisions_file_rater" not in idx:
+        sys.exit("ERROR: this database has not been migrated. Run scripts/migrate.py on it first.")
 
 
 def read_ids(path):
@@ -43,14 +53,50 @@ def read_ids(path):
 
 
 def save(c, file_id, rater, decision, note=""):
-    # No unique constraint on rater_decisions yet: update the existing row(s) of this
-    # rater for this file, and insert only when there is none. No row is ever deleted.
-    ts = datetime.now().isoformat()
-    cur = c.execute("UPDATE rater_decisions SET decision=?, note=?, timestamp=? WHERE file_id=? AND rater_id=?",
-                    (decision, note, ts, file_id, rater))
-    if cur.rowcount == 0:
-        c.execute("INSERT INTO rater_decisions (file_id, rater_id, decision, note, timestamp) VALUES (?,?,?,?,?)",
-                  (file_id, rater, decision, note, ts))
+    # One current row per (file_id, rater_id): partial unique index created by scripts/migrate.py.
+    c.execute("INSERT INTO rater_decisions (file_id, rater_id, decision, note, timestamp) VALUES (?,?,?,?,?) "
+              "ON CONFLICT(file_id, rater_id) WHERE superseded IS NULL DO UPDATE SET decision=excluded.decision, note=excluded.note, "
+              "timestamp=excluded.timestamp",
+              (file_id, rater, decision, note, datetime.now().isoformat()))
+
+
+def require_tables(c, *names):
+    have = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    missing = [n for n in names if n not in have]
+    if missing:
+        sys.exit(f"ERROR: table(s) {', '.join(missing)} missing. Run scripts/migrate.py on this database first.")
+
+
+def effective_ratings(c):
+    """{(file_id, rater_id): decision} as every reader sees it.
+
+    Current rows only (superseded IS NULL, when that column exists); among several
+    current rows of one pair, as in a database before migrate.py, the newest (highest id) wins.
+    """
+    cols = {r[1] for r in c.execute("PRAGMA table_info(rater_decisions)")}
+    where = " WHERE superseded IS NULL" if "superseded" in cols else ""
+    out = {}
+    for fid, rater, dec in c.execute(f"SELECT file_id, rater_id, decision FROM rater_decisions{where} ORDER BY id"):
+        out[(fid, rater)] = dec
+    return out
+
+
+def mark_superseded_duplicates(c):
+    """Mark older duplicate rows of the same (file_id, rater_id) as superseded; never deletes.
+
+    The newest row (highest id) stays current: it is the one every reader already used,
+    so no effective rating changes. Called by scripts/migrate.py inside its transaction
+    (does not commit). Requires the superseded column. Returns (number of rows marked,
+    number of pairs whose duplicate rows held different decisions).
+    """
+    conflicting = c.execute(
+        "SELECT COUNT(*) FROM (SELECT file_id, rater_id FROM rater_decisions WHERE superseded IS NULL "
+        "GROUP BY file_id, rater_id HAVING COUNT(DISTINCT IFNULL(decision, '')) > 1)").fetchone()[0]
+    cur = c.execute(
+        "UPDATE rater_decisions SET superseded = 1 WHERE superseded IS NULL AND id < "
+        "(SELECT MAX(x.id) FROM rater_decisions x WHERE x.file_id IS rater_decisions.file_id "
+        "AND x.rater_id IS rater_decisions.rater_id AND x.superseded IS NULL)")
+    return cur.rowcount, conflicting
 
 
 def show(row, prev=None, pos="", n_lines=80):
@@ -76,11 +122,11 @@ def show(row, prev=None, pos="", n_lines=80):
 def cmd_rate(a):
     c = connect()
     ids = read_ids(a.ids)
-    c.execute("CREATE TABLE IF NOT EXISTS recheck_log (file_id INTEGER, rater_id TEXT, old TEXT, new TEXT, ts TEXT)")
+    require_tables(c, "rater_decisions", "recheck_log")
     if a.recheck:
         done = {r[0] for r in c.execute("SELECT file_id FROM recheck_log WHERE rater_id=?", (a.rater,))}
     else:
-        done = {r[0] for r in c.execute("SELECT file_id FROM rater_decisions WHERE rater_id=?", (a.rater,))}
+        done = {r[0] for r in c.execute("SELECT file_id FROM rater_decisions WHERE rater_id=? AND superseded IS NULL", (a.rater,))}
     todo = [i for i in ids if i not in done]
     print(f"Rater: {a.rater} | list: {len(ids)} files | already done: {len(ids)-len(todo)} | left: {len(todo)}")
     if not todo:
@@ -94,7 +140,7 @@ def cmd_rate(a):
             print(f"file {fid} not in this database, skipping"); continue
         prev = None
         if a.recheck:
-            r = c.execute("SELECT decision FROM rater_decisions WHERE file_id=? AND rater_id=?", (fid, a.rater)).fetchone()
+            r = c.execute("SELECT decision FROM rater_decisions WHERE file_id=? AND rater_id=? AND superseded IS NULL", (fid, a.rater)).fetchone()
             prev = r[0] if r else "none"
         show(row, prev, f"[{len(ids)-len(todo)+k}/{len(ids)}]")
         opts = "Y/N/U/K(keep)/S(skip)/Q" if a.recheck else "Y/N/U/S(skip)/Q"
@@ -145,7 +191,7 @@ def cmd_sample(a):
 def cmd_export(a):
     c = connect()
     rows = c.execute("SELECT d.file_id, r.repo_name, r.file_path, d.decision, d.note, d.timestamp "
-                     "FROM rater_decisions d JOIN raw_files r ON r.id=d.file_id WHERE d.rater_id=? ORDER BY d.file_id",
+                     "FROM rater_decisions d JOIN raw_files r ON r.id=d.file_id WHERE d.rater_id=? AND d.superseded IS NULL ORDER BY d.file_id",
                      (a.rater,)).fetchall()
     with open(a.out, "w", newline="") as f:
         w = csv.writer(f); w.writerow(["file_id", "repo_name", "file_path", "decision", "note", "timestamp"]); w.writerows(rows)
@@ -167,8 +213,8 @@ def cmd_import(a):
 
 
 def pairs(c, ids=None):
-    A = dict(c.execute("SELECT file_id, decision FROM rater_decisions WHERE rater_id='rater_A'").fetchall())
-    B = dict(c.execute("SELECT file_id, decision FROM rater_decisions WHERE rater_id='rater_B'").fetchall())
+    A = dict(c.execute("SELECT file_id, decision FROM rater_decisions WHERE rater_id='rater_A' AND superseded IS NULL ORDER BY id").fetchall())
+    B = dict(c.execute("SELECT file_id, decision FROM rater_decisions WHERE rater_id='rater_B' AND superseded IS NULL ORDER BY id").fetchall())
     common = sorted(set(A) & set(B) & (set(ids) if ids else set(A)))
     return [(i, A[i], B[i]) for i in common if A[i] in LABELS and B[i] in LABELS]
 
@@ -220,10 +266,12 @@ def cmd_finalize(a):
                 if lab not in LABELS:
                     sys.exit(f"file {r['file_id']} has no final_label (Y/N/U) in {a.resolved}. Fill every row first.")
                 resolved[int(r["file_id"])] = lab
-    A = dict(c.execute("SELECT file_id, decision FROM rater_decisions WHERE rater_id='rater_A'").fetchall())
-    B = dict(c.execute("SELECT file_id, decision FROM rater_decisions WHERE rater_id='rater_B'").fetchall())
-    c.execute("DROP TABLE IF EXISTS final_labels")
-    c.execute("CREATE TABLE final_labels (file_id INTEGER PRIMARY KEY, label TEXT, source TEXT)")
+    A = dict(c.execute("SELECT file_id, decision FROM rater_decisions WHERE rater_id='rater_A' AND superseded IS NULL ORDER BY id").fetchall())
+    B = dict(c.execute("SELECT file_id, decision FROM rater_decisions WHERE rater_id='rater_B' AND superseded IS NULL ORDER BY id").fetchall())
+    require_tables(c, "final_labels")
+    # final_labels is derived entirely from rater_decisions plus the resolved CSV,
+    # so it is rebuilt in full (inside this transaction; rolled back on any error).
+    c.execute("DELETE FROM final_labels")
     src = Counter(); unresolved = []
     for fid, b in B.items():
         if fid in A and A[fid] != b:
@@ -243,11 +291,13 @@ def cmd_finalize(a):
 
 def cmd_exclude(a):
     c = connect()
-    c.execute("CREATE TABLE IF NOT EXISTS corpus_exclusions (file_id INTEGER PRIMARY KEY, reason TEXT)")
+    require_tables(c, "corpus_exclusions")
     n = 0
     with open(a.csv) as f:
         for r in csv.DictReader(f):
-            c.execute("INSERT OR REPLACE INTO corpus_exclusions VALUES (?,?)", (int(r["file_id"]), r["reason"])); n += 1
+            c.execute("INSERT INTO corpus_exclusions (file_id, reason) VALUES (?,?) "
+                      "ON CONFLICT(file_id) DO UPDATE SET reason=excluded.reason",
+                      (int(r["file_id"]), r["reason"])); n += 1
     c.commit()
     print(f"{n} files marked as excluded:", dict(c.execute("SELECT reason, COUNT(*) FROM corpus_exclusions GROUP BY 1").fetchall()))
 
@@ -260,7 +310,7 @@ def cmd_summary(a):
         print("Source: final_labels")
     else:
         q = ("SELECT d.file_id, d.decision, r.language, r.ai_tool FROM rater_decisions d JOIN raw_files r ON r.id=d.file_id "
-             "WHERE d.rater_id='rater_B'")
+             "WHERE d.rater_id='rater_B' AND d.superseded IS NULL")
         print("Source: rater_B (final_labels not built yet)")
     rows = c.execute(q).fetchall()
     excl = set()

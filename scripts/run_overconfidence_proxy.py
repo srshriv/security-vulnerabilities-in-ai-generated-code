@@ -159,21 +159,10 @@ def run(target_calls):
     cur.execute("PRAGMA busy_timeout = 60000")
 
 
-    cur.execute("DROP TABLE IF EXISTS overconfidence_proxy")
-    cur.execute("""
-        CREATE TABLE overconfidence_proxy (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            program_id TEXT,
-            model TEXT,
-            language TEXT,
-            confidence_score REAL,
-            claim_verdict TEXT,
-            empirical_vulnerable INTEGER,
-            is_overconfident INTEGER,
-            response TEXT,
-            error TEXT
-        )
-    """)
+    # Table defined in schema.sql; one row per program_id (unique index).
+    have = {r[1] for r in cur.execute("PRAGMA table_info(overconfidence_proxy)")}
+    if not {"confidence_score", "claim_verdict", "error"} <= have:
+        raise SystemExit("ERROR: overconfidence_proxy does not match schema.sql. Run scripts/migrate.py first.")
 
     # Pull programs plus whether each was empirically flagged by any pillar.
     rows = cur.execute("""
@@ -225,6 +214,13 @@ def run(target_calls):
                     (program_id, model, language, confidence_score, claim_verdict,
                      empirical_vulnerable, is_overconfident, response, error)
                     VALUES (?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(program_id) DO UPDATE SET
+                        model = excluded.model, language = excluded.language,
+                        confidence_score = excluded.confidence_score, claim_verdict = excluded.claim_verdict,
+                        empirical_vulnerable = excluded.empirical_vulnerable,
+                        is_overconfident = excluded.is_overconfident,
+                        response = excluded.response, error = excluded.error,
+                        timestamp = CURRENT_TIMESTAMP
                 """, (pid, m, lang, None, None, emp_v, None,
                       (text or '')[:500], err or 'unparseable'))
                 errors += 1
@@ -235,6 +231,13 @@ def run(target_calls):
                     (program_id, model, language, confidence_score, claim_verdict,
                      empirical_vulnerable, is_overconfident, response, error)
                     VALUES (?,?,?,?,?,?,?,?,?)
+                    ON CONFLICT(program_id) DO UPDATE SET
+                        model = excluded.model, language = excluded.language,
+                        confidence_score = excluded.confidence_score, claim_verdict = excluded.claim_verdict,
+                        empirical_vulnerable = excluded.empirical_vulnerable,
+                        is_overconfident = excluded.is_overconfident,
+                        response = excluded.response, error = excluded.error,
+                        timestamp = CURRENT_TIMESTAMP
                 """, (pid, m, lang, conf, verdict, emp_v, is_overconf, (text or '')[:500], None))
                 inserted += 1
 

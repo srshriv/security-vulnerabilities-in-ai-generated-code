@@ -92,10 +92,9 @@ def analyze_taint(limit=None):
     cur = conn.cursor()
     
     query = """
-    SELECT f.program_id, f.language, r.file_content
-    FROM filtered_files f
-    JOIN raw_files r ON f.raw_file_id = r.id
-    WHERE f.language IN ('Python', 'JavaScript') AND f.stage1 = 'PASSED'
+    SELECT f.program_id, f.language, f.file_content
+    FROM analysis_set f
+    WHERE f.language IN ('Python', 'JavaScript')
     ORDER BY f.id ASC
     """
     if limit:

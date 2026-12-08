@@ -75,15 +75,14 @@ def main():
 
     # --- per-model density EXCLUDING noise (fair comparison) ---
     per_model = c.execute(f"""
-        SELECT ff.model, ff.language,
+        SELECT ff.attributed_tool, ff.language,
                COUNT(DISTINCT ff.program_id) AS programs,
                COUNT(sr.id) AS findings
-        FROM filtered_files ff
+        FROM analysis_set ff
         LEFT JOIN static_results sr
                ON sr.program_id = ff.program_id
               AND sr.cwe NOT IN ({','.join('?'*len(NOISE_CWES))})
-        WHERE ff.stage1='PASSED'
-        GROUP BY ff.model, ff.language
+        GROUP BY ff.attributed_tool, ff.language
         ORDER BY findings DESC
     """, tuple(NOISE_CWES)).fetchall()
 
@@ -98,7 +97,7 @@ def main():
         "core_tool_breakdown": tools,
         "top_10_cwes_excluding_asserts": {k: v for k, v in top},
         "per_model_density_excluding_asserts": [
-            {"model": m, "language": l, "programs": p, "findings": f,
+            {"attributed_tool": m, "language": l, "programs": p, "findings": f,
              "findings_per_program": round(f/p, 2) if p else 0}
             for (m, l, p, f) in per_model
         ],

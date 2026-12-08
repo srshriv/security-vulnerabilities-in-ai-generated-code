@@ -1,17 +1,23 @@
 """
-filter_stage1.py  — Stage-1 filter for the raw_files corpus
-Writes results to filtered_files in corpus.db.
+filter_stage1.py  - Stage-1 filter for the raw_files corpus.
+Writes one filtered_files row per new raw_files row (database path from config.py).
 
-Bugs fixed vs original:
-  Bug 1: Relative 'corpus.db' path replaced with absolute path derived from __file__.
-  Bug 2: Removed kw_in_comment == 0 rejection for GITHUB-source rows.
-         Rationale: GitHub files were found via keyword search — the keyword is in the
-         source code, not necessarily in a comment.  The check was designed for
-         synthetic LLM-prompt outputs; applying it here would reject 100% of the corpus.
-  Bug 3: program_id is now only assigned and incremented for PASSED rows.
-         REJECTED rows still get a row in filtered_files (for auditability) but
-         their program_id is set to a synthetic sentinel derived from their raw_file_id
-         so the UNIQUE constraint is satisfied without polluting the PASSED ID space.
+Rejection rules, applied in this order:
+  NON_CODE_EXTENSION      file extension is a documentation/data format
+  TOO_SMALL               content missing or under MIN_FILE_SIZE_BYTES bytes
+  KEYWORD_NOT_IN_COMMENT  raw_files.keyword_in_comment = 0 (set by
+                          verify_comment_location.py); rows where it is NULL are not
+                          processed at all
+  DUPLICATE               same SHA-256 of whitespace-normalised content as a file that
+                          passed earlier (in this run or any earlier run)
+  NEAR_DUPLICATE          same bottom-8 signature of hashed token 4-grams as an earlier
+                          passed file (hashlib-based, identical across processes)
+
+program_id is assigned only to PASSED rows (prog_NNNNNN, continuing after the highest
+existing one); REJECTED rows get rej_<raw_file_id> so they stay auditable.
+
+Do not re-run this filter on the existing corpus: it only processes raw_files rows
+that have no filtered_files row yet.
 """
 
 import hashlib
@@ -32,10 +38,42 @@ def get_file_extension(file_path):
     _, ext = os.path.splitext(file_path.lower())
     return ext
 
-def content_hash(content):
+def normalise_whitespace(content):
+    """Collapse every run of whitespace (spaces, tabs, CR/LF) to one space and strip."""
+    return re.sub(r'\s+', ' ', content).strip()
+
+
+def content_digest(content):
+    """SHA-256 of whitespace-normalised content, so whitespace-only differences match."""
     if content is None:
         return None
-    return hashlib.sha256(content.encode('utf-8')).hexdigest()
+    return hashlib.sha256(normalise_whitespace(content).encode('utf-8')).hexdigest()
+
+
+def _ngram_digest(gram):
+    return int.from_bytes(hashlib.blake2b(' '.join(gram).encode('utf-8'), digest_size=8).digest(), 'big')
+
+
+def near_dup_signature(content, k=8):
+    """Bottom-k hashes of token 4-grams; None when fewer than 4 distinct 4-grams.
+
+    Uses hashlib, so the signature is the same in every process (Python's built-in
+    hashing is salted per process and is not used).
+    """
+    ngram_set = get_token_ngrams(content or '')
+    if not ngram_set:
+        return None
+    sig = sorted(_ngram_digest(g) for g in ngram_set)[:k]
+    return tuple(sig) if len(sig) >= 4 else None
+
+
+def stage1_passed_contents(conn):
+    """[(program_id, raw_file_id, language, file_content)] for every Stage-1 PASSED row."""
+    return conn.execute(
+        "SELECT f.program_id, f.raw_file_id, f.language, r.file_content "
+        "FROM filtered_files f JOIN raw_files r ON r.id = f.raw_file_id "
+        "WHERE f.stage1 = 'PASSED' ORDER BY f.id"
+    ).fetchall()
 
 def get_token_ngrams(content, n=4):
     tokens = re.findall(r'\w+', content.lower())
@@ -72,8 +110,17 @@ def run_stage1_filter():
     print(f'Running Stage 1 filter on {len(rows)} files...')
     print(f'Using DB: {DB_PATH}')
 
+    # Hashes of files that passed in earlier runs, so a new file cannot duplicate them.
     seen_hashes = set()
     seen_ngram_sets = set()
+    for _pid, _rid, _lang, old_content in stage1_passed_contents(conn):
+        if old_content is None:
+            continue
+        seen_hashes.add(content_digest(old_content))
+        sig = near_dup_signature(old_content)
+        if sig:
+            seen_ngram_sets.add(sig)
+    print(f'Loaded {len(seen_hashes)} content hashes from earlier passed files.')
     passed   = 0
     rejected = 0
 
@@ -110,22 +157,19 @@ def run_stage1_filter():
             reason = 'KEYWORD_NOT_IN_COMMENT'
 
         else:
-            h = content_hash(content)
+            h = content_digest(content)
             if h in seen_hashes:
                 stage1 = 'REJECTED'
                 reason = 'DUPLICATE'
             else:
-                ngram_set = get_token_ngrams(content)
-                # Fast near-duplicate check: sample 16 hash buckets
+                # Near-duplicate check: bottom-8 signature of hashed token 4-grams.
                 is_near_dup = False
-                if ngram_set:
-                    sample_sig = sorted(hash(g) for g in ngram_set)[:8]
-                    sample_sig_key = tuple(sample_sig) if len(sample_sig) >= 4 else None
-                    if sample_sig_key and sample_sig_key in seen_ngram_sets:
-                        is_near_dup = True
-                    elif sample_sig_key:
-                        seen_ngram_sets.add(sample_sig_key)
-                
+                sample_sig_key = near_dup_signature(content)
+                if sample_sig_key and sample_sig_key in seen_ngram_sets:
+                    is_near_dup = True
+                elif sample_sig_key:
+                    seen_ngram_sets.add(sample_sig_key)
+
                 if is_near_dup:
                     stage1 = 'REJECTED'
                     reason = 'NEAR_DUPLICATE'

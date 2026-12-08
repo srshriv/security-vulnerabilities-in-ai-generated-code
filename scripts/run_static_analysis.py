@@ -16,16 +16,13 @@ print("Tool availability:", TOOL_AVAILABLE)
 def run_analysis():
     conn = connect()
     cursor = conn.cursor()
-    cursor.execute("""SELECT f.program_id, r.file_content, r.language
-                       FROM raw_files r
-                       JOIN filtered_files f ON r.id = f.raw_file_id
-                       WHERE f.stage1 = 'PASSED'""")
+    cursor.execute("""SELECT f.program_id, f.file_content, f.language
+                       FROM analysis_set f""")
     files = cursor.fetchall()
     print(f"Starting static analysis on {len(files)} filtered files...")
 
     if not files:
-        print("WARNING: no rows in filtered_files with stage1='PASSED'. "
-              "Run verify_comment_location.py + filter_stage1.py first.")
+        print("WARNING: analysis_set is empty. Run build_analysis_set.py first.")
         return
 
     import tempfile

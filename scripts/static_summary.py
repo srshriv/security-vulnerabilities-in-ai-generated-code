@@ -63,13 +63,12 @@ def compute_summary():
     # 4. CWE Density by Model
     print("\n4. Computing CWE Density by Model...")
     density_query = """
-        SELECT f.model, f.language, COUNT(DISTINCT f.program_id) as total_progs,
+        SELECT f.attributed_tool, f.language, COUNT(DISTINCT f.program_id) as total_progs,
                COUNT(s.id) as total_findings,
                ROUND(CAST(COUNT(s.id) AS FLOAT) / MAX(COUNT(DISTINCT f.program_id), 1), 3) as findings_per_program
-        FROM filtered_files f
+        FROM analysis_set f
         LEFT JOIN static_results s ON f.program_id = s.program_id
-        WHERE f.stage1 = 'PASSED'
-        GROUP BY f.model, f.language
+        GROUP BY f.attributed_tool, f.language
         ORDER BY findings_per_program DESC
     """
     cursor.execute(density_query)
@@ -78,7 +77,7 @@ def compute_summary():
     csv_path = os.path.join(RESULTS_DIR, 'static_cwe_density.csv')
     with open(csv_path, 'w', newline='', encoding='utf-8') as f:
         writer = csv.writer(f)
-        writer.writerow(['model', 'language', 'total_programs', 'total_findings', 'findings_per_program'])
+        writer.writerow(['attributed_tool', 'language', 'total_programs', 'total_findings', 'findings_per_program'])
         for r in density_rows:
             writer.writerow(r)
             print(f"  {r[0]:<15} ({r[1]:<10}): {r[2]} progs, {r[3]} findings ({r[4]} findings/prog)")

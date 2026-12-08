@@ -52,15 +52,15 @@ def rule_to_cwe(rule_id: str) -> str:
 
 def resolve_program_id(cursor, file_path: str):
     row = cursor.execute(
-        "SELECT program_id FROM filtered_files WHERE file_path = ? AND stage1 = 'PASSED' LIMIT 1",
+        "SELECT program_id FROM analysis_set WHERE file_path = ? LIMIT 1",
         (file_path,)
     ).fetchone()
     if row:
         return row[0]
     basename = os.path.basename(file_path)
     row = cursor.execute(
-        "SELECT program_id FROM filtered_files "
-        "WHERE file_path LIKE ? AND stage1 = 'PASSED' LIMIT 1",
+        "SELECT program_id FROM analysis_set "
+        "WHERE file_path LIKE ? LIMIT 1",
         (f"%{basename}",)
     ).fetchone()
     return row[0] if row else None
@@ -69,8 +69,7 @@ def resolve_program_id(cursor, file_path: str):
 def ensure_tool_count_column(cursor):
     cols = [r[1] for r in cursor.execute("PRAGMA table_info(static_results)").fetchall()]
     if "tool_count" not in cols:
-        cursor.execute("ALTER TABLE static_results ADD COLUMN tool_count INTEGER DEFAULT 1")
-        print("  [INFO] Added tool_count column to static_results.")
+        raise SystemExit("ERROR: static_results.tool_count missing. Run scripts/migrate.py first.")
 
 
 def ingest_devaic_file(csv_path: str, cursor) -> tuple[int, int]:

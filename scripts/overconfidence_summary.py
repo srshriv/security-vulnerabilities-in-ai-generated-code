@@ -122,7 +122,7 @@ def generate_overconfidence_summary():
     out_csv1 = os.path.join(RESULTS_DIR, "overconfidence_results.csv")
     with open(out_csv1, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["Model", "Total_Evals", "Empirically_Vulnerable", "Overconfident_Errors", "Overconfidence_Rate_Pct", "Correct_Positive", "False_Alarm", "Correct_Negative", "Mean_Confidence"])
+        writer.writerow(["Attributed_Tool", "Total_Evals", "Empirically_Vulnerable", "Overconfident_Errors", "Overconfidence_Rate_Pct", "Correct_Positive", "False_Alarm", "Correct_Negative", "Mean_Confidence"])
         writer.writerows(csv_model_rows)
 
     # 3. Write overconfidence_by_model.csv (Cross-join proxy with pillar_matrix)
@@ -138,7 +138,7 @@ def generate_overconfidence_summary():
     out_csv2 = os.path.join(RESULTS_DIR, "overconfidence_by_model.csv")
     with open(out_csv2, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["Model", "Three_Pillar_Cell", "Evaluations_Count", "Mean_Self_Assessed_Confidence"])
+        writer.writerow(["Attributed_Tool", "Three_Pillar_Cell", "Evaluations_Count", "Mean_Self_Assessed_Confidence"])
         for r in cross_rows:
             avg_c = round(r[3], 3) if r[3] is not None else "NOT MEASURED"
             writer.writerow([r[0], r[1], r[2], avg_c])

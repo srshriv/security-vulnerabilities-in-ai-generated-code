@@ -116,11 +116,9 @@ def run(xml_dir: str = XML_DIR):
     conn   = connect()
     cursor = conn.cursor()
 
-    # Ensure counterexample_json column exists (should already in schema)
     cols = [r[1] for r in cursor.execute("PRAGMA table_info(formal_results)").fetchall()]
     if "counterexample_json" not in cols:
-        cursor.execute("ALTER TABLE formal_results ADD COLUMN counterexample_json TEXT")
-        print("  [INFO] Added counterexample_json column to formal_results.")
+        raise SystemExit("ERROR: formal_results.counterexample_json missing. Run scripts/migrate.py first.")
 
     xml_files = sorted(glob.glob(os.path.join(xml_dir, "*.xml")))
     if not xml_files:
@@ -143,9 +141,13 @@ def run(xml_dir: str = XML_DIR):
         verdict, prop, ce_json = parse_one(xml_path)
 
         cursor.execute("""
-            INSERT OR REPLACE INTO formal_results
+            INSERT INTO formal_results
                 (program_id, cbmc_result, property_type, counterexample_json)
             VALUES (?, ?, ?, ?)
+            ON CONFLICT(program_id) DO UPDATE SET
+                cbmc_result = excluded.cbmc_result,
+                property_type = excluded.property_type,
+                counterexample_json = excluded.counterexample_json
         """, (program_id, verdict, prop, ce_json))
         n += 1
 

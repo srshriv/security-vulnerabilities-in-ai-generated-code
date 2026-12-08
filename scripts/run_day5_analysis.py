@@ -313,20 +313,17 @@ def run_pipeline(limit=None, workers=6):
         files = []
         for lang in ['C', 'JavaScript', 'Python']:
             q = """
-                SELECT f.program_id, r.file_content, r.language
-                FROM raw_files r
-                JOIN filtered_files f ON r.id = f.raw_file_id
-                WHERE f.stage1 = 'PASSED' AND r.language = ?
+                SELECT f.program_id, f.file_content, f.language
+                FROM analysis_set f
+                WHERE f.language = ?
                 LIMIT ?
             """
             cursor.execute(q, (lang, per_lang))
             files.extend(cursor.fetchall())
     else:
         query = """
-            SELECT f.program_id, r.file_content, r.language
-            FROM raw_files r
-            JOIN filtered_files f ON r.id = f.raw_file_id
-            WHERE f.stage1 = 'PASSED'
+            SELECT f.program_id, f.file_content, f.language
+            FROM analysis_set f
         """
         cursor.execute(query)
         files = cursor.fetchall()

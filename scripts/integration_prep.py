@@ -31,10 +31,8 @@ def prep_c_harnesses(limit=None):
     cur = conn.cursor()
     
     query = """
-    SELECT f.program_id, r.file_content, f.model
-    FROM filtered_files f
-    JOIN raw_files r ON f.raw_file_id = r.id
-    WHERE f.language = 'C' AND f.stage1 = 'PASSED'
+    SELECT f.program_id, f.file_content, f.model
+    FROM analysis_set_c_runnable f
     ORDER BY f.id ASC
     """
     if limit:
@@ -102,10 +100,9 @@ def prep_python_targets(limit=None):
     cur = conn.cursor()
     
     query = """
-    SELECT f.program_id, r.file_content, f.model
-    FROM filtered_files f
-    JOIN raw_files r ON f.raw_file_id = r.id
-    WHERE f.language = 'Python' AND f.stage1 = 'PASSED'
+    SELECT f.program_id, f.file_content, f.model
+    FROM analysis_set f
+    WHERE f.language = 'Python'
     ORDER BY f.id ASC
     """
     if limit:

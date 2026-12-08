@@ -42,9 +42,11 @@ def compute_kappa(rater_a_decisions, rater_b_decisions):
     return kappa, n, "OK"
 
 def get_decisions(conn, rater_id):
-    """Returns {file_id: decision} for a given rater."""
+    """Returns {file_id: decision} for a given rater (current rows; the newest wins)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(rater_decisions)")}
+    current = " AND superseded IS NULL" if "superseded" in cols else ""
     rows = conn.execute(
-        'SELECT file_id, decision FROM rater_decisions WHERE rater_id = ?',
+        f'SELECT file_id, decision FROM rater_decisions WHERE rater_id = ?{current} ORDER BY id',
         (rater_id,)
     ).fetchall()
     return {row[0]: row[1] for row in rows}

@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS raw_files (
     language TEXT,
     raw_url TEXT,
     search_keyword TEXT,
+    search_query TEXT,
     ai_tool TEXT,
     file_content TEXT,
     keyword_in_comment INTEGER DEFAULT NULL,
@@ -29,7 +30,8 @@ CREATE TABLE IF NOT EXISTS filtered_files (
     stage2 TEXT,
     compile_status TEXT,
     loc INTEGER,
-    content_path TEXT
+    content_path TEXT,
+    repaired_content TEXT
 );
 
 CREATE TABLE IF NOT EXISTS static_results (
@@ -107,12 +109,48 @@ CREATE TABLE IF NOT EXISTS rater_decisions (
     rater_id TEXT,
     decision TEXT,
     note TEXT,
-    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    superseded INTEGER  -- 1 = older duplicate kept for the record; readers use rows where this IS NULL
 );
 
 CREATE TABLE IF NOT EXISTS overconfidence_proxy (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     program_id TEXT REFERENCES filtered_files(program_id),
     model TEXT,
+    language TEXT,
+    confidence_score REAL,
+    claim_verdict TEXT,
+    empirical_vulnerable INTEGER,
+    is_overconfident INTEGER,
     response TEXT,
+    error TEXT,
     timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Human decision tables. Written only by rater_tool.py and attrib.py.
+CREATE TABLE IF NOT EXISTS recheck_log (
+    file_id INTEGER,
+    rater_id TEXT,
+    old TEXT,
+    new TEXT,
+    ts TEXT
+);
+
+CREATE TABLE IF NOT EXISTS final_labels (
+    file_id INTEGER PRIMARY KEY,
+    label TEXT,
+    source TEXT
+);
+
+CREATE TABLE IF NOT EXISTS corpus_exclusions (
+    file_id INTEGER PRIMARY KEY,
+    reason TEXT
+);
+
+-- One row per key. On an existing database scripts/migrate.py first removes old
+-- duplicates of the result tables and marks older rater_decisions duplicates
+-- superseded (no human row is ever removed); the rater key covers current rows only.
+CREATE UNIQUE INDEX IF NOT EXISTS ux_formal_results_program ON formal_results(program_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_dynamic_results_program ON dynamic_results(program_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_rater_decisions_file_rater ON rater_decisions(file_id, rater_id) WHERE superseded IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_overconfidence_proxy_program ON overconfidence_proxy(program_id);

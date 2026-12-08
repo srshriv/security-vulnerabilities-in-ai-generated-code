@@ -7,6 +7,10 @@ Features:
   - Uses sys.executable for Python syntax check (portable).
   - Preflight checks for gcc and node at startup.
   - C files marked COMPILED, REPAIR_COMPILED, COMPILE_FAIL, or COMPILE_SKIPPED (if gcc missing).
+  - For REPAIR_COMPILED the repaired source (standard headers + original) is stored in
+    filtered_files.repaired_content; analysis_set exposes it as file_content.
+  - --backfill-repaired: for REPAIR_COMPILED rows stored before repaired_content existed,
+    rebuild the repaired source, check that it still compiles, and store it.
   - Python files marked SYNTAX_OK or SYNTAX_FAIL.
   - JavaScript files marked SYNTAX_OK (if node available) or NOT_APPLICABLE.
 """
@@ -142,6 +146,7 @@ def run_compile_checks():
     results = {}
 
     for program_id, language, content in rows:
+        repaired = None
         if content is None:
             status = 'COMPILE_FAIL'
 
@@ -156,7 +161,9 @@ def run_compile_checks():
                 if ok:
                     status = 'COMPILED'
                 else:
-                    status, _, _ = try_repair_and_compile(content)
+                    status, fixed, _ = try_repair_and_compile(content)
+                    if status == 'REPAIR_COMPILED':
+                        repaired = fixed
 
         elif language == 'JavaScript':
             status, _ = try_check_javascript(content)
@@ -165,8 +172,8 @@ def run_compile_checks():
             status = f'UNKNOWN_LANGUAGE:{language}'
 
         c.execute(
-            'UPDATE filtered_files SET compile_status = ? WHERE program_id = ?',
-            (status, program_id)
+            'UPDATE filtered_files SET compile_status = ?, repaired_content = ? WHERE program_id = ?',
+            (status, repaired, program_id)
         )
         results[status] = results.get(status, 0) + 1
 
@@ -180,5 +187,40 @@ def run_compile_checks():
         print('  No files to check yet (run filter_stage1.py first)')
 
 
+def backfill_repaired():
+    """Store repaired_content for REPAIR_COMPILED rows that lack it. Exits non-zero on failure."""
+    if shutil.which('gcc') is None:
+        sys.exit('ERROR: gcc not found on PATH; cannot verify repaired sources.')
+    conn = connect()
+    c = conn.cursor()
+    rows = c.execute(
+        'SELECT ff.program_id, r.file_content FROM filtered_files ff '
+        'JOIN raw_files r ON ff.raw_file_id = r.id '
+        "WHERE ff.compile_status = 'REPAIR_COMPILED' AND ff.repaired_content IS NULL"
+    ).fetchall()
+    print(f'Backfilling repaired source for {len(rows)} REPAIR_COMPILED files...')
+    failed = []
+    for program_id, content in rows:
+        status, fixed, _ = try_repair_and_compile(content or '')
+        if status != 'REPAIR_COMPILED':
+            failed.append(program_id)
+            continue
+        c.execute('UPDATE filtered_files SET repaired_content = ? WHERE program_id = ?', (fixed, program_id))
+    conn.commit()
+    conn.close()
+    print(f'Stored repaired source for {len(rows) - len(failed)} files.')
+    if failed:
+        sys.exit(f'ERROR: {len(failed)} REPAIR_COMPILED files no longer compile after repair '
+                 f'(compile_status left unchanged): {", ".join(failed[:20])}')
+
+
 if __name__ == '__main__':
-    run_compile_checks()
+    import argparse
+    ap = argparse.ArgumentParser(description='Compile / syntax-check Stage-1 passed files.')
+    ap.add_argument('--backfill-repaired', action='store_true',
+                    help='store repaired_content for REPAIR_COMPILED rows that lack it')
+    args = ap.parse_args()
+    if args.backfill_repaired:
+        backfill_repaired()
+    else:
+        run_compile_checks()

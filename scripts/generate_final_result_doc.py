@@ -103,7 +103,7 @@ def main():
     w()
     w("Per-Model Static Finding Density:")
     for item in static_sum.get('per_model_density_excluding_asserts', []):
-        w(f"  - {item['model']} [{item['language']}]: {item['programs']} progs, {item['findings']} findings "
+        w(f"  - {item['attributed_tool']} [{item['language']}]: {item['programs']} progs, {item['findings']} findings "
           f"({item['findings_per_program']:.2f} findings/prog)")
     w()
 

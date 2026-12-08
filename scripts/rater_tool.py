@@ -4,6 +4,7 @@ import os
 from datetime import datetime
 
 from config import connect
+from attrib import require_migrated
 
 RATER_ID = "rater_B" 
 
@@ -57,6 +58,7 @@ def get_decision():
 
 def run_rater(rater_id="rater_A", limit=100):
     conn = connect()
+    require_migrated(conn)
     c = conn.cursor()
 
     # Get files that this rater hasn't rated yet
@@ -68,7 +70,7 @@ def run_rater(rater_id="rater_A", limit=100):
         WHERE ff.stage1 = 'PASSED'
           AND r.id NOT IN (
             SELECT file_id FROM rater_decisions
-            WHERE rater_id = ?
+            WHERE rater_id = ? AND superseded IS NULL
         )
         LIMIT ?
     ''', (rater_id, limit)).fetchall()
@@ -94,7 +96,7 @@ def run_rater(rater_id="rater_A", limit=100):
 
         # Show progress
         total_rated = c.execute(
-            'SELECT COUNT(*) FROM rater_decisions WHERE rater_id = ?',
+            'SELECT COUNT(*) FROM rater_decisions WHERE rater_id = ? AND superseded IS NULL',
             (rater_id,)
         ).fetchone()[0]
         print(f"\nProgress: {total_rated} rated so far | {rated} in this session")
@@ -111,15 +113,17 @@ def run_rater(rater_id="rater_A", limit=100):
 
         # Save decision
         c.execute('''
-            INSERT OR REPLACE INTO rater_decisions
+            INSERT INTO rater_decisions
             (file_id, rater_id, decision, note, timestamp)
             VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(file_id, rater_id) WHERE superseded IS NULL DO UPDATE SET
+                decision = excluded.decision, note = excluded.note, timestamp = excluded.timestamp
         ''', (file_id, rater_id, decision, note, datetime.now().isoformat()))
         conn.commit()
         rated += 1
 
     total = c.execute(
-        'SELECT COUNT(*) FROM rater_decisions WHERE rater_id = ?',
+        'SELECT COUNT(*) FROM rater_decisions WHERE rater_id = ? AND superseded IS NULL',
         (rater_id,)
     ).fetchone()[0]
 
@@ -131,18 +135,19 @@ def run_rater(rater_id="rater_A", limit=100):
 
 def show_progress(rater_id="rater_A"):
     conn = connect()
+    require_migrated(conn)
     c = conn.cursor()
 
     print("\n=== RATING PROGRESS ===")
     for row in c.execute(
-        'SELECT rater_id, decision, COUNT(*) FROM rater_decisions '
+        'SELECT rater_id, decision, COUNT(*) FROM rater_decisions WHERE superseded IS NULL '
         'GROUP BY rater_id, decision ORDER BY rater_id, decision'
     ).fetchall():
         print(f"  {row[0]:<12} | {row[1]} | {row[2]}")
 
     total = c.execute("SELECT COUNT(*) FROM filtered_files WHERE stage1='PASSED'").fetchone()[0]
     rated = c.execute(
-        'SELECT COUNT(DISTINCT file_id) FROM rater_decisions WHERE rater_id = ?',
+        'SELECT COUNT(DISTINCT file_id) FROM rater_decisions WHERE rater_id = ? AND superseded IS NULL',
         (rater_id,)
     ).fetchone()[0]
     print(f"\nTotal files in database : {total}")

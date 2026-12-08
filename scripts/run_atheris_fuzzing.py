@@ -70,10 +70,9 @@ def run(limit=None):
     cur = conn.cursor()
     # Use real schema: filtered_files -> raw_file_id -> raw_files.id
     q = """
-        SELECT f.program_id, r.file_content
-        FROM filtered_files f
-        JOIN raw_files r ON f.raw_file_id = r.id
-        WHERE f.language='Python' AND f.stage1='PASSED'
+        SELECT f.program_id, f.file_content
+        FROM analysis_set f
+        WHERE f.language = 'Python'
         ORDER BY f.id ASC
     """
     if limit:
@@ -81,9 +80,9 @@ def run(limit=None):
     rows = cur.execute(q).fetchall()
     print(f"Python programs to fuzz (real execution): {len(rows)}")
 
-    # Ensure every program_id has a row in dynamic_results (INSERT OR IGNORE)
+    # Ensure every program_id has exactly one row in dynamic_results
     for (pid, _) in rows:
-        cur.execute("INSERT OR IGNORE INTO dynamic_results (program_id) VALUES (?)", (pid,))
+        cur.execute("INSERT INTO dynamic_results (program_id) VALUES (?) ON CONFLICT(program_id) DO NOTHING", (pid,))
     conn.commit()
 
     crashed = exec_err = clean = 0
@@ -127,10 +126,9 @@ def run_python_fuzzing(limit=None):
         return {r[0]: {"atheris_crashed": r[1], "atheris_exception_type": r[2]} for r in existing}
 
     q = """
-        SELECT f.program_id, r.file_content
-        FROM filtered_files f
-        JOIN raw_files r ON f.raw_file_id = r.id
-        WHERE f.language='Python' AND f.stage1='PASSED'
+        SELECT f.program_id, f.file_content
+        FROM analysis_set f
+        WHERE f.language = 'Python'
         ORDER BY f.id ASC
     """
     if limit:

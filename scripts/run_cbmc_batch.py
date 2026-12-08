@@ -10,9 +10,7 @@ def run_cbmc():
 
     conn = connect()
     cursor = conn.cursor()
-    cursor.execute("""SELECT f.program_id, r.file_content FROM raw_files r
-                       JOIN filtered_files f ON r.id = f.raw_file_id
-                       WHERE f.stage1='PASSED' AND r.language='C'""")
+    cursor.execute("""SELECT f.program_id, f.file_content FROM analysis_set_c_runnable f""")
     files = cursor.fetchall()
     print(f"Running CBMC on {len(files)} C programs (unwind={UNWIND})...")
 

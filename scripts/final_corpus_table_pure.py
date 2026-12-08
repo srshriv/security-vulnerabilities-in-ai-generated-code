@@ -17,12 +17,11 @@ def generate_pure_corpus_table():
     query = """
     SELECT
         source,
-        model,
+        attributed_tool,
         language,
         COUNT(*) as total_programs
-    FROM filtered_files
-    WHERE stage1 = 'PASSED'
-    GROUP BY source, model, language
+    FROM analysis_set
+    GROUP BY source, attributed_tool, language
     ORDER BY language ASC, total_programs DESC
     """
     df = pd.read_sql_query(query, conn)
@@ -31,7 +30,7 @@ def generate_pure_corpus_table():
     output_path = results_path('corpus_table.csv')
     df.to_csv(output_path, index=False)
     print(f"Corpus table saved to {output_path}")
-    print(f"Total Stage 1 passed programs: {df['total_programs'].sum()}")
+    print(f"Total programs in analysis_set: {df['total_programs'].sum()}")
 
 
 if __name__ == '__main__':

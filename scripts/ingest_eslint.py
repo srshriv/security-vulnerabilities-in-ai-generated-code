@@ -80,14 +80,14 @@ def resolve_program_id(cursor, file_path: str, fallback_path: str = None) -> str
         m = re.search(r'prog_\d+', p)
         if m:
             row = cursor.execute(
-                "SELECT program_id FROM filtered_files WHERE program_id = ? AND stage1 = 'PASSED' LIMIT 1",
+                "SELECT program_id FROM analysis_set WHERE program_id = ? LIMIT 1",
                 (m.group(0),)
             ).fetchone()
             if row:
                 return row[0]
 
     row = cursor.execute(
-        "SELECT program_id FROM filtered_files WHERE file_path = ? AND stage1 = 'PASSED' LIMIT 1",
+        "SELECT program_id FROM analysis_set WHERE file_path = ? LIMIT 1",
         (file_path,)
     ).fetchone()
     if row:
@@ -96,8 +96,8 @@ def resolve_program_id(cursor, file_path: str, fallback_path: str = None) -> str
     # Also try matching on the basename alone (ESLint paths may be absolute)
     basename = os.path.basename(file_path)
     row = cursor.execute(
-        "SELECT program_id FROM filtered_files "
-        "WHERE file_path LIKE ? AND stage1 = 'PASSED' LIMIT 1",
+        "SELECT program_id FROM analysis_set "
+        "WHERE file_path LIKE ? LIMIT 1",
         (f"%{basename}",)
     ).fetchone()
     return row[0] if row else None
@@ -165,11 +165,9 @@ def run(input_path: str = None, tool_name: str = "eslint"):
     conn = connect()
     c    = conn.cursor()
 
-    # Ensure tool_count column exists (added in newer schema versions)
     cols = [row[1] for row in c.execute("PRAGMA table_info(static_results)").fetchall()]
     if "tool_count" not in cols:
-        c.execute("ALTER TABLE static_results ADD COLUMN tool_count INTEGER DEFAULT 1")
-        print("  [INFO] Added tool_count column to static_results.")
+        raise SystemExit("ERROR: static_results.tool_count missing. Run scripts/migrate.py first.")
 
     if input_path:
         paths = [input_path]

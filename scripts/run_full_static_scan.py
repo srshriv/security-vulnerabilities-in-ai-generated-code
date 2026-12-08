@@ -176,10 +176,8 @@ def main():
     cur = conn.cursor()
     
     cur.execute("""
-        SELECT f.program_id, r.file_content, r.language
-        FROM raw_files r
-        JOIN filtered_files f ON r.id = f.raw_file_id
-        WHERE f.stage1 = 'PASSED'
+        SELECT f.program_id, f.file_content, f.language
+        FROM analysis_set f
     """)
     rows = cur.fetchall()
     conn.close()

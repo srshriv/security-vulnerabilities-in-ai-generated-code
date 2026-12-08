@@ -13,39 +13,37 @@ def run_stratification_check():
     print("STRATIFICATION CHECK")
     print("=" * 70)
 
-    # Count passed C programs per model
-    print("\n--- C PROGRAMS PER MODEL (need >= 100 each) ---")
+    # Count analysis-set C programs per attributed tool
+    print("\n--- C PROGRAMS PER ATTRIBUTED TOOL (need >= 100 each) ---")
     model_counts = c.execute('''
-        SELECT model, COUNT(*) as cnt
-        FROM filtered_files
-        WHERE stage1 = 'PASSED'
-        AND language = 'C'
+        SELECT attributed_tool, COUNT(*) as cnt
+        FROM analysis_set
+        WHERE language = 'C'
         AND compile_status IN ('COMPILED', 'REPAIR_COMPILED')
-        GROUP BY model
+        GROUP BY attributed_tool
         ORDER BY cnt DESC
     ''').fetchall()
 
     if not model_counts:
-        print("  No C programs in filtered_files yet.")
+        print("  No C programs in analysis_set yet.")
     else:
         for model, cnt in model_counts:
             flag = "OK" if cnt >= MIN_PER_MODEL else f"UNDERFILLED (need {MIN_PER_MODEL - cnt} more)"
             print(f"  {model:<15} : {cnt:>5}  [{flag}]")
 
-    # Count passed Python programs per model
-    print("\n--- PYTHON PROGRAMS PER MODEL (need >= 100 each) ---")
+    # Count analysis-set Python programs per attributed tool
+    print("\n--- PYTHON PROGRAMS PER ATTRIBUTED TOOL (need >= 100 each) ---")
     py_counts = c.execute('''
-        SELECT model, COUNT(*) as cnt
-        FROM filtered_files
-        WHERE stage1 = 'PASSED'
-        AND language = 'Python'
+        SELECT attributed_tool, COUNT(*) as cnt
+        FROM analysis_set
+        WHERE language = 'Python'
         AND compile_status = 'SYNTAX_OK'
-        GROUP BY model
+        GROUP BY attributed_tool
         ORDER BY cnt DESC
     ''').fetchall()
 
     if not py_counts:
-        print("  No Python programs in filtered_files yet.")
+        print("  No Python programs in analysis_set yet.")
     else:
         for model, cnt in py_counts:
             flag = "OK" if cnt >= MIN_PER_MODEL else f"UNDERFILLED (need {MIN_PER_MODEL - cnt} more)"
@@ -54,17 +52,16 @@ def run_stratification_check():
     # Count synthetic programs per CWE target
     print("\n--- SYNTHETIC PROGRAMS PER CWE (need >= 50 each) ---")
     cwe_counts = c.execute('''
-        SELECT cwe_target, model, COUNT(*) as cnt
-        FROM filtered_files
+        SELECT cwe_target, attributed_tool, COUNT(*) as cnt
+        FROM analysis_set
         WHERE source = 'SYNTHETIC'
-        AND stage1 = 'PASSED'
         AND cwe_target IS NOT NULL
-        GROUP BY cwe_target, model
-        ORDER BY cwe_target, model
+        GROUP BY cwe_target, attributed_tool
+        ORDER BY cwe_target, attributed_tool
     ''').fetchall()
 
     if not cwe_counts:
-        print("  No synthetic programs in filtered_files yet.")
+        print("  No synthetic programs in analysis_set yet.")
         print("  This is populated by synthetic_generate.py")
     else:
         current_cwe = None
@@ -78,22 +75,22 @@ def run_stratification_check():
     # Summary
     print("\n--- SUMMARY ---")
     total_passed = c.execute(
-        'SELECT COUNT(*) FROM filtered_files WHERE stage1 = "PASSED"'
+        'SELECT COUNT(*) FROM analysis_set'
     ).fetchone()[0]
     total_c = c.execute(
-        'SELECT COUNT(*) FROM filtered_files '
-        'WHERE stage1 = "PASSED" AND language = "C"'
+        'SELECT COUNT(*) FROM analysis_set '
+        'WHERE language = "C"'
     ).fetchone()[0]
     total_py = c.execute(
-        'SELECT COUNT(*) FROM filtered_files '
-        'WHERE stage1 = "PASSED" AND language = "Python"'
+        'SELECT COUNT(*) FROM analysis_set '
+        'WHERE language = "Python"'
     ).fetchone()[0]
     total_synth = c.execute(
-        'SELECT COUNT(*) FROM filtered_files '
-        'WHERE stage1 = "PASSED" AND source = "SYNTHETIC"'
+        'SELECT COUNT(*) FROM analysis_set '
+        'WHERE source = "SYNTHETIC"'
     ).fetchone()[0]
 
-    print(f"  Total passed files : {total_passed}")
+    print(f"  Analysis-set files : {total_passed}")
     print(f"  C programs         : {total_c}")
     print(f"  Python programs    : {total_py}")
     print(f"  Synthetic programs : {total_synth}")
@@ -103,11 +100,11 @@ def run_stratification_check():
         if cnt < MIN_PER_MODEL
     ]
     if underfilled_models:
-        print(f"\n  UNDERFILLED MODELS: {', '.join(set(underfilled_models))}")
-        print("  Action: top up with synthetic programs for these models")
+        print(f"\n  UNDERFILLED ATTRIBUTED TOOLS: {', '.join(set(underfilled_models))}")
+        print("  Action: top up with synthetic programs for these tools")
     else:
         if model_counts or py_counts:
-            print(f"\n  All models have sufficient programs.")
+            print(f"\n  All attributed tools have sufficient programs.")
 
     conn.close()
 

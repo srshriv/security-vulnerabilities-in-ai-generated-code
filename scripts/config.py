@@ -36,13 +36,19 @@ def results_path(*parts, make_dirs=True):
     return path
 
 
-def connect(db_path=None, timeout=60.0):
-    """Open the corpus database read-write. Never creates a new database file."""
+# Views built by build_analysis_set.py. Every analysis script selects programs from these.
+ANALYSIS_SET = "analysis_set"
+ANALYSIS_SET_C_RUNNABLE = "analysis_set_c_runnable"
+
+
+def connect(db_path=None, timeout=60.0, read_only=False):
+    """Open the corpus database (read-write by default). Never creates a new database file."""
     path = os.path.abspath(db_path or CORPUS_DB)
     if not os.path.isfile(path):
         sys.exit(f"ERROR: database not found: {path}\n"
                  f"Set CORPUS_DB to the path of the corpus database.")
-    return sqlite3.connect(f"file:{path}?mode=rw", uri=True, timeout=timeout)
+    mode = "ro" if read_only else "rw"
+    return sqlite3.connect(f"file:{path}?mode={mode}", uri=True, timeout=timeout)
 
 
 def require_tool(name, env_var=None):

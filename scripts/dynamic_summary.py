@@ -54,11 +54,10 @@ def run_dynamic_pipeline_and_summary(limit=None):
     cur.execute("DELETE FROM dynamic_results")
     conn.commit()
     
-    # Query all passed filtered files
+    # Programs of the analysis set (view built by build_analysis_set.py)
     cur.execute("""
-    SELECT program_id, language, model
-    FROM filtered_files
-    WHERE stage1 = 'PASSED'
+    SELECT program_id, language, attributed_tool
+    FROM analysis_set
     ORDER BY id ASC
     """)
     rows = cur.fetchall()
@@ -180,7 +179,7 @@ def run_dynamic_pipeline_and_summary(limit=None):
     csv_summary_path = os.path.join(RESULTS_DIR, "dynamic_summary.csv")
     with open(csv_summary_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["Model", "Total_Analyzed", "C_Crashes", "Hangs", "Python_JS_Injections", "Mean_Edge_Coverage", "Median_Coverage", "Q25_Coverage", "Q75_Coverage"])
+        writer.writerow(["Attributed_Tool", "Total_Analyzed", "C_Crashes", "Hangs", "Python_JS_Injections", "Mean_Edge_Coverage", "Median_Coverage", "Q25_Coverage", "Q75_Coverage"])
         for m, s in model_dynamic_stats.items():
             covs = [c for c in s["cov"] if c is not None]
             def _fmt(v):

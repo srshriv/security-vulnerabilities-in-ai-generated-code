@@ -62,10 +62,9 @@ def run(limit: int = None):
     cursor = conn.cursor()
     
     query = """
-        SELECT f.program_id, f.model, r.file_content
-        FROM filtered_files f
-        JOIN raw_files r ON f.raw_file_id = r.id
-        WHERE f.language = 'Python' AND f.stage1 = 'PASSED'
+        SELECT f.program_id, f.model, f.file_content
+        FROM analysis_set f
+        WHERE f.language = 'Python'
     """
     if limit:
         query += f" LIMIT {limit}"

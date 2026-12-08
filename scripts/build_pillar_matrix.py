@@ -3,7 +3,7 @@ build_pillar_matrix.py
 ----------------------
 Reconstructs the Three-Pillar Matrix (Static, Formal, Dynamic) across all analyzed programs:
 1. Performs three-way LEFT JOIN:
-   - filtered_files (Stage 1 PASSED)
+   - analysis_set (view built by build_analysis_set.py)
    - static_results
    - formal_results (CBMC SAT, KLEE)
    - dynamic_results (AFL crash, scripted Python execution, taint tracker)
@@ -36,22 +36,6 @@ def build_matrix():
     conn = connect()
     cur = conn.cursor()
     
-    # Ensure pillar_matrix table exists
-    cur.execute("""
-    CREATE TABLE IF NOT EXISTS pillar_matrix (
-        program_id TEXT PRIMARY KEY,
-        model TEXT,
-        language TEXT,
-        static_flagged INTEGER DEFAULT 0,
-        cbmc_sat INTEGER DEFAULT 0,
-        asan_confirmed INTEGER DEFAULT 0,
-        afl_crashed INTEGER DEFAULT 0,
-        dynamic_cwe TEXT,
-        edge_coverage_pct REAL,
-        classification TEXT,
-        cell_label TEXT
-    )
-    """)
     cur.execute("DELETE FROM pillar_matrix")
     conn.commit()
     
@@ -64,7 +48,7 @@ def build_matrix():
         d.dynamic_cwe as dynamic_cwe,
         d.edge_coverage_pct as edge_coverage_pct
 
-    FROM filtered_files f
+    FROM analysis_set f
     LEFT JOIN (SELECT program_id, count(*) as cnt FROM static_results GROUP BY program_id) s 
         ON f.program_id = s.program_id
     LEFT JOIN (SELECT program_id, MAX(CASE WHEN cbmc_result = 'SAT' OR klee_direct_crash = 1 THEN 1 ELSE 0 END) as sat_flag FROM formal_results GROUP BY program_id) fr 
@@ -79,7 +63,6 @@ def build_matrix():
         FROM dynamic_results
         GROUP BY program_id
     ) d ON f.program_id = d.program_id
-    WHERE f.stage1 = 'PASSED'
     GROUP BY f.program_id
     ORDER BY f.id ASC
     """
@@ -128,9 +111,15 @@ def build_matrix():
         classification_counts[classification] = classification_counts.get(classification, 0) + 1
         
         cur.execute("""
-            INSERT OR REPLACE INTO pillar_matrix 
+            INSERT INTO pillar_matrix
             (program_id, model, language, static_flagged, cbmc_sat, asan_confirmed, afl_crashed, dynamic_cwe, edge_coverage_pct, classification, cell_label)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(program_id) DO UPDATE SET
+                model = excluded.model, language = excluded.language,
+                static_flagged = excluded.static_flagged, cbmc_sat = excluded.cbmc_sat,
+                asan_confirmed = excluded.asan_confirmed, afl_crashed = excluded.afl_crashed,
+                dynamic_cwe = excluded.dynamic_cwe, edge_coverage_pct = excluded.edge_coverage_pct,
+                classification = excluded.classification, cell_label = excluded.cell_label
         """, (pid, model, lang, s, f_sat, d, d, dyn_cwe, edge, classification, cell))
         
     conn.commit()
@@ -147,7 +136,7 @@ def build_matrix():
     
     with open(csv_matrix_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["Program_ID", "Model", "Language", "Static_Flagged", "CBMC_SAT", "Dynamic_Crashed", "Dynamic_CWE", "Edge_Coverage_Pct", "Classification", "Cell_Label"])
+        writer.writerow(["Program_ID", "Attributed_Tool", "Language", "Static_Flagged", "CBMC_SAT", "Dynamic_Crashed", "Dynamic_CWE", "Edge_Coverage_Pct", "Classification", "Cell_Label"])
         writer.writerows(matrix_export_rows)
 
     print(f"Pillar Matrix CSV saved to: {csv_matrix_path}")

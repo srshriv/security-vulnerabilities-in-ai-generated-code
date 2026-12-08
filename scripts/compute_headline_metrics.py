@@ -87,7 +87,7 @@ def compute_headline_metrics():
     avg_cov = cur.fetchone()[0]
     mean_cov = round(avg_cov, 2) if avg_cov is not None else None
     
-    py_total = cur.execute("SELECT COUNT(*) FROM filtered_files WHERE language = 'Python' AND stage1 = 'PASSED'").fetchone()[0]
+    py_total = cur.execute("SELECT COUNT(*) FROM analysis_set WHERE language = 'Python'").fetchone()[0]
     py_inj = cur.execute("SELECT COUNT(DISTINCT program_id) FROM dynamic_results WHERE final_injection_confirmed = 1 OR atheris_crashed = 1").fetchone()[0]
     py_inj_rate = rate(py_inj, py_total)
     
@@ -185,7 +185,7 @@ def compute_headline_metrics():
     csv_path = os.path.join(RESULTS_DIR, "per_model_table.csv")
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["Model", "Total Programs", "Static Flagged", "Formal SAT", "Dynamic Confirmed", "Confirmed Vuln", "Vuln Rate %", "Static FP", "Static FP Rate %"])
+        writer.writerow(["Attributed Tool", "Total Programs", "Static Flagged", "Formal SAT", "Dynamic Confirmed", "Confirmed Vuln", "Vuln Rate %", "Static FP", "Static FP Rate %"])
         writer.writerows(csv_rows)
         
     print(f"\nHeadline metrics saved to:  {json_path}")

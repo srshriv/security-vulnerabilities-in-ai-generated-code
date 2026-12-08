@@ -65,8 +65,7 @@ def deduplicate_all_crashes(limit=None):
     
     query = """
     SELECT f.program_id
-    FROM filtered_files f
-    WHERE f.language = 'C' AND f.stage1 = 'PASSED'
+    FROM analysis_set_c_runnable f
     ORDER BY f.id ASC
     """
     if limit:
