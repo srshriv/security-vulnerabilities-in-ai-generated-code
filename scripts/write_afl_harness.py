@@ -1,5 +1,5 @@
 """
-write_afl_harness.py  — Student B & A (Day 10)
+write_afl_harness.py
 ---------------------------------------------
 Generates AFL++ and MSan (MemorySanitizer) fuzzing harnesses for target C programs:
 1. Generates AFL harness reading from stdin / file buffer (LLVMFuzzerTestOneInput or main).
@@ -11,12 +11,11 @@ Generates AFL++ and MSan (MemorySanitizer) fuzzing harnesses for target C progra
 
 import os
 import sys
-import sqlite3
 import argparse
+from config import RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-TARGETS_DIR = os.path.join(BASE_DIR, 'results', 'afl_targets')
+DB_PATH = CORPUS_DB
+TARGETS_DIR = os.path.join(RESULTS_DIR, 'afl_targets')
 os.makedirs(TARGETS_DIR, exist_ok=True)
 
 AFL_HARNESS_TEMPLATE = """\
@@ -107,7 +106,7 @@ def generate_harness_for_program(program_id: str, model: str, cwe: str, source_c
     return harness_path
 
 def run(limit: int = None):
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cursor = conn.cursor()
     
     query = """

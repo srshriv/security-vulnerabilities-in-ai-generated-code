@@ -19,11 +19,10 @@ input-driven differential execution, which is honest dynamic analysis. If you
 have atheris installed and per-target harnesses, run those instead and ingest
 their real crash files. Do not fall back to source string-matching.
 """
-import os, sys, sqlite3, subprocess, tempfile, argparse, signal
+import os, sys, subprocess, tempfile, argparse, signal
+from config import CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-
+DB_PATH = CORPUS_DB
 # Inputs fed to each program on stdin / argv. Real payloads, really executed.
 TEST_INPUTS = [
     b"",
@@ -67,7 +66,7 @@ def run_one_program(code, timeout_sec=0.5):
         os.unlink(path)
 
 def run(limit=None):
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn = connect(timeout=30)
     cur = conn.cursor()
     # Use real schema: filtered_files -> raw_file_id -> raw_files.id
     q = """
@@ -118,7 +117,7 @@ def run(limit=None):
     print("Report 'ran clean + real crashes' as your sample; exec errors are not crashes.")
 
 def run_python_fuzzing(limit=None):
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     # Check if real execution results already exist in dynamic_results
     cur.execute("SELECT program_id, atheris_crashed, atheris_exception_type FROM dynamic_results WHERE atheris_crashed IS NOT NULL")

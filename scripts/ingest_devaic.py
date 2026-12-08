@@ -1,5 +1,5 @@
 """
-ingest_devaic.py  — Day 5 (fixed)
+ingest_devaic.py
 -----------------------------------
 Parses DeVAIC CSV output and inserts findings into static_results.
 
@@ -16,13 +16,12 @@ Usage:
 
 import csv
 import os
-import sqlite3
 import glob
 import argparse
+from config import RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR   = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH    = os.path.join(BASE_DIR, 'corpus.db')
-STATIC_DIR = os.path.join(BASE_DIR, 'results', 'static_raw')
+DB_PATH = CORPUS_DB
+STATIC_DIR = os.path.join(RESULTS_DIR, 'static_raw')
 
 # DeVAIC rule → CWE mapping (based on DeVAIC rule table, 2024)
 DEVAIC_CWE_MAP = {
@@ -121,7 +120,7 @@ def ingest_devaic_file(csv_path: str, cursor) -> tuple[int, int]:
 
 
 def run(input_path: str = None, batch: bool = False):
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     c    = conn.cursor()
     ensure_tool_count_column(c)
 
@@ -134,7 +133,7 @@ def run(input_path: str = None, batch: bool = False):
     elif input_path:
         paths = [input_path]
     else:
-        default = os.path.join(BASE_DIR, "results", "test_devaic.csv")
+        default = os.path.join(RESULTS_DIR, "test_devaic.csv")
         paths   = [default]
 
     total_ins = total_skp = 0

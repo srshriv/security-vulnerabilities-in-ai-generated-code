@@ -19,15 +19,12 @@ Run the dry-run (verify_comment_location_dryrun.py) first to preview
 projected 1-vs-0 counts before executing this script.
 """
 
-import sqlite3
 import re
 import os
 import sys
+from config import CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-
-
+DB_PATH = CORPUS_DB
 # ── Comment-detection logic (unchanged from dry-run) ─────────────────────── #
 
 def keyword_in_python_comment(content, keyword):
@@ -68,7 +65,7 @@ def keyword_in_c_comment(content, keyword):
 
 
 def verify_all_files(lang_filter=None):
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     conn.execute('PRAGMA journal_mode=WAL')   # allow concurrent readers during UPDATE
     c = conn.cursor()
 

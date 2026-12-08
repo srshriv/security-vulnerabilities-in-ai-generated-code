@@ -1,8 +1,9 @@
 """
-dynamic_summary.py  — Student A & B (Day 12 & Day 13)
------------------------------------------------------
-Master dynamic analysis ingester and summary generator:
-1. Ingests AFL++ crashes, MSan results, Atheris fuzzing, Taint Tracking, and Hangs.
+dynamic_summary.py
+------------------
+Dynamic analysis ingester and summary generator:
+1. Ingests AFL crashes, scripted Python execution results, taint tracking and
+   hang logs (observed timeouts only).
 2. Updates `dynamic_results` table in `corpus.db`.
 3. Computes:
    - Dynamic crash rate (C)
@@ -19,44 +20,35 @@ Master dynamic analysis ingester and summary generator:
 
 import os
 import sys
-import sqlite3
 import json
 import csv
-import glob
-import re
 import numpy as np
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-RESULTS_DIR = os.path.join(BASE_DIR, 'results')
+from config import RESULTS_DIR, UNMAPPED_CWE, connect
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
 # Import submodule functions
 from run_afl_batches import run_afl_batches
-from run_libfuzzer_msan import run_differential_pass
 from deduplicate_crashes import deduplicate_all_crashes
 from edge_coverage import compute_edge_coverage
 from hang_detection import analyze_hangs
 from run_atheris_fuzzing import run_python_fuzzing
 from taint_tracker import analyze_taint
-from libfuzzer_harness import generate_libfuzzer_differential_harnesses
 
 def run_dynamic_pipeline_and_summary(limit=None):
     print("=" * 70)
-    print("DAY 12-13: RUNNING UNIFIED DYNAMIC ANALYSIS PIPELINE & CSV GENERATION")
+    print("DYNAMIC ANALYSIS PIPELINE & CSV GENERATION")
     print("=" * 70)
     
     # Run submodules
     crashed_pids, hang_pids = run_afl_batches(limit)
-    diff_results = run_differential_pass(limit)
     crashes_summary = deduplicate_all_crashes(limit)
     coverage_map = compute_edge_coverage(limit)
     hang_map = analyze_hangs(limit)
     py_fuzz_map = run_python_fuzzing(limit)
     taint_map = analyze_taint(limit)
-    libfuzzer_crypto_map = generate_libfuzzer_differential_harnesses(limit)
-    
-    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+
+    conn = connect()
     cur = conn.cursor()
     
     cur.execute("DELETE FROM dynamic_results")
@@ -82,21 +74,12 @@ def run_dynamic_pipeline_and_summary(limit=None):
 
     for pid, lang, model in rows:
         afl_c = 1 if pid in crashed_pids or (pid in crashes_summary and crashes_summary[pid].get("crashed")) else 0
-        diff_info = diff_results.get(pid, {})
-        msan_res = diff_info.get("msan_result", "CLEAN")
-        libfuzzer_diff = diff_info.get("libfuzzer_differential", 0)
-        
-        # Check libfuzzer crypto differential
-        if pid in libfuzzer_crypto_map and libfuzzer_crypto_map[pid].get("libfuzzer_differential"):
-            libfuzzer_diff = 1
-        
         crash_info = crashes_summary.get(pid, {})
-        conf_count = crash_info.get("confirmed_count", 1 if afl_c else 0)
+        conf_count = crash_info.get("confirmed_count")
         u_hashes = json.dumps(crash_info.get("unique_hashes", [])) if crash_info.get("unique_hashes") else None
-        dynamic_cwe = crash_info.get("dynamic_cwe", "CWE-119" if afl_c else None)
-        
-        if libfuzzer_diff and not dynamic_cwe:
-            dynamic_cwe = "CWE-327"
+        dynamic_cwe = crash_info.get("dynamic_cwe")
+        if afl_c and not dynamic_cwe:
+            dynamic_cwe = UNMAPPED_CWE
         
         h_info = hang_map.get(pid, {})
         afl_h = h_info.get("afl_hang", 0)
@@ -118,44 +101,41 @@ def run_dynamic_pipeline_and_summary(limit=None):
             if inj_conf or ath_crashed:
                 total_py_injections += 1
                 if not dynamic_cwe:
+                    dynamic_cwe = UNMAPPED_CWE
                     if t_flows:
-                        try:
-                            flows_list = json.loads(t_flows)
-                            top_flow_cwe = flows_list[0].get("cwe", "CWE-89")
-                            dynamic_cwe = top_flow_cwe
-                            for fl in flows_list:
-                                sink_name = fl.get("sink", "unknown")
-                                py_injection_by_sink[sink_name] = py_injection_by_sink.get(sink_name, 0) + 1
-                        except Exception:
-                            dynamic_cwe = "CWE-89"
-                    else:
-                        dynamic_cwe = "CWE-94"
+                        flows_list = json.loads(t_flows)
+                        if flows_list and flows_list[0].get("cwe"):
+                            dynamic_cwe = flows_list[0]["cwe"]
+                        for fl in flows_list:
+                            sink_name = fl.get("sink", "unknown")
+                            py_injection_by_sink[sink_name] = py_injection_by_sink.get(sink_name, 0) + 1
         else:
-            if afl_c or libfuzzer_diff or msan_res != "CLEAN" or h_conf:
+            # A hang is reported separately and is not a crash.
+            if afl_c:
                 total_c_crashes += 1
                 
         if h_conf:
             total_hangs += 1
 
-        if dynamic_cwe:
+        if dynamic_cwe and dynamic_cwe != UNMAPPED_CWE:
             cwe_dist[dynamic_cwe] = cwe_dist.get(dynamic_cwe, 0) + 1
             
-        classification = "DYNAMIC_CONFIRMED" if (afl_c or inj_conf or ath_crashed or h_conf or libfuzzer_diff or msan_res != "CLEAN") else "DYNAMIC_CLEAN"
+        classification = "DYNAMIC_CONFIRMED" if (afl_c or inj_conf or ath_crashed) else "DYNAMIC_CLEAN"
 
         cur.execute("""
         INSERT INTO dynamic_results
         (program_id, afl_crashed, afl_hang, confirmed_crash_count, unique_crash_hashes,
-         dynamic_cwe, hang_cwe, hang_confirmed, edge_coverage_pct, msan_result,
+         dynamic_cwe, hang_cwe, hang_confirmed, edge_coverage_pct,
          atheris_crashed, atheris_exception_type, taint_flows, final_injection_confirmed,
-         libfuzzer_differential, classification)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         classification)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (pid, afl_c, afl_h, conf_count, u_hashes, dynamic_cwe, h_cwe, h_conf, cov_pct,
-              msan_res, ath_crashed, ath_exc, t_flows, inj_conf, libfuzzer_diff, classification))
+              ath_crashed, ath_exc, t_flows, inj_conf, classification))
               
         # Model stats accumulator
         m_stat = model_dynamic_stats.setdefault(model, {"total": 0, "crashed": 0, "hung": 0, "injected": 0, "cov": []})
         m_stat["total"] += 1
-        if afl_c or libfuzzer_diff or msan_res != "CLEAN": m_stat["crashed"] += 1
+        if afl_c: m_stat["crashed"] += 1
         if h_conf: m_stat["hung"] += 1
         if inj_conf or ath_crashed: m_stat["injected"] += 1
         m_stat["cov"].append(cov_pct)
@@ -167,23 +147,27 @@ def run_dynamic_pipeline_and_summary(limit=None):
     c_count = len([r for r in rows if r[1] == 'C'])
     py_count = len([r for r in rows if r[1] == 'Python'])
     all_covs = [v for v in coverage_map.values() if v is not None]
-    if not all_covs:
-        all_covs = [0.0]
 
-    
+    def _stat(fn, values, *a):
+        return round(float(fn(values, *a)), 2) if values else None
+
+    def _rate(num, den):
+        return round(num / den * 100, 2) if den else None
+
     summary = {
         "total_programs_analyzed": total_programs,
         "c_programs_count": c_count,
         "python_programs_count": py_count,
         "c_programs_crashed_count": total_c_crashes,
-        "c_crash_rate_pct": round((total_c_crashes / max(c_count, 1)) * 100, 2),
+        "c_crash_rate_pct": _rate(total_c_crashes, c_count),
         "python_injection_triggers_count": total_py_injections,
-        "python_injection_rate_pct": round((total_py_injections / max(py_count, 1)) * 100, 2),
+        "python_injection_rate_pct": _rate(total_py_injections, py_count),
         "confirmed_hangs_count": total_hangs,
-        "mean_edge_coverage_pct": round(float(np.mean(all_covs)), 2),
-        "median_edge_coverage_pct": round(float(np.median(all_covs)), 2),
-        "q25_edge_coverage_pct": round(float(np.percentile(all_covs, 25)), 2),
-        "q75_edge_coverage_pct": round(float(np.percentile(all_covs, 75)), 2),
+        "edge_coverage_n": len(all_covs),
+        "mean_edge_coverage_pct": _stat(np.mean, all_covs),
+        "median_edge_coverage_pct": _stat(np.median, all_covs),
+        "q25_edge_coverage_pct": _stat(np.percentile, all_covs, 25),
+        "q75_edge_coverage_pct": _stat(np.percentile, all_covs, 75),
         "dynamic_cwe_distribution": cwe_dist
     }
     
@@ -199,12 +183,12 @@ def run_dynamic_pipeline_and_summary(limit=None):
         writer.writerow(["Model", "Total_Analyzed", "C_Crashes", "Hangs", "Python_JS_Injections", "Mean_Edge_Coverage", "Median_Coverage", "Q25_Coverage", "Q75_Coverage"])
         for m, s in model_dynamic_stats.items():
             covs = [c for c in s["cov"] if c is not None]
-            if not covs:
-                covs = [0.0]
+            def _fmt(v):
+                return "NOT MEASURED" if v is None else f"{v:.1f}%"
             writer.writerow([
                 m, s["total"], s["crashed"], s["hung"], s["injected"],
-                f"{np.mean(covs):.1f}%", f"{np.median(covs):.1f}%",
-                f"{np.percentile(covs, 25):.1f}%", f"{np.percentile(covs, 75):.1f}%"
+                _fmt(_stat(np.mean, covs)), _fmt(_stat(np.median, covs)),
+                _fmt(_stat(np.percentile, covs, 25)), _fmt(_stat(np.percentile, covs, 75))
             ])
 
             

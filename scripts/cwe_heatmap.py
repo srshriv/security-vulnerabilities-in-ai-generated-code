@@ -1,22 +1,21 @@
 import os
-import sqlite3
 import pandas as pd
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import seaborn as sns
 
+from config import connect, results_path
+
 def generate_heatmap():
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    db_path = os.path.join(base_dir, 'corpus.db')
-    conn = sqlite3.connect(db_path)
+    conn = connect()
     
     # Join filtered_files and static_results to get Model vs CWE (Top CWEs)
     query = """
     SELECT f.model, s.cwe
     FROM static_results s
     JOIN filtered_files f ON s.program_id = f.program_id
-    WHERE s.cwe NOT IN ('UNCATEGORIZED', 'CWE-699')
+    WHERE s.cwe IS NOT NULL AND s.cwe NOT IN ('UNCATEGORIZED', 'UNMAPPED')
     """
     df = pd.read_sql_query(query, conn)
     
@@ -42,7 +41,7 @@ def generate_heatmap():
     plt.tight_layout()
     
     # Save as 300dpi PNG
-    output_path = os.path.join(base_dir, 'results', 'cwe_heatmap.png')
+    output_path = results_path('cwe_heatmap.png')
     plt.savefig(output_path, dpi=300)
     plt.close()
     print(f"Heatmap saved to {output_path}")

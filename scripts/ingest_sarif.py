@@ -1,5 +1,5 @@
 """
-ingest_sarif.py  — Day 5 Student B (fixed)
+ingest_sarif.py
 -------------------------------------------
 Parses CodeQL + Semgrep SARIF output and inserts findings into static_results.
 
@@ -20,14 +20,13 @@ Usage:
 
 import json
 import os
-import sqlite3
 import glob
 import argparse
 import re
+from config import RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR   = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH    = os.path.join(BASE_DIR, 'corpus.db')
-STATIC_DIR = os.path.join(BASE_DIR, 'results', 'static_raw')
+DB_PATH = CORPUS_DB
+STATIC_DIR = os.path.join(RESULTS_DIR, 'static_raw')
 
 # Severity normalisation
 _LEVEL_MAP = {
@@ -162,7 +161,7 @@ def ingest_sarif(file_path: str, tool_name: str, cursor) -> tuple[int, int]:
 
 
 def run(input_path: str = None, tool_name: str = "CodeQL", batch: bool = False):
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     c    = conn.cursor()
     ensure_tool_count_column(c)
 
@@ -176,7 +175,7 @@ def run(input_path: str = None, tool_name: str = "CodeQL", batch: bool = False):
         paths = [input_path]
     else:
         # Default test file
-        paths = [os.path.join(BASE_DIR, "results", "test_sample.sarif")]
+        paths = [os.path.join(RESULTS_DIR, "test_sample.sarif")]
 
     total_ins = total_skp = 0
     for p in paths:

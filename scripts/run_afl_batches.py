@@ -1,5 +1,5 @@
 """
-run_afl_batches.py  — Student A (Day 11)
+run_afl_batches.py
 ----------------------------------------
 Executes AFL++ fuzzing batches 1 to 3 across C programs:
 - Compiles harnesses with clang / afl-clang-fast with AddressSanitizer (-fsanitize=address,undefined).
@@ -10,17 +10,15 @@ Executes AFL++ fuzzing batches 1 to 3 across C programs:
 
 import os
 import sys
-import sqlite3
 import subprocess
 import shutil
 import glob
 import time
 import signal
 import argparse
+from config import RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-RESULTS_DIR = os.path.join(BASE_DIR, 'results')
+DB_PATH = CORPUS_DB
 AFL_TARGETS_DIR = os.path.join(RESULTS_DIR, 'afl_targets')
 AFL_IN_DIR = os.path.join(RESULTS_DIR, 'afl_in')
 
@@ -113,10 +111,10 @@ def compile_and_fuzz_target(pid, target_dir, seed_dir, batch_num=1, timeout_sec=
 
 def run_afl_batches(limit=None):
     print("=" * 70)
-    print("DAY 11: EXECUTING AFL++ BATCHES 1 TO 3")
+    print("EXECUTING AFL++ BATCHES 1 TO 3")
     print("=" * 70)
     
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     
     query = """
@@ -133,6 +131,7 @@ def run_afl_batches(limit=None):
     print(f"Total C programs for AFL++ batches: {len(pids)}")
     
     total_crashes = 0
+    total_hangs = 0
     crashed_pids = set()
     hang_pids = set()
     # Check if AFL batches already ran and produced crash artifacts

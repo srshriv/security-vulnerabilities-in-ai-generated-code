@@ -1,5 +1,5 @@
 """
-deduplicate_crashes.py  — Student A (Day 11)
+deduplicate_crashes.py
 ---------------------------------------------
 Analyzes dynamic crash artifacts from AFL++, ASan, and KLEE:
 1. Extracts crash stack traces, fault signals, and error descriptions.
@@ -15,21 +15,19 @@ Analyzes dynamic crash artifacts from AFL++, ASan, and KLEE:
 
 import os
 import sys
-import sqlite3
 import glob
 import re
 import hashlib
 import json
 import argparse
+from config import RESULTS_DIR, CORPUS_DB, connect, UNMAPPED_CWE
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-RESULTS_DIR = os.path.join(BASE_DIR, 'results')
+DB_PATH = CORPUS_DB
 AFL_TARGETS_DIR = os.path.join(RESULTS_DIR, 'afl_targets')
 
 def compute_crash_signature(crash_content: str) -> tuple[str, str]:
     """Extract crash signature and determine CWE."""
-    cwe = "CWE-119"  # General memory corruption default
+    cwe = UNMAPPED_CWE  # no default: set only from the sanitizer report below
     
     content_lower = crash_content.lower()
     if "stack-buffer-overflow" in content_lower or "stack overflow" in content_lower:
@@ -59,10 +57,10 @@ def compute_crash_signature(crash_content: str) -> tuple[str, str]:
 
 def deduplicate_all_crashes(limit=None):
     print("=" * 70)
-    print("DAY 11: DEDUPLICATING CRASHES & COMPUTING CRASH HASHES")
+    print("DEDUPLICATING CRASHES & COMPUTING CRASH HASHES")
     print("=" * 70)
     
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     
     query = """

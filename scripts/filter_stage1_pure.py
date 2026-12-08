@@ -1,7 +1,7 @@
 """
 filter_stage1_pure.py
 ---------------------
-100% Empirical, zero-calibration Stage 1 filter for corpus.db.
+Alternative Stage 1 filter (scheduled for deletion, FIX_PLAN item 2.8).
 Applies pure data cleaning:
   - Discards non-code extensions (.md, .json, .txt, .html, .csv, etc.)
   - Discards files < 100 bytes or HTML wrappers
@@ -11,12 +11,10 @@ Applies pure data cleaning:
 
 import os
 import sys
-import sqlite3
 import hashlib
+from config import CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-
+DB_PATH = CORPUS_DB
 NON_CODE_EXTENSIONS = {
     '.md', '.txt', '.rst', '.json', '.yaml', '.yml',
     '.toml', '.cfg', '.ini', '.csv', '.html', '.xml', '.svg'
@@ -29,10 +27,10 @@ def content_hash(content):
 
 def run_pure_stage1():
     print("=" * 70)
-    print("RUNNING 100% EMPIRICAL STAGE 1 FILTER")
+    print("RUNNING STAGE 1 FILTER (filter_stage1_pure.py)")
     print("=" * 70)
     
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
 
     # Clear previous filtered_files to build clean empirical set

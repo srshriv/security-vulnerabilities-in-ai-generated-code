@@ -11,7 +11,6 @@ Directly populates and deduplicates findings into `static_results` in `corpus.db
 
 import os
 import sys
-import sqlite3
 import subprocess
 import json
 import csv
@@ -19,10 +18,10 @@ import re
 import shutil
 import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from config import SCRIPTS_DIR, CORPUS_DB, connect, UNMAPPED_CWE
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH = os.path.join(BASE_DIR, 'corpus.db')
-CORRECTIONS_FILE = os.path.join(BASE_DIR, 'scripts', 'bandit_cwe_corrections.json')
+DB_PATH = CORPUS_DB
+CORRECTIONS_FILE = os.path.join(SCRIPTS_DIR, 'bandit_cwe_corrections.json')
 
 # Load bandit corrections
 BANDIT_MAP = {}
@@ -73,7 +72,7 @@ def analyze_c_file(item):
                     rule_id = row.get('Name', 'flaw') or 'flaw'
                     cwe_raw = row.get('CWEs', '') or ''
                     m = re.search(r'CWE-(\d+)', cwe_raw)
-                    cwe = f"CWE-{m.group(1)}" if m else "CWE-119"
+                    cwe = f"CWE-{m.group(1)}" if m else UNMAPPED_CWE
                     
                     lvl = row.get('Level', '2')
                     sev = "HIGH" if lvl in ['4', '5'] else ("MEDIUM" if lvl in ['2', '3'] else "LOW")
@@ -115,7 +114,7 @@ def analyze_py_file(item):
                         if isinstance(issue_cwe, dict) and issue_cwe.get('id'):
                             cwe = f"CWE-{issue_cwe['id']}"
                     if cwe == 'UNCATEGORIZED':
-                        cwe = 'CWE-78'
+                        cwe = UNMAPPED_CWE
                     findings.append((pid, "Bandit", f"{pid}.py", line_no, test_id, cwe, sev))
             except Exception:
                 pass
@@ -154,7 +153,7 @@ def analyze_js_file(item):
                     for msg in f_entry.get('messages', []):
                         rule_id = msg.get('ruleId', 'unknown') or 'unknown'
                         line_no = int(msg.get('line', 1))
-                        cwe = ESLINT_CWE_MAP.get(rule_id, 'CWE-95' if 'eval' in rule_id else 'CWE-94')
+                        cwe = ESLINT_CWE_MAP.get(rule_id, UNMAPPED_CWE)
                         findings.append((pid, "eslint", f"{pid}.js", line_no, rule_id, cwe, "HIGH" if msg.get('severity') == 2 else "MEDIUM"))
             except Exception:
                 pass
@@ -173,7 +172,7 @@ def main():
     print("FULL CORPUS STATIC ANALYSIS SCAN (5,042 FILES)")
     print("=" * 70)
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     
     cur.execute("""
@@ -232,7 +231,7 @@ def main():
     print(f"\nScan complete! Total raw findings collected: {len(all_findings)}")
     print("Ingesting findings into static_results table...")
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     cur.execute("DELETE FROM static_results")
 

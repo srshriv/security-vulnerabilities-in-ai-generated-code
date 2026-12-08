@@ -13,10 +13,11 @@ Usage:
     python3 scripts/run_overconfidence_proxy_REAL.py --calls 1000
     python3 scripts/run_overconfidence_proxy_REAL.py --calls 5600
 """
-import os, sys, json, time, argparse, sqlite3, requests
+import os, sys, json, time, argparse, requests
 from dotenv import load_dotenv
+from config import REPO_ROOT, CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+BASE_DIR = REPO_ROOT
 load_dotenv(os.path.join(BASE_DIR, '.env'))
 try:
     sys.stdout.reconfigure(line_buffering=True)
@@ -32,8 +33,7 @@ from synthetic_generate import (
     call_deepseek_coder,
 )
 
-DB = os.path.join(BASE_DIR, 'corpus.db')
-
+DB = CORPUS_DB
 session = requests.Session()
 OPENROUTER_EXHAUSTED = False
 
@@ -154,7 +154,7 @@ def parse_response(text):
 
 def run(target_calls):
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    conn = sqlite3.connect(DB, timeout=60)
+    conn = connect(timeout=60)
     cur = conn.cursor()
     cur.execute("PRAGMA busy_timeout = 60000")
 

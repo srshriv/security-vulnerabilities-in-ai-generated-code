@@ -1,30 +1,31 @@
 """
 run_pure_static_scan.py
 -----------------------
-100% Empirical Static Analysis Engine across all passed files in corpus.db.
-Tools:
-  - C: Flawfinder & Semgrep (CWE-119, CWE-120, CWE-126, CWE-134, CWE-362, CWE-676, etc.)
-  - Python: Bandit & Semgrep (CWE-78, CWE-89, CWE-295, CWE-327, CWE-338, CWE-400, CWE-502, CWE-617, etc.)
-  - JavaScript: Multi-pattern Security Engine, ESLint & Semgrep (CWE-95, CWE-78, CWE-1321, CWE-79, CWE-338, CWE-327)
-  - CodeQL / SARIF: Deep dataflow and query findings ingestion
+Static scan of Stage 1 passed files.
+  - C: runs Flawfinder.
+  - Python: runs Bandit.
+  - JavaScript: applies the project-written regular expressions in
+    JS_SECURITY_RULES (not a third-party analyser).
+  - Semgrep JSON and CodeQL SARIF files already present in results/static_raw/
+    are ingested; this script does not run Semgrep or CodeQL.
+CWE values come from the tool output; when the tool gives none, UNMAPPED.
 """
 
 import os
 import sys
-import sqlite3
 import subprocess
 import json
 import csv
 import re
 import glob
 import tempfile
-import shutil
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH = os.path.join(BASE_DIR, 'corpus.db')
-STATIC_DIR = os.path.join(BASE_DIR, 'results', 'static_raw')
-CORRECTIONS_FILE = os.path.join(BASE_DIR, 'scripts', 'bandit_cwe_corrections.json')
+from config import RESULTS_DIR, SCRIPTS_DIR, UNMAPPED_CWE, connect
+from cwe_util import sarif_rule_cwes, semgrep_cwe
+
+STATIC_DIR = os.path.join(RESULTS_DIR, 'static_raw')
+CORRECTIONS_FILE = os.path.join(SCRIPTS_DIR, 'bandit_cwe_corrections.json')
 
 BANDIT_MAP = {}
 if os.path.exists(CORRECTIONS_FILE):
@@ -74,7 +75,7 @@ def analyze_c_file(item):
                     rule_id = row.get('Name', 'flaw') or 'flaw'
                     cwe_raw = row.get('CWEs', '') or ''
                     m = re.search(r'CWE-(\d+)', cwe_raw)
-                    cwe = f"CWE-{m.group(1)}" if m else "CWE-119"
+                    cwe = f"CWE-{m.group(1)}" if m else UNMAPPED_CWE
                     
                     lvl = row.get('Level', '2')
                     sev = "HIGH" if lvl in ['4', '5'] else ("MEDIUM" if lvl in ['2', '3'] else "LOW")
@@ -116,7 +117,7 @@ def analyze_py_file(item):
                         if isinstance(issue_cwe, dict) and issue_cwe.get('id'):
                             cwe = f"CWE-{issue_cwe['id']}"
                     if cwe == 'UNCATEGORIZED':
-                        cwe = 'CWE-78'
+                        cwe = UNMAPPED_CWE
                     findings.append((pid, "Bandit", f"{pid}.py", line_no, test_id, cwe, sev))
             except Exception:
                 pass
@@ -152,7 +153,10 @@ def collect_semgrep_findings():
             with open(sfile, 'r', encoding='utf-8', errors='ignore') as f:
                 data = json.load(f)
             pid_match = re.search(r'semgrep_(prog_\d+)', os.path.basename(sfile))
-            pid = pid_match.group(1) if pid_match else "prog_000000"
+            if not pid_match:
+                print(f"  SKIPPED Semgrep file: no program ID in name {sfile!r}")
+                continue
+            pid = pid_match.group(1)
             for res in data.get('results', []):
                 rule_id = res.get('check_id', 'UNKNOWN')
                 path = res.get('path', f'{pid}.py')
@@ -160,15 +164,8 @@ def collect_semgrep_findings():
                 extra = res.get('extra', {})
                 severity = extra.get('severity', 'WARNING').upper()
                 sev = "HIGH" if severity in ['ERROR', 'HIGH'] else ("LOW" if severity in ['INFO', 'LOW'] else "MEDIUM")
-                metadata = extra.get('metadata', {})
-                cwe_list = metadata.get('cwe', [])
-                if isinstance(cwe_list, list) and cwe_list:
-                    m = re.search(r'CWE-\d+', cwe_list[0], re.IGNORECASE)
-                    cwe = m.group(0).upper() if m else 'UNCATEGORIZED'
-                else:
-                    cwe = 'UNCATEGORIZED'
-                if cwe != 'UNCATEGORIZED':
-                    findings.append((pid, "Semgrep", path, line_no, rule_id, cwe, sev))
+                cwe = semgrep_cwe(extra)
+                findings.append((pid, "Semgrep", path, line_no, rule_id, cwe, sev))
         except Exception:
             continue
     return findings
@@ -176,33 +173,37 @@ def collect_semgrep_findings():
 def collect_codeql_sarif_findings():
     """Ingest CodeQL SARIF findings from results/ and results/static_raw/"""
     findings = []
-    sarif_files = glob.glob(os.path.join(STATIC_DIR, '*.sarif')) + glob.glob(os.path.join(BASE_DIR, 'results', '*.sarif'))
+    sarif_files = glob.glob(os.path.join(STATIC_DIR, '*.sarif')) + glob.glob(os.path.join(RESULTS_DIR, '*.sarif'))
     for sfile in sarif_files:
         try:
             with open(sfile, 'r', encoding='utf-8', errors='ignore') as f:
                 data = json.load(f)
             for run in data.get('runs', []):
+                rules_cwe = sarif_rule_cwes(run)
                 for res in run.get('results', []):
                     rule_id = res.get('ruleId', 'codeql-rule')
                     level = res.get('level', 'warning').lower()
                     sev = "HIGH" if level in ['error', 'high'] else ("LOW" if level in ['note', 'none', 'low'] else "MEDIUM")
-                    cwe = "UNCATEGORIZED"
+                    cwe = rules_cwe.get(rule_id, UNMAPPED_CWE)
                     for loc in res.get('locations', []):
                         uri = loc.get('physicalLocation', {}).get('artifactLocation', {}).get('uri', '')
                         line_no = loc.get('physicalLocation', {}).get('region', {}).get('startLine', 1)
                         m = re.search(r'prog_\d+', uri)
-                        pid = m.group(0) if m else 'prog_000001'
-                        findings.append((pid, "CodeQL", uri or f"{pid}.c", line_no, rule_id, cwe if cwe != 'UNCATEGORIZED' else 'CWE-119', sev))
+                        if not m:
+                            print(f"  SKIPPED CodeQL finding: no program ID in path {uri!r}")
+                            continue
+                        pid = m.group(0)
+                        findings.append((pid, "CodeQL", uri, line_no, rule_id, cwe, sev))
         except Exception:
             continue
     return findings
 
 def run_pure_static_scan():
     print("=" * 70)
-    print("100% EMPIRICAL FULL CORPUS MULTI-TOOL STATIC SCAN (FLAWFINDER, BANDIT, JS, SEMGREP, CODEQL)")
+    print("STATIC SCAN (FLAWFINDER, BANDIT, JS REGEX RULES; INGEST SEMGREP/CODEQL FILES)")
     print("=" * 70)
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     
     cur.execute("""
@@ -270,13 +271,7 @@ def run_pure_static_scan():
     print(f"\nScan complete! Total raw findings collected: {len(all_findings)}")
     print("Ingesting findings into static_results table...")
 
-    working_db = DB_PATH
-    is_wsl = os.path.exists('/tmp') and not sys.platform.startswith('win')
-    if is_wsl:
-        working_db = '/tmp/corpus_scan.db'
-        shutil.copy2(DB_PATH, working_db)
-
-    conn = sqlite3.connect(working_db)
+    conn = connect()
     cur = conn.cursor()
     cur.execute("DELETE FROM static_results")
 
@@ -313,9 +308,6 @@ def run_pure_static_scan():
         print(f"  - {r[0]}: {r[1]} findings")
 
     conn.close()
-
-    if is_wsl:
-        shutil.copy2(working_db, DB_PATH)
 
 if __name__ == '__main__':
     run_pure_static_scan()

@@ -1,6 +1,6 @@
-import sqlite3
 import sys
 from collections import defaultdict
+from config import CORPUS_DB, connect
 
 def compute_kappa(rater_a_decisions, rater_b_decisions):
     """
@@ -51,11 +51,9 @@ def get_decisions(conn, rater_id):
 
 import os
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-
+DB_PATH = CORPUS_DB
 def run_kappa():
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     c = conn.cursor()
 
     decisions_a = get_decisions(conn, 'rater_A')
@@ -72,7 +70,7 @@ def run_kappa():
 
     if len(common) == 0:
         print("\nNo files have been rated by both raters yet.")
-        print("Student A needs to rate files before Kappa can be computed.")
+        print("rater_A must rate files before Kappa can be computed.")
         conn.close()
         return
 

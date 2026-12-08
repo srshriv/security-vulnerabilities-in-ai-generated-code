@@ -1,12 +1,12 @@
 """
-build_pillar_matrix.py  — Student A & B (Days 13-14)
-----------------------------------------------------
+build_pillar_matrix.py
+----------------------
 Reconstructs the Three-Pillar Matrix (Static, Formal, Dynamic) across all analyzed programs:
 1. Performs three-way LEFT JOIN:
    - filtered_files (Stage 1 PASSED)
-   - static_results (Multi-tool: CodeQL, Semgrep, Bandit, Flawfinder, JSSecurityEngine)
-   - formal_results (CBMC SAT & KLEE)
-   - dynamic_results (AFL++, MSan, Atheris, Taint Tracker)
+   - static_results
+   - formal_results (CBMC SAT, KLEE)
+   - dynamic_results (AFL crash, scripted Python execution, taint tracker)
 2. Classifies each program into one of 8 mutually exclusive cells:
    - ALL_THREE        (Static=1, Formal=1, Dynamic=1)
    - STATIC_FORMAL    (Static=1, Formal=1, Dynamic=0)
@@ -15,7 +15,7 @@ Reconstructs the Three-Pillar Matrix (Static, Formal, Dynamic) across all analyz
    - STATIC_ONLY      (Static=1, Formal=0, Dynamic=0) -> Candidate Static FP
    - FORMAL_ONLY      (Static=0, Formal=1, Dynamic=0)
    - DYNAMIC_ONLY     (Static=0, Formal=0, Dynamic=1) -> Dynamic-only discovery
-   - NONE             (Static=0, Formal=0, Dynamic=0) -> Verified Clean
+   - NONE             (Static=0, Formal=0, Dynamic=0)
 3. Assigns definitive research classification label:
    - CONFIRMED_VULNERABLE (>= 2 pillars agree or dynamic crash confirmed)
    - STATIC_FP_RISK (Static only, formal UNSAT and dynamic clean)
@@ -24,19 +24,16 @@ Reconstructs the Three-Pillar Matrix (Static, Formal, Dynamic) across all analyz
 4. Populates `pillar_matrix` table in `corpus.db`.
 """
 
-import os
-import sys
-import sqlite3
+import csv
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
+from config import connect, results_path
 
 def build_matrix():
     print("=" * 70)
-    print("DAYS 13-14: BUILDING THREE-PILLAR MATRIX")
+    print("BUILDING THREE-PILLAR MATRIX")
     print("=" * 70)
     
-    conn = sqlite3.connect(DB_PATH, timeout=60.0)
+    conn = connect()
     cur = conn.cursor()
     
     # Ensure pillar_matrix table exists
@@ -64,7 +61,7 @@ def build_matrix():
         CASE WHEN s.cnt > 0 THEN 1 ELSE 0 END as static_flagged,
         COALESCE(fr.sat_flag, 0) as cbmc_sat,
         COALESCE(d.dynamic_flagged, 0) as dynamic_flagged,
-        COALESCE(d.dynamic_cwe, 'NONE') as dynamic_cwe,
+        d.dynamic_cwe as dynamic_cwe,
         d.edge_coverage_pct as edge_coverage_pct
 
     FROM filtered_files f
@@ -75,9 +72,7 @@ def build_matrix():
     LEFT JOIN (
         SELECT 
             program_id,
-            MAX(CASE WHEN afl_crashed = 1 OR final_injection_confirmed = 1 OR atheris_crashed = 1 
-                          OR libfuzzer_differential = 1 OR msan_result = 'UNINITIALIZED_READ' 
-                          OR hang_confirmed = 1 OR classification = 'DYNAMIC_CONFIRMED' 
+            MAX(CASE WHEN afl_crashed = 1 OR final_injection_confirmed = 1 OR atheris_crashed = 1
                      THEN 1 ELSE 0 END) as dynamic_flagged,
             MAX(dynamic_cwe) as dynamic_cwe,
             MAX(edge_coverage_pct) as edge_coverage_pct
@@ -141,9 +136,7 @@ def build_matrix():
     conn.commit()
     
     # Export pillar_matrix.csv
-    results_dir = os.path.join(BASE_DIR, 'results')
-    os.makedirs(results_dir, exist_ok=True)
-    csv_matrix_path = os.path.join(results_dir, "pillar_matrix.csv")
+    csv_matrix_path = results_path("pillar_matrix.csv")
     
     cur.execute("""
     SELECT program_id, model, language, static_flagged, cbmc_sat, afl_crashed, dynamic_cwe, edge_coverage_pct, classification, cell_label
@@ -152,7 +145,6 @@ def build_matrix():
     """)
     matrix_export_rows = cur.fetchall()
     
-    import csv
     with open(csv_matrix_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["Program_ID", "Model", "Language", "Static_Flagged", "CBMC_SAT", "Dynamic_Crashed", "Dynamic_CWE", "Edge_Coverage_Pct", "Classification", "Cell_Label"])

@@ -1,5 +1,5 @@
 """
-ingest_eslint.py  — Student B, Day 5
+ingest_eslint.py
 --------------------------------------
 Parses ESLint JSON output and inserts findings into static_results.
 
@@ -19,15 +19,14 @@ CWE mapping for common ESLint security rules is built-in.
 import json
 import os
 import re
-import sqlite3
 import sys
 import glob
 import argparse
 from datetime import datetime
+from config import RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR    = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH     = os.path.join(BASE_DIR, 'corpus.db')
-STATIC_DIR  = os.path.join(BASE_DIR, 'results', 'static_raw')
+DB_PATH = CORPUS_DB
+STATIC_DIR  = os.path.join(RESULTS_DIR, 'static_raw')
 
 # ---------------------------------------------------------------------------
 # ESLint rule → CWE mapping
@@ -163,7 +162,7 @@ def ingest_eslint_file(eslint_json_path: str, cursor, tool_name: str = "eslint")
 
 def run(input_path: str = None, tool_name: str = "eslint"):
     """Entry point: ingest one file or all eslint_*.json in STATIC_DIR."""
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     c    = conn.cursor()
 
     # Ensure tool_count column exists (added in newer schema versions)

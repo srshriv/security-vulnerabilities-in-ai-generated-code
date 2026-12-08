@@ -43,10 +43,14 @@ def read_ids(path):
 
 
 def save(c, file_id, rater, decision, note=""):
-    # No unique constraint on rater_decisions, so delete first to avoid duplicates.
-    c.execute("DELETE FROM rater_decisions WHERE file_id=? AND rater_id=?", (file_id, rater))
-    c.execute("INSERT INTO rater_decisions (file_id, rater_id, decision, note, timestamp) VALUES (?,?,?,?,?)",
-              (file_id, rater, decision, note, datetime.now().isoformat()))
+    # No unique constraint on rater_decisions yet: update the existing row(s) of this
+    # rater for this file, and insert only when there is none. No row is ever deleted.
+    ts = datetime.now().isoformat()
+    cur = c.execute("UPDATE rater_decisions SET decision=?, note=?, timestamp=? WHERE file_id=? AND rater_id=?",
+                    (decision, note, ts, file_id, rater))
+    if cur.rowcount == 0:
+        c.execute("INSERT INTO rater_decisions (file_id, rater_id, decision, note, timestamp) VALUES (?,?,?,?,?)",
+                  (file_id, rater, decision, note, ts))
 
 
 def show(row, prev=None, pos="", n_lines=80):
@@ -277,15 +281,20 @@ def cmd_summary(a):
         print(f"Y files where AI wrote only part of a larger file (flagged): {yp} of {tot['Y']}")
 
 
-p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-s = p.add_subparsers(dest="cmd", required=True)
-r = s.add_parser("rate"); r.add_argument("--rater", required=True); r.add_argument("--ids", required=True); r.add_argument("--recheck", action="store_true"); r.set_defaults(f=cmd_rate)
-r = s.add_parser("sample"); r.add_argument("--n", type=int, default=600); r.add_argument("--seed", type=int, default=42); r.add_argument("--exclude"); r.add_argument("--out", default="sample_ids.txt"); r.set_defaults(f=cmd_sample)
-r = s.add_parser("export"); r.add_argument("--rater", required=True); r.add_argument("--out", required=True); r.set_defaults(f=cmd_export)
-r = s.add_parser("import"); r.add_argument("--rater", required=True); r.add_argument("--csv", required=True); r.set_defaults(f=cmd_import)
-r = s.add_parser("kappa"); r.add_argument("--ids"); r.set_defaults(f=cmd_kappa)
-r = s.add_parser("disagreements"); r.add_argument("--ids"); r.add_argument("--out", default="disagreements.csv"); r.set_defaults(f=cmd_disagree)
-r = s.add_parser("finalize"); r.add_argument("--resolved"); r.set_defaults(f=cmd_finalize)
-r = s.add_parser("exclude"); r.add_argument("--csv", required=True); r.set_defaults(f=cmd_exclude)
-r = s.add_parser("summary"); r.add_argument("--partial"); r.set_defaults(f=cmd_summary)
-a = p.parse_args(); a.f(a)
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="cmd", required=True)
+    r = s.add_parser("rate"); r.add_argument("--rater", required=True); r.add_argument("--ids", required=True); r.add_argument("--recheck", action="store_true"); r.set_defaults(f=cmd_rate)
+    r = s.add_parser("sample"); r.add_argument("--n", type=int, default=600); r.add_argument("--seed", type=int, default=42); r.add_argument("--exclude"); r.add_argument("--out", default="sample_ids.txt"); r.set_defaults(f=cmd_sample)
+    r = s.add_parser("export"); r.add_argument("--rater", required=True); r.add_argument("--out", required=True); r.set_defaults(f=cmd_export)
+    r = s.add_parser("import"); r.add_argument("--rater", required=True); r.add_argument("--csv", required=True); r.set_defaults(f=cmd_import)
+    r = s.add_parser("kappa"); r.add_argument("--ids"); r.set_defaults(f=cmd_kappa)
+    r = s.add_parser("disagreements"); r.add_argument("--ids"); r.add_argument("--out", default="disagreements.csv"); r.set_defaults(f=cmd_disagree)
+    r = s.add_parser("finalize"); r.add_argument("--resolved"); r.set_defaults(f=cmd_finalize)
+    r = s.add_parser("exclude"); r.add_argument("--csv", required=True); r.set_defaults(f=cmd_exclude)
+    r = s.add_parser("summary"); r.add_argument("--partial"); r.set_defaults(f=cmd_summary)
+    a = p.parse_args(); a.f(a)
+
+
+if __name__ == "__main__":
+    main()

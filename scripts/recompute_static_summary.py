@@ -13,25 +13,20 @@ numbers meaningful for the paper:
      vulnerabilities" figure (excluding the assert noise and LOW severity)
      is reported separately from the raw total.
 
-Run it from the folder that contains corpus.db (the real one with data).
+The database path comes from config.py (CORPUS_DB).
 It writes results/static_summary_corrected.json and prints a readable report.
 """
-import sqlite3, json, os, sys
+import json, os, sys
+from config import connect, results_path
 
-DB = 'corpus.db'
-OUT = os.path.join('results', 'static_summary_corrected.json')
+OUT = results_path('static_summary_corrected.json')
 
 # CWEs we treat as low-value "noise" rules that inflate counts.
 # CWE-617 = asserts (Bandit B101). Add others here if you decide to.
 NOISE_CWES = {'CWE-617'}
 
 def main():
-    if not os.path.exists(DB):
-        print(f"ERROR: {DB} not found in this folder.")
-        print("Run this from the folder that has the real corpus.db (the one with static_results filled in).")
-        sys.exit(1)
-
-    c = sqlite3.connect(DB)
+    c = connect()
     total = c.execute("SELECT COUNT(*) FROM static_results").fetchone()[0]
     if total == 0:
         print("static_results is empty in this database. Use the one that has the real scan results.")
@@ -112,7 +107,6 @@ def main():
                 "report asserts separately as a code-quality observation."
     }
 
-    os.makedirs('results', exist_ok=True)
     json.dump(result, open(OUT, 'w'), indent=2)
 
     # readable report

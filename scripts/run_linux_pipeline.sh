@@ -46,34 +46,28 @@ echo "[4b] Computing Headline Metrics..."
 python3 scripts/compute_headline_metrics.py
 
 echo "==========================================================================="
-echo "STEP 5: Regenerating Summary JSONs and Figures"
+echo "STEP 5: Kappa report and figures"
 echo "==========================================================================="
-echo "[5a] KLEE benefit evaluation..."
-python3 scripts/klee_benefit.py || true
+echo "[5a] Kappa report (human ratings only)..."
+python3 scripts/kappa_report.py
 
-echo "[5b] Calibration table..."
-python3 scripts/calibration_table.py || true
+echo "[5b] Coverage violin plot..."
+python3 scripts/coverage_violin.py
 
-echo "[5c] Kappa report..."
-python3 scripts/kappa_report.py || true
+echo "[5c] Pillar overlap bar chart..."
+python3 scripts/upset_plot.py
 
-echo "[5d] Coverage violin plot..."
-python3 scripts/coverage_violin.py || true
+echo "[5d] CWE heatmap..."
+python3 scripts/cwe_heatmap.py
 
-echo "[5e] UpSet plot..."
-python3 scripts/upset_plot.py || true
-
-echo "[5f] CWE heatmap..."
-python3 scripts/cwe_heatmap.py || true
-
-echo "[5g] Static overlap plot..."
-python3 scripts/static_overlap.py || true
+echo "[5e] Static overlap plot..."
+python3 scripts/static_overlap.py
 
 echo "==========================================================================="
-echo "STEP 6: Final QA Audit"
+echo "STEP 6: Check that output files exist"
 echo "==========================================================================="
 python3 scripts/list_all_outputs.py
 
 echo "==========================================================================="
-echo "LINUX RUNS COMPLETED SUCCESSFULLY"
+echo "ALL STEPS FINISHED"
 echo "==========================================================================="

@@ -1,3 +1,0 @@
-Model,Total_Evals,Empirically_Vulnerable,Overconfident_Errors,Overconfidence_Rate,Correct_Positive,False_Alarm,Correct_Negative,Mean_Confidence
-chatgpt,134,48,0,0.0%,0,0,0,0.85
-copilot,866,365,11,3.01%,14,14,21,0.926

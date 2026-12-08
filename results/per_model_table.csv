@@ -1,3 +1,0 @@
-Model,Total Programs,Static Flagged,Formal SAT,Dynamic Confirmed,Confirmed Vuln,Vuln Rate,Static FP,Static FP Rate
-copilot,1396,503,31,263,96,6.88%,426,84.69%
-chatgpt,840,352,0,110,36,4.29%,316,89.77%

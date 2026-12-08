@@ -1,5 +1,5 @@
 """
-coverage_violin.py  — Student A & B (Days 13-14)
+coverage_violin.py
 ------------------------------------------------
 Generates edge coverage violin plot / distribution figure:
 1. Extracts edge coverage percentages grouped by language (C, Python, JavaScript).
@@ -9,23 +9,21 @@ Generates edge coverage violin plot / distribution figure:
 
 import os
 import sys
-import sqlite3
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import numpy as np
+from config import RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-RESULTS_DIR = os.path.join(BASE_DIR, 'results')
+DB_PATH = CORPUS_DB
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
 def generate_coverage_violin():
     print("=" * 70)
-    print("DAYS 13-14: GENERATING EDGE COVERAGE VIOLIN PLOT")
+    print("GENERATING EDGE COVERAGE VIOLIN PLOT")
     print("=" * 70)
     
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     
     cur.execute("""

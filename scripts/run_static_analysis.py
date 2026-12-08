@@ -1,10 +1,9 @@
-import sqlite3
 import subprocess
 import os
 import shutil
+from config import RESULTS_DIR, connect
 
-DB_PATH = '../corpus.db'
-OUT_DIR = '../results/static_raw'
+OUT_DIR = os.path.join(RESULTS_DIR, 'static_raw')
 os.makedirs(OUT_DIR, exist_ok=True)
 
 TOOL_AVAILABLE = {
@@ -15,7 +14,7 @@ TOOL_AVAILABLE = {
 print("Tool availability:", TOOL_AVAILABLE)
 
 def run_analysis():
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cursor = conn.cursor()
     cursor.execute("""SELECT f.program_id, r.file_content, r.language
                        FROM raw_files r

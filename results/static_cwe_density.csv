@@ -1,5 +1,0 @@
-model,language,total_programs,total_findings,findings_per_program
-copilot,JavaScript,530,1987,3.749
-chatgpt,Python,840,1935,2.304
-copilot,Python,532,706,1.327
-copilot,C,334,124,0.371

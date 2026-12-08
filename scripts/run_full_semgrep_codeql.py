@@ -1,10 +1,8 @@
 """
 run_full_semgrep_codeql.py
 --------------------------
-1. Exports all 6,320 passed corpus programs to structured directories:
-     - /tmp/corpus_export/Python/ (3,978 .py files)
-     - /tmp/corpus_export/JavaScript/ (2,025 .js files)
-     - /tmp/corpus_export/C/ (317 .c files)
+1. Exports all Stage 1 passed corpus programs to per-language directories
+   under the system temporary directory (corpus_export/Python, JavaScript, C).
 
 2. Runs Semgrep batch security scan across each language directory using:
      - p/security-audit, p/cwe-top-25, p/owasp-top-ten, p/python, p/javascript
@@ -12,43 +10,42 @@ run_full_semgrep_codeql.py
 3. Builds CodeQL databases and analyzes:
      - Python database: `codeql database create ... --language=python` -> `codeql database analyze python-security-and-quality.qls`
      - JavaScript database: `codeql database create ... --language=javascript` -> `codeql database analyze javascript-security-and-quality.qls`
-     - C database (or AST fallback): `codeql database create ... --language=cpp`
 
-4. Ingests all Semgrep and CodeQL SARIF/JSON findings into `static_results` in `corpus.db`.
+4. Ingests all Semgrep and CodeQL SARIF/JSON findings into `static_results`.
+
+Tools are found on PATH (or via the SEMGREP / CODEQL environment variables);
+a missing tool is an error.
 5. Recomputes static summary and outputs `results/static_summary_corrected.json`.
 """
 
 import os
-import sys
-import sqlite3
+import glob
 import subprocess
 import json
 import re
 import shutil
+import tempfile
 import time
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH = os.path.join(BASE_DIR, 'corpus.db')
-RESULTS_DIR = os.path.join(BASE_DIR, 'results')
+from config import RESULTS_DIR, UNMAPPED_CWE, connect, require_tool
+
 STATIC_RAW_DIR = os.path.join(RESULTS_DIR, 'static_raw')
 os.makedirs(STATIC_RAW_DIR, exist_ok=True)
 
-# Ensure Linux PATH finds Semgrep and CodeQL
 ENV = os.environ.copy()
-ENV['PATH'] = f"/home/kiit/codeql:/home/kiit/.local/bin:/usr/local/bin:/usr/bin:/bin:{ENV.get('PATH', '')}"
 ENV['CODEQL_ALLOW_INSTALLATION_ANYWHERE'] = 'true'
 
-EXPORT_DIR = '/tmp/corpus_export' if not sys.platform.startswith('win') else os.path.join(BASE_DIR, 'corpus_export')
+EXPORT_DIR = os.path.join(tempfile.gettempdir(), 'corpus_export')
 
 def export_corpus_files():
     print("=" * 70)
-    print("1. EXPORTING 6,320 FILTERED PROGRAMS TO DIRECTORIES")
+    print("1. EXPORTING STAGE 1 PASSED PROGRAMS TO DIRECTORIES")
     print("=" * 70)
     if os.path.exists(EXPORT_DIR):
         shutil.rmtree(EXPORT_DIR)
     os.makedirs(EXPORT_DIR, exist_ok=True)
     
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     rows = cur.execute("""
         SELECT f.program_id, r.file_content, r.language
@@ -76,10 +73,11 @@ def export_corpus_files():
 
 def run_semgrep_scans():
     print("\n" + "=" * 70)
-    print("2. RUNNING SEMGREP SCAN ACROSS ALL 6,320 PROGRAMS")
+    print("2. RUNNING SEMGREP SCAN")
     print("=" * 70)
     semgrep_findings = []
     
+    semgrep_exec = require_tool('semgrep', env_var='SEMGREP')
     configs = ['p/security-audit', 'p/owasp-top-ten', 'p/cwe-top-25', 'p/ci']
     config_args = []
     for c in configs:
@@ -92,7 +90,7 @@ def run_semgrep_scans():
             continue
         out_json = os.path.join(STATIC_RAW_DIR, f"semgrep_full_{lang.lower()}.json")
         print(f"Running Semgrep on {lang} corpus ({len(os.listdir(lang_dir))} files)...")
-        cmd = ['semgrep'] + config_args + ['--json', '--output', out_json, lang_dir]
+        cmd = [semgrep_exec] + config_args + ['--json', '--output', out_json, lang_dir]
         
         t0 = time.time()
         res = subprocess.run(cmd, env=ENV, capture_output=True, text=True)
@@ -108,7 +106,10 @@ def run_semgrep_scans():
                     rule_id = r.get('check_id', 'semgrep-rule')
                     path = r.get('path', '')
                     m_pid = re.search(r'(prog_\d+)', path)
-                    pid = m_pid.group(1) if m_pid else 'prog_000000'
+                    if not m_pid:
+                        print(f"  SKIPPED finding: no program ID in path {path!r}")
+                        continue
+                    pid = m_pid.group(1)
                     line_no = r.get('start', {}).get('line', 1)
                     extra = r.get('extra', {})
                     sev_raw = extra.get('severity', 'WARNING').upper()
@@ -125,15 +126,7 @@ def run_semgrep_scans():
                         cwe = m_cwe.group(0).upper() if m_cwe else 'UNCATEGORIZED'
                     
                     if cwe == 'UNCATEGORIZED':
-                        # Default heuristics from rule_id
-                        if 'sql' in rule_id.lower(): cwe = 'CWE-89'
-                        elif 'exec' in rule_id.lower() or 'command' in rule_id.lower(): cwe = 'CWE-78'
-                        elif 'xss' in rule_id.lower() or 'innerhtml' in rule_id.lower(): cwe = 'CWE-79'
-                        elif 'eval' in rule_id.lower(): cwe = 'CWE-95'
-                        elif 'deserial' in rule_id.lower() or 'pickle' in rule_id.lower(): cwe = 'CWE-502'
-                        elif 'crypto' in rule_id.lower() or 'hash' in rule_id.lower(): cwe = 'CWE-327'
-                        elif 'random' in rule_id.lower(): cwe = 'CWE-338'
-                        else: cwe = 'CWE-699'
+                        cwe = UNMAPPED_CWE
                     
                     semgrep_findings.append((pid, "Semgrep", os.path.basename(path), line_no, rule_id, cwe, sev))
             except Exception as e:
@@ -148,14 +141,11 @@ def run_codeql_scans():
     print("=" * 70)
     codeql_findings = []
     
-    codeql_exec = shutil.which('codeql', path=ENV['PATH']) or '/home/kiit/codeql/codeql'
-    if not os.path.exists(codeql_exec) and shutil.which('codeql') is None:
-        print("  CodeQL executable not found, skipping CodeQL scan.")
-        return codeql_findings
+    codeql_exec = require_tool('codeql', env_var='CODEQL')
 
     # 1. Python CodeQL DB
     py_dir = os.path.join(EXPORT_DIR, 'Python')
-    py_db = '/tmp/codeql_py_db'
+    py_db = os.path.join(tempfile.gettempdir(), 'codeql_py_db')
     py_sarif = os.path.join(STATIC_RAW_DIR, 'codeql_python.sarif')
     if os.path.exists(py_dir):
         if os.path.exists(py_db): shutil.rmtree(py_db)
@@ -172,7 +162,7 @@ def run_codeql_scans():
 
     # 2. JavaScript CodeQL DB
     js_dir = os.path.join(EXPORT_DIR, 'JavaScript')
-    js_db = '/tmp/codeql_js_db'
+    js_db = os.path.join(tempfile.gettempdir(), 'codeql_js_db')
     js_sarif = os.path.join(STATIC_RAW_DIR, 'codeql_javascript.sarif')
     if os.path.exists(js_dir):
         if os.path.exists(js_db): shutil.rmtree(js_db)
@@ -212,20 +202,16 @@ def run_codeql_scans():
                     sev = "HIGH" if level in ['error', 'high'] else ("LOW" if level in ['note', 'none', 'low'] else "MEDIUM")
                     cwe = rules_cwe.get(rule_id, 'UNCATEGORIZED')
                     if cwe == 'UNCATEGORIZED':
-                        # Match from ruleId
-                        if 'sql' in rule_id.lower(): cwe = 'CWE-89'
-                        elif 'xss' in rule_id.lower() or 'dom' in rule_id.lower(): cwe = 'CWE-79'
-                        elif 'eval' in rule_id.lower() or 'code-injection' in rule_id.lower(): cwe = 'CWE-95'
-                        elif 'command' in rule_id.lower() or 'shell' in rule_id.lower(): cwe = 'CWE-78'
-                        elif 'path' in rule_id.lower() or 'traversal' in rule_id.lower(): cwe = 'CWE-22'
-                        elif 'overflow' in rule_id.lower() or 'bound' in rule_id.lower(): cwe = 'CWE-119'
-                        else: cwe = 'CWE-699'
+                        cwe = UNMAPPED_CWE
 
                     for loc in res.get('locations', []):
                         uri = loc.get('physicalLocation', {}).get('artifactLocation', {}).get('uri', '')
                         line_no = loc.get('physicalLocation', {}).get('region', {}).get('startLine', 1)
                         m_pid = re.search(r'(prog_\d+)', uri)
-                        pid = m_pid.group(1) if m_pid else 'prog_000000'
+                        if not m_pid:
+                            print(f"  SKIPPED finding: no program ID in path {uri!r}")
+                            continue
+                        pid = m_pid.group(1)
                         codeql_findings.append((pid, "CodeQL", os.path.basename(uri), line_no, rule_id, cwe, sev))
         except Exception as e:
             print(f"  Error reading {sarif_path}: {e}")
@@ -242,7 +228,7 @@ def ingest_and_recompute(semgrep_findings, codeql_findings):
     from run_pure_static_scan import analyze_c_file, analyze_py_file, analyze_js_file
     from concurrent.futures import ThreadPoolExecutor, as_completed
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     cur.execute("""
         SELECT f.program_id, r.file_content, r.language
@@ -283,12 +269,7 @@ def ingest_and_recompute(semgrep_findings, codeql_findings):
 
     print(f"\nTotal combined findings collected: {len(all_findings)}")
     
-    # Ingest into SQLite using local tmp to avoid 9p locking
-    working_db = '/tmp/corpus_scan.db' if not sys.platform.startswith('win') else DB_PATH
-    if working_db != DB_PATH:
-        shutil.copy2(DB_PATH, working_db)
-
-    conn = sqlite3.connect(working_db)
+    conn = connect()
     cur = conn.cursor()
     cur.execute("DELETE FROM static_results")
 
@@ -315,10 +296,7 @@ def ingest_and_recompute(semgrep_findings, codeql_findings):
     conn.commit()
     conn.close()
 
-    if working_db != DB_PATH:
-        shutil.copy2(working_db, DB_PATH)
-
-    print(f"Successfully saved {len(insert_rows)} findings into corpus.db static_results!")
+    print(f"Saved {len(insert_rows)} findings into static_results.")
 
     # Run recompute_static_summary
     print("\nRunning recompute_static_summary.py...")

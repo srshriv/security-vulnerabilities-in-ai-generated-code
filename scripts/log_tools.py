@@ -1,7 +1,10 @@
+import os
 import subprocess
 import datetime
 
-OUTPUT_FILE = "../tools_versions.txt"
+from config import REPO_ROOT
+
+OUTPUT_FILE = os.path.join(REPO_ROOT, "tools_versions.txt")
 
 tools = [
     ["python3", "--version"],

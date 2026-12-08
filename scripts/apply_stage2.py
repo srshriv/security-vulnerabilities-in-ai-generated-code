@@ -1,5 +1,5 @@
 """
-apply_stage2.py  — Day 4 Student B
+apply_stage2.py
 ------------------------------------
 Reads all RATER_DECIDED rows from rater_decisions and propagates the
 aggregate decision into filtered_files.stage2.
@@ -18,13 +18,11 @@ Then verify:
   python scripts/stratification_check.py
 """
 
-import sqlite3
 import os
 from datetime import datetime
+from config import CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-
+DB_PATH = CORPUS_DB
 RATERS = ('rater_A', 'rater_B')
 
 
@@ -63,7 +61,7 @@ def majority_decision(decisions: list) -> str:
 
 
 def run():
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     c    = conn.cursor()
 
     # Ensure stage2 column exists (schema may have been applied before this column was defined)

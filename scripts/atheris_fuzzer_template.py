@@ -1,5 +1,5 @@
 """
-atheris_fuzzer_template.py  — Student A & B (Day 10)
+atheris_fuzzer_template.py
 ---------------------------------------------------
 Generates Atheris (coverage-guided Python fuzzer) harnesses for Python programs.
 Target: results/atheris_targets/<program_id>/fuzzer.py
@@ -7,12 +7,11 @@ Target: results/atheris_targets/<program_id>/fuzzer.py
 
 import os
 import sys
-import sqlite3
 import argparse
+from config import RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-TARGETS_DIR = os.path.join(BASE_DIR, 'results', 'atheris_targets')
+DB_PATH = CORPUS_DB
+TARGETS_DIR = os.path.join(RESULTS_DIR, 'atheris_targets')
 os.makedirs(TARGETS_DIR, exist_ok=True)
 
 ATHERIS_TEMPLATE = """\
@@ -59,7 +58,7 @@ def generate_atheris_fuzzer(program_id: str, model: str, source_code: str):
     return out_file
 
 def run(limit: int = None):
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cursor = conn.cursor()
     
     query = """

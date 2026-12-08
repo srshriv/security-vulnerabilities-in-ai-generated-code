@@ -21,15 +21,12 @@ Bugs fixed vs original verify_comment_location.py:
          can see the true pass rate.
 """
 
-import sqlite3
 import re
 import os
 from collections import defaultdict
+from config import CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-
-
+DB_PATH = CORPUS_DB
 # ── Comment-detection logic (unchanged from original) ────────────────────── #
 
 def keyword_in_python_comment(content, keyword):
@@ -94,7 +91,7 @@ def would_be_confirmed(language, content, keyword):
 # ── Main dry-run ─────────────────────────────────────────────────────────── #
 
 def run_dryrun():
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     c    = conn.cursor()
 
     # Process ALL rows — not just IS NULL — because the collector writes 0

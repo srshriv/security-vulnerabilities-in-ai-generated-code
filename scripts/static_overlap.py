@@ -1,5 +1,5 @@
 """
-static_overlap.py  — Student B (Days 13-14)
+static_overlap.py
 -------------------------------------------
 Analyzes multi-engine static analysis tool overlap and generates Figure 4:
 1. Cross-tabulates findings across CodeQL, Bandit, Flawfinder, Semgrep, and JSSecurityEngine.
@@ -11,24 +11,22 @@ Analyzes multi-engine static analysis tool overlap and generates Figure 4:
 
 import os
 import sys
-import sqlite3
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import seaborn as sns
 import pandas as pd
+from config import RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-RESULTS_DIR = os.path.join(BASE_DIR, 'results')
+DB_PATH = CORPUS_DB
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
 def generate_static_tool_overlap_figure():
     print("=" * 70)
-    print("DAYS 13-14: GENERATING FIGURE 4 (STATIC TOOL OVERLAP)")
+    print("GENERATING FIGURE 4 (STATIC TOOL OVERLAP)")
     print("=" * 70)
     
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     
     # Query tool finding counts

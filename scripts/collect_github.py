@@ -3,13 +3,12 @@ import sys
 import time
 import sqlite3
 import requests
+from config import CORPUS_DB, connect
 
 # -------------------------------------------------------------------
 # Configuration & Absolute Path Setup
 # -------------------------------------------------------------------
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH = os.path.join(BASE_DIR, 'corpus.db')
-
+DB_PATH = CORPUS_DB
 # Target collection metrics totaling 10,000 files
 TARGET_COUNTS = {
     
@@ -70,7 +69,7 @@ def collect_github_data():
         'User-Agent': 'Security-Vulnerability-Research-Harvester'
     }
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     init_db(conn)
 
     counts = get_existing_counts(conn)

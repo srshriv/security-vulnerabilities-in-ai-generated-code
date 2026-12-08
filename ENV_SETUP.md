@@ -35,7 +35,7 @@ pip install bandit semgrep flawfinder
 | clang | 18.1.3 | ✅ Linux | `apt install clang` |
 | gcc | 13.3.0 | ✅ Linux | `apt install gcc` |
 | ESLint | 6.4.0 | ✅ | `npm install -g eslint eslint-plugin-security` |
-| CodeQL | 2.26.1 | ✅ Linux | `/home/kiit/codeql/codeql` |
+| CodeQL | 2.26.1 | ✅ Linux | CodeQL CLI bundle; put `codeql` on PATH or set `CODEQL` |
 | cbmc | 5.95.1 | ✅ Linux | `apt install cbmc` |
 | afl-clang-fast | 17.0.6 | ✅ Linux | `apt install afl++` |
 | bandit | — | ⚠️ Missing | `pip install bandit` |
@@ -45,7 +45,7 @@ pip install bandit semgrep flawfinder
 
 ---
 
-## 3. CBMC Usage (Student A — Day 5)
+## 3. CBMC Usage
 
 ```bash
 # Calibration run (unwind 10, timeout 30s)
@@ -71,7 +71,7 @@ gcc -fsanitize=address,undefined -g -O0 \
 
 ---
 
-## 4. AFL++ Usage (Student B — Day 5)
+## 4. AFL++ Usage
 
 ```bash
 # Pick 5 C programs from calibration_set
@@ -93,15 +93,15 @@ afl-tmin -i corpus_out/crashes/id:000000 -o minimised -- ./fuzz_target @@
 
 ---
 
-## 5. CodeQL Usage (Student B — Day 5)
+## 5. CodeQL Usage
 
 ```bash
 # Create CodeQL database for a C program
-/home/kiit/codeql/codeql database create results/codeql_db/ \
+codeql database create results/codeql_db/ \
     --language=cpp --command="gcc -c target.c" --overwrite
 
 # Run security queries
-/home/kiit/codeql/codeql database analyze results/codeql_db/ \
+codeql database analyze results/codeql_db/ \
     --format=sarif-latest \
     --output=results/static_raw/codeql_prog_000001.sarif \
     codeql/cpp-queries:CplusPlus/Security/...
@@ -112,7 +112,7 @@ python scripts/ingest_sarif.py --input results/static_raw/codeql_prog_000001.sar
 
 ---
 
-## 6. Bandit Usage (Student B — Day 5)
+## 6. Bandit Usage
 
 ```bash
 # Run Bandit on Python file

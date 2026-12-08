@@ -1,5 +1,5 @@
 """
-generate_asan_harness.py  — Student A, Day 5
+generate_asan_harness.py
 ---------------------------------------------
 Reads CBMC SAT counterexample records from formal_results, then generates a
 minimal C harness (main() function) that:
@@ -28,15 +28,14 @@ Output
 import argparse
 import json
 import os
-import sqlite3
 import sys
 import re
+from config import SCRIPTS_DIR, RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR    = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH     = os.path.join(BASE_DIR, 'corpus.db')
-HARNESS_DIR = os.path.join(BASE_DIR, 'results', 'asan_harnesses')
-CWE_PROP    = os.path.join(BASE_DIR, 'scripts', 'cwe_to_property.json')
-ASAN_MAP    = os.path.join(BASE_DIR, 'scripts', 'asan_to_cwe.json')
+DB_PATH = CORPUS_DB
+HARNESS_DIR = os.path.join(RESULTS_DIR, 'asan_harnesses')
+CWE_PROP    = os.path.join(SCRIPTS_DIR, 'cwe_to_property.json')
+ASAN_MAP    = os.path.join(SCRIPTS_DIR, 'asan_to_cwe.json')
 
 # ---------------------------------------------------------------------------
 # Jinja2 template for the harness (inline — no external file needed)
@@ -183,7 +182,7 @@ def generate_harness(program_id: str, cbmc_result: str, violated_property: str,
 def run(limit: int = None, dry_run: bool = False):
     render_fn = load_jinja2_or_fallback()
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     c    = conn.cursor()
 
     query = """

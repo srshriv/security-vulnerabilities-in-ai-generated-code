@@ -21,11 +21,12 @@ import re
 import argparse
 import requests
 from dotenv import load_dotenv
+from config import REPO_ROOT, CORPUS_DB, connect
 
 load_dotenv()
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-DB_PATH = os.path.join(BASE_DIR, 'corpus.db')
+BASE_DIR = REPO_ROOT
+DB_PATH = CORPUS_DB
 PROMPTS_FILE = os.path.join(BASE_DIR, 'securityeval_extended.json')
 
 MODELS = ['gpt-4o', 'claude-sonnet', 'gemini', 'gemini-flash', 'gemini-2.5-pro', 'deepseek-coder']
@@ -247,7 +248,7 @@ def run_synthetic_generation(limit=None, selected_models=None):
             print("Error: No API keys found in .env. Please configure at least one API key.")
             sys.exit(1)
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     conn.execute('PRAGMA journal_mode=WAL')
     cursor = conn.cursor()
 
@@ -271,7 +272,7 @@ def run_synthetic_generation(limit=None, selected_models=None):
             return None, f"[{model}] Unknown model dispatcher"
 
         # Check existing
-        check_conn = sqlite3.connect(DB_PATH)
+        check_conn = connect()
         existing = check_conn.execute(
             "SELECT id FROM raw_files WHERE repo_name='SYNTHETIC' AND file_path=?",
             (file_name,)

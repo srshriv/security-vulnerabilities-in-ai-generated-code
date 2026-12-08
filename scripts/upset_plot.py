@@ -1,15 +1,14 @@
 import os
-import sqlite3
 import pandas as pd
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 import seaborn as sns
 
+from config import connect, results_path
+
 def generate_overlap_plot():
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    db_path = os.path.join(base_dir, 'corpus.db')
-    conn = sqlite3.connect(db_path)
+    conn = connect()
     
     # Read the exact cell labels generated in the Three-Pillar matrix
     df = pd.read_sql_query("SELECT cell_label, COUNT(*) as count FROM pillar_matrix GROUP BY cell_label", conn)
@@ -43,7 +42,7 @@ def generate_overlap_plot():
     plt.tight_layout()
     
     # Save to the exact filename required
-    output_path = os.path.join(base_dir, 'results', 'pillar_agreement_upset.png')
+    output_path = results_path('pillar_agreement_upset.png')
     plt.savefig(output_path, dpi=300)
     plt.close()
     print(f"Figure 1 successfully saved to {output_path}")

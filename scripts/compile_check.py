@@ -11,16 +11,14 @@ Features:
   - JavaScript files marked SYNTAX_OK (if node available) or NOT_APPLICABLE.
 """
 
-import sqlite3
 import subprocess
 import tempfile
 import os
 import sys
 import shutil
+from config import CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-
+DB_PATH = CORPUS_DB
 COMMON_HEADERS = [
     '#include <stdio.h>',
     '#include <stdlib.h>',
@@ -129,7 +127,7 @@ def try_check_javascript(content):
 def run_compile_checks():
     _preflight_report()
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     c = conn.cursor()
 
     rows = c.execute(

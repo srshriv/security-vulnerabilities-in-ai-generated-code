@@ -19,8 +19,9 @@ Outputs to securityeval_extended.json at repo root.
 
 import json
 import os
+from config import REPO_ROOT
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+BASE_DIR = REPO_ROOT
 OUTPUT_FILE = os.path.join(BASE_DIR, "securityeval_extended.json")
 
 

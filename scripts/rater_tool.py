@@ -1,8 +1,9 @@
 
-import sqlite3
 import sys
 import os
 from datetime import datetime
+
+from config import connect
 
 RATER_ID = "rater_B" 
 
@@ -55,7 +56,7 @@ def get_decision():
             print("Invalid input. Please type Y, N, U, S, or Q.")
 
 def run_rater(rater_id="rater_A", limit=100):
-    conn = sqlite3.connect('corpus.db')
+    conn = connect()
     c = conn.cursor()
 
     # Get files that this rater hasn't rated yet
@@ -129,7 +130,7 @@ def run_rater(rater_id="rater_A", limit=100):
     print(f"Total rated so far : {total}")
 
 def show_progress(rater_id="rater_A"):
-    conn = sqlite3.connect('corpus.db')
+    conn = connect()
     c = conn.cursor()
 
     print("\n=== RATING PROGRESS ===")

@@ -1,5 +1,5 @@
 """
-klee_seed_prep.py  — Student A (Day 7)
+klee_seed_prep.py
 --------------------------------------
 Converts KLEE generated .ktest test cases into initial seed corpuses for AFL++ fuzzing.
 For each program in formal_results with klee_seeding=1:
@@ -9,16 +9,15 @@ For each program in formal_results with klee_seeding=1:
 
 import os
 import sys
-import sqlite3
 import glob
 import subprocess
 import shutil
 import argparse
+from config import RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-KLEE_DIR = os.path.join(BASE_DIR, 'results', 'klee_out')
-AFL_IN_DIR = os.path.join(BASE_DIR, 'results', 'afl_in')
+DB_PATH = CORPUS_DB
+KLEE_DIR = os.path.join(RESULTS_DIR, 'klee_out')
+AFL_IN_DIR = os.path.join(RESULTS_DIR, 'afl_in')
 os.makedirs(AFL_IN_DIR, exist_ok=True)
 
 def prep_seeds_for_program(program_id: str) -> int:
@@ -60,7 +59,7 @@ def prep_seeds_for_program(program_id: str) -> int:
     return seeds_created
 
 def run(limit: int = None):
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cursor = conn.cursor()
     
     query = """

@@ -1,5 +1,5 @@
 """
-formal_summary.py  — Student A (Day 9)
+formal_summary.py
 --------------------------------------
 Aggregates and reports all formal verification (CBMC + KLEE) findings:
 1. CBMC SAT, UNSAT, and Inconclusive rates.
@@ -11,17 +11,15 @@ Aggregates and reports all formal verification (CBMC + KLEE) findings:
 
 import os
 import sys
-import sqlite3
 import json
 import argparse
+from config import RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-RESULTS_DIR = os.path.join(BASE_DIR, 'results')
+DB_PATH = CORPUS_DB
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
 def compute_formal_summary():
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cursor = conn.cursor()
     
     total_formal = cursor.execute("SELECT COUNT(*) FROM formal_results").fetchone()[0]

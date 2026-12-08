@@ -18,12 +18,10 @@ Honesty guarantees:
 
 Requires: `pip install coverage` for Python; afl-showmap on PATH for C.
 """
-import os, sys, sqlite3, subprocess, tempfile, argparse, shutil, glob, re
+import os, sys, subprocess, tempfile, argparse, shutil, glob, re
+from config import RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-RESULTS_DIR = os.path.join(BASE_DIR, 'results')
-
+DB_PATH = CORPUS_DB
 def _try_import_coverage():
     try:
         import coverage  # noqa
@@ -127,7 +125,7 @@ def run(limit=None):
         print("Refusing to write fabricated coverage. Exiting.")
         sys.exit(1)
 
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn = connect(timeout=30)
     cur = conn.cursor()
     q = """
         SELECT f.program_id, f.language, r.file_content
@@ -182,7 +180,7 @@ def run(limit=None):
 
 
 def compute_edge_coverage(limit=None):
-    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn = connect(timeout=30)
     cur = conn.cursor()
     q = "SELECT program_id, edge_coverage_pct FROM dynamic_results WHERE edge_coverage_pct IS NOT NULL"
     if limit:

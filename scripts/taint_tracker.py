@@ -1,6 +1,6 @@
 """
-taint_tracker.py  — Student B (Day 12)
----------------------------------------
+taint_tracker.py
+----------------
 AST & Dataflow Taint Tracking for Python & JS programs:
 1. Identifies untrusted taint sources:
    - sys.argv, os.environ, request.args, input(), params, query
@@ -11,20 +11,20 @@ AST & Dataflow Taint Tracking for Python & JS programs:
    - Code Execution: eval, exec, compile (CWE-94/95)
    - Path Traversal: open, os.path.join with untrusted input (CWE-22)
    - Deserialization: pickle.loads, yaml.load (CWE-502)
-4. Determines confirmed injection vulnerabilities.
+4. Reports source-to-sink flows found by this static AST walk.
+
+Python files that do not parse are counted and reported; no regular-expression
+search stands in for them.
 """
 
 import os
 import sys
-import sqlite3
 import ast
-import re
 import json
 import argparse
+from config import CORPUS_DB, connect, UNMAPPED_CWE
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-
+DB_PATH = CORPUS_DB
 TAINT_SOURCES = {
     'input', 'sys.argv', 'request.args', 'request.form', 'request.json',
     'request.values', 'request.data', 'os.environ', 'environ', 'params',
@@ -85,10 +85,10 @@ class ASTTaintVisitor(ast.NodeVisitor):
 
 def analyze_taint(limit=None):
     print("=" * 70)
-    print("DAY 12: RUNNING AST & DATAFLOW TAINT TRACKER")
+    print("RUNNING AST & DATAFLOW TAINT TRACKER")
     print("=" * 70)
     
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     
     query = """
@@ -107,6 +107,7 @@ def analyze_taint(limit=None):
     
     taint_results = {}
     total_tainted = 0
+    parse_errors = 0
     cwe_breakdown = {}
 
     for pid, lang, content in rows:
@@ -114,14 +115,15 @@ def analyze_taint(limit=None):
         if lang == 'Python' and content:
             try:
                 tree = ast.parse(content)
-                visitor = ASTTaintVisitor()
-                visitor.visit(tree)
-                flows = visitor.flows
-            except Exception:
-                # Regex fallback for non-parsable snippets
-                for sink, cwe in TAINT_SINKS.items():
-                    if re.search(rf'\b{sink}\s*\(.*(input|argv|request|params)', content):
-                        flows.append({"sink": sink, "cwe": cwe, "line": 1, "argument": "regex_detected"})
+            except (SyntaxError, ValueError) as e:
+                parse_errors += 1
+                print(f"  {pid}: Python parse error, no taint analysis: {e.__class__.__name__}")
+                taint_results[pid] = {"taint_flows": None, "final_injection_confirmed": None,
+                                      "flows_count": None, "status": "PARSE_ERROR"}
+                continue
+            visitor = ASTTaintVisitor()
+            visitor.visit(tree)
+            flows = visitor.flows
         elif lang == 'JavaScript' and content:
             # Regex taint for JS
             for sink, cwe in [('eval', 'CWE-95'), ('exec', 'CWE-94'), ('innerHTML', 'CWE-79'), ('document.write', 'CWE-79')]:
@@ -132,18 +134,20 @@ def analyze_taint(limit=None):
         if is_confirmed:
             total_tainted += 1
             for f in flows:
-                cwe = f.get('cwe', 'CWE-699')
+                cwe = f.get('cwe') or UNMAPPED_CWE
                 cwe_breakdown[cwe] = cwe_breakdown.get(cwe, 0) + 1
                 
         taint_results[pid] = {
             "taint_flows": json.dumps(flows) if flows else None,
             "final_injection_confirmed": is_confirmed,
-            "flows_count": len(flows)
+            "flows_count": len(flows),
+            "status": "OK"
         }
 
     print("\n" + "=" * 70)
     print("TAINT TRACKING SUMMARY:")
     print(f"  Total Programs Evaluated:    {len(rows)}")
+    print(f"  Python Parse Errors:         {parse_errors}")
     print(f"  Confirmed Injection Flows:   {total_tainted} ({total_tainted/max(len(rows),1)*100:.1f}%)")
     print("  Taint CWE Breakdown:")
     for cwe, cnt in sorted(cwe_breakdown.items(), key=lambda x: x[1], reverse=True):

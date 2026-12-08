@@ -1,5 +1,5 @@
 """
-static_summary.py  — Student B (Day 8)
+static_summary.py
 --------------------------------------
 Aggregates all static analysis results:
 1. Applies False-Positive (FP) risk tags based on tool_count and rule specificity.
@@ -12,14 +12,12 @@ Aggregates all static analysis results:
 
 import os
 import sys
-import sqlite3
 import json
 import csv
 import argparse
+from config import RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-RESULTS_DIR = os.path.join(BASE_DIR, 'results')
+DB_PATH = CORPUS_DB
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
 def apply_fp_risk_tags(cursor):
@@ -43,7 +41,7 @@ def apply_fp_risk_tags(cursor):
     """)
 
 def compute_summary():
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cursor = conn.cursor()
     
     print("1. Tagging False-Positive risk levels in static_results...")
@@ -88,7 +86,7 @@ def compute_summary():
     # 5. Top CWEs
     top_cwes = dict(cursor.execute("""
         SELECT cwe, COUNT(*) FROM static_results
-        WHERE cwe != 'UNCATEGORIZED'
+        WHERE cwe IS NOT NULL AND cwe NOT IN ('UNCATEGORIZED', 'UNMAPPED')
         GROUP BY cwe ORDER BY COUNT(*) DESC LIMIT 10
     """).fetchall())
     

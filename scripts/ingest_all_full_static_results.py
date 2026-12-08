@@ -13,15 +13,14 @@ Populates `static_results` in `corpus.db` and runs `recompute_static_summary.py`
 
 import os
 import sys
-import sqlite3
 import json
 import re
 import glob
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from config import RESULTS_DIR, CORPUS_DB, connect, UNMAPPED_CWE
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH = os.path.join(BASE_DIR, 'corpus.db')
-STATIC_RAW_DIR = os.path.join(BASE_DIR, 'results', 'static_raw')
+DB_PATH = CORPUS_DB
+STATIC_RAW_DIR = os.path.join(RESULTS_DIR, 'static_raw')
 
 def parse_semgrep_files():
     print("\n--- Parsing Full Semgrep JSON Exports ---")
@@ -37,7 +36,10 @@ def parse_semgrep_files():
                 rule_id = r.get('check_id', 'semgrep-rule')
                 path = r.get('path', '')
                 m_pid = re.search(r'(prog_\d+)', path)
-                pid = m_pid.group(1) if m_pid else 'prog_000000'
+                if not m_pid:
+                    print(f"  SKIPPED finding: no program ID in path {path!r}")
+                    continue
+                pid = m_pid.group(1)
                 line_no = r.get('start', {}).get('line', 1)
                 extra = r.get('extra', {})
                 sev_raw = extra.get('severity', 'WARNING').upper()
@@ -54,15 +56,7 @@ def parse_semgrep_files():
                     cwe = m_cwe.group(0).upper() if m_cwe else 'UNCATEGORIZED'
                 
                 if cwe == 'UNCATEGORIZED':
-                    if 'sql' in rule_id.lower(): cwe = 'CWE-89'
-                    elif 'exec' in rule_id.lower() or 'command' in rule_id.lower(): cwe = 'CWE-78'
-                    elif 'xss' in rule_id.lower() or 'innerhtml' in rule_id.lower(): cwe = 'CWE-79'
-                    elif 'eval' in rule_id.lower(): cwe = 'CWE-95'
-                    elif 'deserial' in rule_id.lower() or 'pickle' in rule_id.lower(): cwe = 'CWE-502'
-                    elif 'crypto' in rule_id.lower() or 'hash' in rule_id.lower(): cwe = 'CWE-327'
-                    elif 'random' in rule_id.lower(): cwe = 'CWE-338'
-                    elif 'xml' in rule_id.lower() or 'xxe' in rule_id.lower(): cwe = 'CWE-611'
-                    else: cwe = 'CWE-699'
+                    cwe = UNMAPPED_CWE
                 
                 findings.append((pid, "Semgrep", os.path.basename(path), line_no, rule_id, cwe, sev))
         except Exception as e:
@@ -96,21 +90,16 @@ def parse_codeql_sarif_files():
                     sev = "HIGH" if level in ['error', 'high'] else ("LOW" if level in ['note', 'none', 'low'] else "MEDIUM")
                     cwe = rules_cwe.get(rule_id, 'UNCATEGORIZED')
                     if cwe == 'UNCATEGORIZED':
-                        if 'sql' in rule_id.lower(): cwe = 'CWE-89'
-                        elif 'xss' in rule_id.lower() or 'dom' in rule_id.lower(): cwe = 'CWE-79'
-                        elif 'eval' in rule_id.lower() or 'code-injection' in rule_id.lower(): cwe = 'CWE-95'
-                        elif 'command' in rule_id.lower() or 'shell' in rule_id.lower(): cwe = 'CWE-78'
-                        elif 'path' in rule_id.lower() or 'traversal' in rule_id.lower(): cwe = 'CWE-22'
-                        elif 'overflow' in rule_id.lower() or 'bound' in rule_id.lower(): cwe = 'CWE-119'
-                        elif 'random' in rule_id.lower(): cwe = 'CWE-338'
-                        elif 'crypto' in rule_id.lower(): cwe = 'CWE-327'
-                        else: cwe = 'CWE-699'
+                        cwe = UNMAPPED_CWE
 
                     for loc in res.get('locations', []):
                         uri = loc.get('physicalLocation', {}).get('artifactLocation', {}).get('uri', '')
                         line_no = loc.get('physicalLocation', {}).get('region', {}).get('startLine', 1)
                         m_pid = re.search(r'(prog_\d+)', uri)
-                        pid = m_pid.group(1) if m_pid else 'prog_000000'
+                        if not m_pid:
+                            print(f"  SKIPPED finding: no program ID in path {uri!r}")
+                            continue
+                        pid = m_pid.group(1)
                         findings.append((pid, "CodeQL", os.path.basename(uri), line_no, rule_id, cwe, sev))
                         file_findings += 1
             print(f"  {os.path.basename(sfile)}: {file_findings} findings")
@@ -131,7 +120,7 @@ def main():
     # 2. Bandit, Flawfinder, JS Security Engine
     from run_pure_static_scan import analyze_c_file, analyze_py_file, analyze_js_file
 
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     cur.execute("""
         SELECT f.program_id, r.file_content, r.language
@@ -170,7 +159,7 @@ def main():
     print(f"\nTotal raw multi-tool findings collected: {len(all_findings)}")
     
     # Ingest into SQLite database
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     cur.execute("DELETE FROM static_results")
 

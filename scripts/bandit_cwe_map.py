@@ -1,9 +1,11 @@
 import json
-import sqlite3
+import os
+
+from config import SCRIPTS_DIR, connect
 
 def run_bandit_audit():
     # Load the corrections file
-    with open('scripts/bandit_cwe_corrections.json') as f:
+    with open(os.path.join(SCRIPTS_DIR, 'bandit_cwe_corrections.json')) as f:
         corrections = json.load(f)
 
     print("=" * 70)
@@ -56,7 +58,7 @@ def run_bandit_audit():
         print("  None — all rules have CWE assignments")
 
     print("\n--- APPLYING TO DATABASE ---")
-    conn = sqlite3.connect('corpus.db')
+    conn = connect()
     c = conn.cursor()
 
     existing = c.execute(
@@ -64,7 +66,7 @@ def run_bandit_audit():
     ).fetchone()[0]
 
     if existing == 0:
-        print("  No Bandit results in database yet (Day 6+ task)")
+        print("  No Bandit results in database yet")
         print("  This script will re-apply corrections when Bandit runs")
     else:
         updated = 0

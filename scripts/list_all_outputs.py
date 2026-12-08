@@ -7,13 +7,11 @@ from Phases 1 through 5 exists, is non-empty, and meets data integrity standards
 
 import os
 import sys
-
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-RESULTS_DIR = os.path.join(BASE_DIR, 'results')
+from config import RESULTS_DIR
 
 EXPECTED_OUTPUTS = [
     # Summary JSONs
-    ('headline_metrics.json', 'All 12 Empirical Headline Numbers'),
+    ('headline_metrics.json', 'Headline metrics'),
     ('static_summary_corrected.json', 'Multi-Tool Static Noise-Isolated Summary'),
     ('formal_summary.json', 'CBMC & KLEE Formal Verification Metrics'),
     ('dynamic_summary.json', 'Dynamic Fuzzing & Injection Summary'),
@@ -72,7 +70,7 @@ def run_qa():
     print("\n" + "=" * 75)
     print(f"QA SUMMARY: {valid_count}/{len(EXPECTED_OUTPUTS)} Artifacts Validated.")
     if all_passed:
-        print("ALL PIPELINE ARTIFACTS, FIGURES, AND DATA TABLES ARE 100% COMPLETE & LOCKED!")
+        print("All listed output files exist and are non-empty.")
     else:
         print(f"WARNING: {missing_count} Missing, {empty_count} Empty. Pipeline requires completion.")
     print("=" * 75)

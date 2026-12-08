@@ -1,5 +1,5 @@
 """
-integration_prep.py  — Student A & B (Day 11)
+integration_prep.py
 ---------------------------------------------
 Prepares the dynamic execution environment:
 1. Gathers stage1 'PASSED' programs in C and Python.
@@ -10,16 +10,14 @@ Prepares the dynamic execution environment:
 
 import os
 import sys
-import sqlite3
 import subprocess
 import shutil
 import glob
 import re
 import argparse
+from config import RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-RESULTS_DIR = os.path.join(BASE_DIR, 'results')
+DB_PATH = CORPUS_DB
 AFL_TARGETS_DIR = os.path.join(RESULTS_DIR, 'afl_targets')
 AFL_IN_DIR = os.path.join(RESULTS_DIR, 'afl_in')
 ATHERIS_DIR = os.path.join(RESULTS_DIR, 'atheris_targets')
@@ -29,7 +27,7 @@ os.makedirs(AFL_IN_DIR, exist_ok=True)
 os.makedirs(ATHERIS_DIR, exist_ok=True)
 
 def prep_c_harnesses(limit=None):
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     
     query = """
@@ -100,7 +98,7 @@ int main(int argc, char **argv) {{
     return prepared
 
 def prep_python_targets(limit=None):
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cur = conn.cursor()
     
     query = """
@@ -153,12 +151,12 @@ if __name__ == "__main__":
     return prepared
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Day 11 Integration Preparation")
+    parser = argparse.ArgumentParser(description="Dynamic integration preparation")
     parser.add_argument("--limit", type=int, default=None, help="Limit number of programs to prep")
     args = parser.parse_args()
     
     print("=" * 70)
-    print("DAY 11: DYNAMIC INTEGRATION PREPARATION")
+    print("DYNAMIC INTEGRATION PREPARATION")
     print("=" * 70)
     prep_c_harnesses(args.limit)
     prep_python_targets(args.limit)

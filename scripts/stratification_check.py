@@ -1,14 +1,12 @@
-import sqlite3
 import os
+from config import CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-
+DB_PATH = CORPUS_DB
 MIN_PER_MODEL = 100
 MIN_PER_CWE   = 50
 
 def run_stratification_check():
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     c = conn.cursor()
 
     print("=" * 70)
@@ -67,7 +65,7 @@ def run_stratification_check():
 
     if not cwe_counts:
         print("  No synthetic programs in filtered_files yet.")
-        print("  This will be populated when Student A runs synthetic_generate.py")
+        print("  This is populated by synthetic_generate.py")
     else:
         current_cwe = None
         for cwe, model, cnt in cwe_counts:
@@ -106,7 +104,7 @@ def run_stratification_check():
     ]
     if underfilled_models:
         print(f"\n  UNDERFILLED MODELS: {', '.join(set(underfilled_models))}")
-        print(f"  Action: Student A needs to top up with synthetic programs for these models")
+        print("  Action: top up with synthetic programs for these models")
     else:
         if model_counts or py_counts:
             print(f"\n  All models have sufficient programs.")

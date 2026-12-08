@@ -28,4 +28,5 @@ results/atheris_targets/
 results/libfuzzer_targets/
 results/afl_targets/
 results/afl_out/
-*.txt
+results/afl_in/
+results/asan_harnesses/

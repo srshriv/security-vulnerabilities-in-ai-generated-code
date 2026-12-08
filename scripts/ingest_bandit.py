@@ -1,5 +1,5 @@
 """
-ingest_bandit.py  — Day 5 Student B (fixed)
+ingest_bandit.py
 ---------------------------------------------
 Parses Bandit JSON output and inserts findings into static_results.
 
@@ -20,15 +20,14 @@ Usage:
 
 import json
 import os
-import sqlite3
 import glob
 import argparse
 import re
+from config import SCRIPTS_DIR, RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR         = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH          = os.path.join(BASE_DIR, 'corpus.db')
-STATIC_DIR       = os.path.join(BASE_DIR, 'results', 'static_raw')
-CORRECTIONS_FILE = os.path.join(BASE_DIR, 'scripts', 'bandit_cwe_corrections.json')
+DB_PATH = CORPUS_DB
+STATIC_DIR       = os.path.join(RESULTS_DIR, 'static_raw')
+CORRECTIONS_FILE = os.path.join(SCRIPTS_DIR, 'bandit_cwe_corrections.json')
 
 # ---------------------------------------------------------------------------
 # Load CWE corrections
@@ -144,7 +143,7 @@ def ingest_bandit_file(json_path: str, cursor, corrections: dict) -> tuple[int, 
 
 
 def run(input_path: str = None, batch: bool = False):
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     c    = conn.cursor()
     ensure_tool_count_column(c)
     corrections = load_corrections()
@@ -160,7 +159,7 @@ def run(input_path: str = None, batch: bool = False):
         paths = [input_path]
     else:
         # Default test file
-        default = os.path.join(BASE_DIR, "results", "test_bandit.json")
+        default = os.path.join(RESULTS_DIR, "test_bandit.json")
         paths   = [default]
 
     total_ins = total_skp = total_corr = 0

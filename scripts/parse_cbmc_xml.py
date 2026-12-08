@@ -1,5 +1,5 @@
 """
-parse_cbmc_xml.py  — Student A, Day 5 (fixed)
+parse_cbmc_xml.py
 -----------------------------------------------
 Parses CBMC XML output files and inserts results into formal_results.
 
@@ -18,16 +18,15 @@ Usage:
   python scripts/parse_cbmc_xml.py --xml-dir results/cbmc_out
 """
 
-import sqlite3
 import os
 import glob
 import json
 import argparse
 import xml.etree.ElementTree as ET
+from config import RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-XML_DIR  = os.path.join(BASE_DIR, 'results', 'cbmc_out')
+DB_PATH = CORPUS_DB
+XML_DIR  = os.path.join(RESULTS_DIR, 'cbmc_out')
 
 
 def extract_counterexample_vars(root) -> str | None:
@@ -114,7 +113,7 @@ def resolve_program_id(cursor, stem: str) -> str | None:
 
 
 def run(xml_dir: str = XML_DIR):
-    conn   = sqlite3.connect(DB_PATH)
+    conn   = connect()
     cursor = conn.cursor()
 
     # Ensure counterexample_json column exists (should already in schema)

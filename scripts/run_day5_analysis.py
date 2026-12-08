@@ -1,14 +1,13 @@
 """
-run_day5_analysis.py  — Day 5 Unified Static & Formal Analysis Pipeline
+run_day5_analysis.py
 -----------------------------------------------------------------------
-Executes Student A (Formal / CBMC) and Student B (Static Tools: Bandit,
-Flawfinder, ESLint, Semgrep) analysis on stage1 'PASSED' files, then
+Runs formal (CBMC) and static (Bandit, Flawfinder, ESLint, Semgrep)
+analysis on stage1 'PASSED' files, then
 ingests all findings into `static_results` and `formal_results` in `corpus.db`.
 """
 
 import os
 import sys
-import sqlite3
 import subprocess
 import shutil
 import json
@@ -17,13 +16,14 @@ import glob
 import re
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from config import REPO_ROOT, SCRIPTS_DIR, RESULTS_DIR, CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH = os.path.join(BASE_DIR, 'corpus.db')
-STATIC_DIR = os.path.join(BASE_DIR, 'results', 'static_raw')
-CBMC_DIR = os.path.join(BASE_DIR, 'results', 'cbmc_out')
-HARNESS_DIR = os.path.join(BASE_DIR, 'results', 'asan_harnesses')
-CORRECTIONS_FILE = os.path.join(BASE_DIR, 'scripts', 'bandit_cwe_corrections.json')
+BASE_DIR = REPO_ROOT
+DB_PATH = CORPUS_DB
+STATIC_DIR = os.path.join(RESULTS_DIR, 'static_raw')
+CBMC_DIR = os.path.join(RESULTS_DIR, 'cbmc_out')
+HARNESS_DIR = os.path.join(RESULTS_DIR, 'asan_harnesses')
+CORRECTIONS_FILE = os.path.join(SCRIPTS_DIR, 'bandit_cwe_corrections.json')
 
 os.makedirs(STATIC_DIR, exist_ok=True)
 os.makedirs(CBMC_DIR, exist_ok=True)
@@ -45,7 +45,7 @@ def run_cmd(cmd_list, timeout=45):
         return 1, "", str(e)
 
 # ---------------------------------------------------------------------------
-# Student B: Static Analysis Runners
+# Static Analysis Runners
 # ---------------------------------------------------------------------------
 
 def scan_bandit(pid: str, src_path: str) -> str:
@@ -91,7 +91,7 @@ def scan_semgrep(pid: str, src_path: str) -> str:
     return None
 
 # ---------------------------------------------------------------------------
-# Student A: Formal Verification (CBMC) Runner
+# Formal Verification (CBMC) Runner
 # ---------------------------------------------------------------------------
 
 def scan_cbmc(pid: str, src_path: str, unwind: int = 10) -> str:
@@ -147,7 +147,7 @@ def ingest_all_static():
         print(f"Error ingesting Flawfinder: {e}")
 
 def ingest_flawfinder_csvs():
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     c = conn.cursor()
     csv_files = glob.glob(os.path.join(STATIC_DIR, 'flawfinder_*.csv'))
     
@@ -197,7 +197,7 @@ def ingest_flawfinder_csvs():
     print(f"Flawfinder: {inserted} findings inserted.")
 
 def ingest_semgrep_custom():
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     c = conn.cursor()
     semgrep_files = glob.glob(os.path.join(STATIC_DIR, 'semgrep_*.json'))
     
@@ -258,7 +258,7 @@ def ingest_semgrep_custom():
 
 def ingest_formal_and_harnesses():
     """Parse CBMC XMLs and generate ASAN harnesses."""
-    print("\n--- Student A: Parsing CBMC XML & Generating ASAN Harnesses ---")
+    print("\n--- Parsing CBMC XML & Generating ASAN Harnesses ---")
     sys.path.insert(0, os.path.join(BASE_DIR, 'scripts'))
     try:
         import parse_cbmc_xml
@@ -304,7 +304,7 @@ def process_file(file_info):
     return pid, results
 
 def run_pipeline(limit=None, workers=6):
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     cursor = conn.cursor()
     
     if limit:
@@ -334,7 +334,7 @@ def run_pipeline(limit=None, workers=6):
     conn.close()
     
     print(f"============================================================")
-    print(f"Starting Day 5 Static & Formal Analysis Pipeline")
+    print("Starting static & formal analysis pipeline")
     print(f"Target files: {len(files)}")
     print(f"Workers: {workers}")
     print(f"============================================================")
@@ -353,10 +353,10 @@ def run_pipeline(limit=None, workers=6):
     ingest_formal_and_harnesses()
     
     # Summary of DB
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     c = conn.cursor()
     print("\n============================================================")
-    print("DAY 5 ANALYSIS SUMMARY IN CORPUS.DB")
+    print("ANALYSIS SUMMARY")
     print("============================================================")
     print("static_results count:", c.execute("SELECT count(*) FROM static_results").fetchone()[0])
     for row in c.execute("SELECT tool, count(*) FROM static_results GROUP BY tool").fetchall():

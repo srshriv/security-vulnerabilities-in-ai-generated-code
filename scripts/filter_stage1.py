@@ -14,15 +14,13 @@ Bugs fixed vs original:
          so the UNIQUE constraint is satisfied without polluting the PASSED ID space.
 """
 
-import sqlite3
 import hashlib
 import os
 import sys
 import re
+from config import CORPUS_DB, connect
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-
+DB_PATH = CORPUS_DB
 NON_CODE_EXTENSIONS = [
     '.md', '.txt', '.rst', '.json', '.yaml', '.yml',
     '.toml', '.cfg', '.ini', '.csv', '.html', '.xml'
@@ -51,7 +49,7 @@ def jaccard_similarity(set1, set2):
     return intersection / union if union > 0 else 0
 
 def run_stage1_filter():
-    conn = sqlite3.connect(DB_PATH)
+    conn = connect()
     c = conn.cursor()
 
     # Verify the target table exists — fail loudly rather than silently.

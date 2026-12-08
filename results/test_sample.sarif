@@ -1,1 +1,0 @@
-{"runs": [{"results": [{"ruleId": "cpp/stack-buffer-overflow", "locations": [{"physicalLocation": {"artifactLocation": {"uri": "temp_1.c"}, "region": {"startLine": 12}}}]}]}]}

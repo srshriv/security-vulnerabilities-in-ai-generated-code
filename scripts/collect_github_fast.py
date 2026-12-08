@@ -9,6 +9,7 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from dotenv import load_dotenv
+from config import SCRIPTS_DIR, CORPUS_DB, connect
 
 load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '.env'))
 
@@ -33,9 +34,7 @@ class _Tee:
         self._log.close()
 
 
-BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-DB_PATH  = os.path.join(BASE_DIR, 'corpus.db')
-
+DB_PATH = CORPUS_DB
 TARGET_COUNTS = {'C': 2500, 'Python': 4600, 'JavaScript': 4600}
 
 AI_KEYWORDS = [
@@ -132,7 +131,7 @@ def fetch_file_content(item, lang, keyword, headers):
 
 
 def collect():
-    log_path = os.path.join(BASE_DIR, 'scripts', 'collection_fast.log')
+    log_path = os.path.join(SCRIPTS_DIR, 'collection_fast.log')
     tee = _Tee(log_path)
     sys.stdout = tee
     sys.stderr = tee
@@ -149,7 +148,7 @@ def collect():
             'User-Agent': 'Security-Vulnerability-Research-Harvester'
         }
 
-        conn = sqlite3.connect(DB_PATH)
+        conn = connect()
         init_db(conn)
         counts = get_existing_counts(conn)
         print(f"Current counts: {counts}")
