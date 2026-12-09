@@ -35,6 +35,7 @@ from datetime import datetime, timezone
 import config
 import cwe_families
 import run_cbmc_batch
+import sandbox
 
 
 def read_manifest(directory):
@@ -87,6 +88,7 @@ def main(argv=None):
         print("ERROR: calibration set is inconsistent; nothing was run.\n  " + "\n  ".join(problems), file=sys.stderr)
         return 1
 
+    sandbox.reset_stats()
     tools = run_cbmc_batch.preflight()
     started = datetime.now(timezone.utc)
     run_id = a.run_id or started.strftime("%Y%m%dT%H%M%SZ")
@@ -136,6 +138,7 @@ def main(argv=None):
                "config": {"CBMC_UNWIND": config.CBMC_UNWIND, "CBMC_TIMEOUT_SECONDS": config.CBMC_TIMEOUT_SECONDS,
                           "command": run_cbmc_batch.cbmc_command()},
                "started_at": started.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat()}
+    summary["sandbox"] = budget = sandbox.report_budget("calibration")
     with open(os.path.join(out, "summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
     print(f"Formally flagged: {flags['whole_program']} of {len(rows)} files whole-program only, "
@@ -144,7 +147,7 @@ def main(argv=None):
     for variant, m in matched.items():
         print(f"  [{variant}] flagged files whose manifest CWE matches: exact {m['exact']}, family {m['family']}")
     print(f"Results: {out}")
-    return 1 if sandbox_errors else 0
+    return 0 if budget["ok"] else 1
 
 
 if __name__ == "__main__":

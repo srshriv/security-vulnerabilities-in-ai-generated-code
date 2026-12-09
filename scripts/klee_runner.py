@@ -27,7 +27,8 @@ Results (formal_results; per function also formal_function_results):
 KLEE output directories: config.klee_output_dir(run_id, program_id[, function]).
 cbmc_* columns are never touched; programs with cbmc_status NOT_RUN are skipped.
 
-Exits 2 when the sandbox is unavailable, 1 when the sandbox itself failed for a program.
+Exits 2 when the sandbox is unavailable; 1 when sandbox calls that failed after their retry
+exceed config.SANDBOX_ERROR_MAX_SHARE (each failure is stored with its program).
 """
 import argparse
 import json
@@ -226,6 +227,7 @@ def main(argv=None):
     ap.add_argument("--replace", action="store_true",
                     help="discard KLEE results and output of this formal run and run KLEE again")
     a = ap.parse_args(argv)
+    sandbox.reset_stats()
 
     started = datetime.now(timezone.utc)
     run_id, progs = load(a.db, a.limit)
@@ -255,10 +257,11 @@ def main(argv=None):
     for r in results:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     sandbox_errors = sum(r["sandbox_errors"] for r in results)
+    budget = sandbox.report_budget("klee")
     manifest = {"run_id": run_id, "step": "klee", "started_at": started.isoformat(),
                 "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit,
                 "programs": len(progs), "tools": tools, "status_counts": counts,
-                "sandbox_errors": sandbox_errors,
+                "sandbox_errors": sandbox_errors, "sandbox": budget,
                 "config": {"KLEE_MAX_TIME_SECONDS": config.KLEE_MAX_TIME_SECONDS,
                            "KLEE_SYM_ARGS": config.KLEE_SYM_ARGS,
                            "KLEE_SYM_STDIN_BYTES": config.KLEE_SYM_STDIN_BYTES,
@@ -270,9 +273,9 @@ def main(argv=None):
         json.dump(manifest, f, indent=2)
     print("KLEE status: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     if sandbox_errors:
-        print(f"ERROR: the sandbox failed {sandbox_errors} time(s); stored as TOOL_ERROR.", file=sys.stderr)
-        return 1
-    return 0
+        print(f"The sandbox failed {sandbox_errors} time(s) after a retry; stored as TOOL_ERROR / WORK_DIR_FULL.",
+              file=sys.stderr)
+    return 0 if budget["ok"] else 1
 
 
 if __name__ == "__main__":

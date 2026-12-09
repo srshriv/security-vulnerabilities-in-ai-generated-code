@@ -215,6 +215,15 @@ SANDBOX_LIMITS = {
 # /work counts as full (Result.error_kind WORK_DIR_FULL) when less than this is free
 # after the command.
 SANDBOX_WORK_FULL_KB = 1024
+# Sandbox failures (Phase 9 decision, Linux fix 7): a failed sandbox call is retried once;
+# if it fails again its error is stored with the program and the step continues. A step
+# fails (exit 1) only when the calls that failed after their retry exceed this share of
+# its sandbox calls. The counts are printed and stored in the step's manifest; a step
+# that passes this way still allows a full run.
+SANDBOX_ERROR_MAX_SHARE = 0.01
+# run_pipeline.py sets this to a file path per step; sandbox.report_budget() writes the
+# step's sandbox counts there for the pipeline manifest.
+SANDBOX_REPORT_ENV = "VULN_STUDY_SANDBOX_REPORT"
 # Upper bound on what one container may send back (tar of its output files).
 SANDBOX_MAX_OUTPUT_BYTES = 512 * 1024 * 1024
 # Image label holding the digest-pinned base image a sandbox image was built from.

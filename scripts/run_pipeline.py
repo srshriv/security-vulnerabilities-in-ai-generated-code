@@ -466,9 +466,13 @@ def run(db_path, stages, limit=None, run_id=None):
             cmd = [sys.executable, os.path.join(config.SCRIPTS_DIR, script)] + args
             print(f"\n{'=' * 75}\n[{stage}] {script} {' '.join(args)}\n{'=' * 75}", flush=True)
             step = {"stage": stage, "script": script, "args": args, "started_at": now()}
+            report = os.path.join(run_dir, "sandbox", f"{len(manifest['steps']):02d}_{script}.json")
             t0 = time.monotonic()
-            code = subprocess.run(cmd, env=env).returncode
+            code = subprocess.run(cmd, env=dict(env, **{config.SANDBOX_REPORT_ENV: report})).returncode
             step.update(finished_at=now(), seconds=round(time.monotonic() - t0, 1), exit_code=code)
+            if os.path.exists(report):
+                with open(report, encoding="utf-8") as f:
+                    step["sandbox"] = json.load(f)       # retry / error counts (Linux fix 7)
             manifest["steps"].append(step)
             if code != 0:
                 status = "FAILED"

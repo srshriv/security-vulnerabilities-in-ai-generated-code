@@ -411,3 +411,119 @@ def test_real_klee_on_clean_program_finishes_within_the_work_directory(tmp_path)
     src = fixture_text("dynamic", "clean.c")
     res, sandbox_failed = klee_runner.run_klee(src, str(tmp_path / "klee"), posix=True)
     assert not sandbox_failed and res["status"] == "OK", res
+
+
+# ---------------------------------------------------------------- 7. sandbox failures
+
+import json  # noqa: E402
+import sqlite3  # noqa: E402
+
+import build_analysis_set  # noqa: E402
+import compile_check  # noqa: E402
+
+
+def scripted_run_once(outcomes):
+    """Fake sandbox._run_once returning Results with the given errors in order (None = ok)."""
+    seq = list(outcomes)
+
+    def fake(*args, **kw):
+        err = seq.pop(0) if seq else None
+        return sandbox.Result(None if err else 0, "", "", False, 0.1, {}, err)
+    return fake, seq
+
+
+def test_failed_sandbox_call_is_retried_once(monkeypatch):
+    sandbox.reset_stats()
+    fake, seq = scripted_run_once(["docker hiccup", None])
+    monkeypatch.setattr(sandbox, "_run_once", fake)
+    r = sandbox.run("img", ["true"], {}, 10)
+    assert (r.error, r.attempts) == (None, 2)
+    fake, seq = scripted_run_once(["boom", "boom again", None])
+    monkeypatch.setattr(sandbox, "_run_once", fake)
+    r = sandbox.run("img", ["true"], {}, 10)
+    assert (r.error, r.error_kind, r.attempts) == ("boom again", "SANDBOX", 2) and seq == [None]   # no third try
+    b = sandbox.error_budget()
+    assert (b["calls"], b["retried"], b["recovered"], b["errors"]) == (2, 2, 1, 1)
+    assert b["errors_by_kind"] == {"SANDBOX": 1} and not b["ok"]
+
+
+def test_error_budget_threshold(monkeypatch):
+    assert config.SANDBOX_ERROR_MAX_SHARE == 0.01
+    sandbox.reset_stats()
+    fake, _ = scripted_run_once(["x", "x"] + [None] * 99)
+    monkeypatch.setattr(sandbox, "_run_once", fake)
+    for _ in range(100):
+        sandbox.run("img", ["true"], {}, 10)
+    b = sandbox.error_budget()
+    assert (b["calls"], b["errors"], b["error_share"], b["ok"]) == (100, 1, 0.01, True)   # 1 % is not above
+    sandbox.run("img", ["true"], {}, 10)
+    fake, _ = scripted_run_once(["x", "x"])
+    monkeypatch.setattr(sandbox, "_run_once", fake)
+    sandbox.run("img", ["true"], {}, 10)
+    assert not sandbox.error_budget()["ok"]                                              # 2 of 102
+
+
+def test_report_budget_writes_the_step_counts(monkeypatch, tmp_path, capsys):
+    sandbox.reset_stats()
+    path = tmp_path / "sb" / "step.json"
+    monkeypatch.setenv(config.SANDBOX_REPORT_ENV, str(path))
+    b = sandbox.report_budget("klee")
+    assert b["ok"] and json.load(open(path))["step"] == "klee"
+    assert "Sandbox calls (klee): 0" in capsys.readouterr().out
+
+
+def dynamic_db(db):
+    build_analysis_set.build(str(db))
+    return db
+
+
+def test_dynamic_step_continues_and_passes_within_the_share(db, tmp_path, monkeypatch):
+    db = dynamic_db(db)
+    for name, value in (("RESULTS_DIR", tmp_path), ("DYNAMIC_RUNS_DIR", tmp_path / "dynamic")):
+        monkeypatch.setattr(config, name, str(value))
+    monkeypatch.setattr(run_dynamic, "preflight", lambda languages, image=None: {"image": "fake"})
+    calls = []
+
+    def fake(image, argv, files, timeout, outputs, stdin_name, env, executables):
+        calls.append(files.get("prog.c") is not None)
+        failing = len(calls) <= 2                      # the first program fails twice
+        return sandbox.Result(None if failing else 0, "", "", False, 0.1, {},
+                              "sandbox failed (docker exit 125)" if failing else None)
+    monkeypatch.setattr(sandbox, "_run_once", fake)
+    monkeypatch.setattr(config, "SANDBOX_ERROR_MAX_SHARE", 0.5)
+    assert run_dynamic.main(["--db", str(db), "--run-id", "S1", "--fuzz-seconds", "5", "--workers", "1"]) == 0
+    m = json.load(open(tmp_path / "dynamic" / "S1" / "manifest.json"))
+    assert (m["sandbox"]["calls"], m["sandbox"]["errors"], m["sandbox"]["retried"]) == (3, 1, 1)
+    c = sqlite3.connect(db)
+    assert c.execute("SELECT COUNT(*) FROM dynamic_results WHERE run_id='S1' AND exec_status='SANDBOX_ERROR' "
+                     "AND exec_error LIKE '%docker exit 125%'").fetchone()[0] == 1
+    assert c.execute("SELECT complete FROM dynamic_runs WHERE run_id='S1'").fetchone()[0] == 1
+    c.close()
+    calls.clear()
+    monkeypatch.setattr(config, "SANDBOX_ERROR_MAX_SHARE", 0.01)
+    assert run_dynamic.main(["--db", str(db), "--run-id", "S2", "--fuzz-seconds", "5", "--workers", "1"]) == 1
+    assert json.load(open(tmp_path / "dynamic" / "S2" / "manifest.json"))["complete"] is False
+
+
+def test_compile_check_goes_on_after_a_failed_batch(monkeypatch):
+    sandbox.reset_stats()
+    compile_check.SANDBOX_FAILED.clear()
+    monkeypatch.setattr(compile_check, "BATCH_SIZE", 2)
+    seen = []
+
+    def fake(image, argv, files, timeout, outputs, stdin_name, env, executables):
+        seen.append(sorted(f for f in files if f.startswith("src/")))
+        if len(seen) <= 2:
+            return sandbox.Result(None, "", "", False, 0.1, {}, "sandbox failed (docker exit 125)")
+        return sandbox.Result(0, "", "", False, 0.1, {"res/f00000.rc": b"0\n", "res/f00001.rc": b"0\n"})
+    monkeypatch.setattr(sandbox, "_run_once", fake)
+    out = compile_check.statuses([("p1", "Python", "x=1\n"), ("p2", "Python", "y=1\n"),
+                                  ("p3", "Python", "z=1\n"), ("p4", "Python", "w=1\n")])
+    assert out == {"p3": ("SYNTAX_OK", None), "p4": ("SYNTAX_OK", None)}
+    assert compile_check.SANDBOX_FAILED == {"p1", "p2"}
+    assert sandbox.error_budget()["errors"] == 1
+
+
+def test_pipeline_stores_step_sandbox_counts():
+    text = read("scripts", "run_pipeline.py")
+    assert "config.SANDBOX_REPORT_ENV: report" in text and 'step["sandbox"] = json.load(f)' in text

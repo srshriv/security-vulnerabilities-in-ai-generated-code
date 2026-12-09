@@ -39,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -196,9 +197,70 @@ def run(image, argv, files, timeout, outputs=(), stdin_name=None, env=None, exec
     with Result.error_kind WORK_DIR_FULL or SANDBOX.
     """
     res = _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables)
+    first_error = None
+    if res.error:
+        # Phase 9 decision (Linux fix 7): a failed sandbox call is retried once.
+        first_error = res.error
+        res = _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables)
+        res.attempts = 2
     if res.error and not res.error_kind:
         res.error_kind = "SANDBOX"
+    _record(res, first_error)
     return res
+
+
+# Sandbox calls of this process (one step of the pipeline), for error_budget().
+_STATS_LOCK = threading.Lock()
+_STATS = {"calls": 0, "retried": 0, "recovered": 0, "errors": 0, "errors_by_kind": {}, "error_samples": []}
+
+
+def _record(res, first_error):
+    with _STATS_LOCK:
+        _STATS["calls"] += 1
+        if first_error:
+            _STATS["retried"] += 1
+            _STATS["recovered"] += int(not res.error)
+        if res.error:
+            _STATS["errors"] += 1
+            _STATS["errors_by_kind"][res.error_kind] = _STATS["errors_by_kind"].get(res.error_kind, 0) + 1
+            if len(_STATS["error_samples"]) < 20:
+                _STATS["error_samples"].append(res.error[:300])
+
+
+def reset_stats():
+    with _STATS_LOCK:
+        _STATS.update(calls=0, retried=0, recovered=0, errors=0, errors_by_kind={}, error_samples=[])
+
+
+def error_budget():
+    """Sandbox error counts of this process and whether the step may pass (Phase 9 decision,
+    Linux fix 7): a step fails only when the calls that still failed after their retry exceed
+    config.SANDBOX_ERROR_MAX_SHARE of its sandbox calls. For the step's manifest."""
+    with _STATS_LOCK:
+        st = {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
+              for k, v in _STATS.items()}
+    share = st["errors"] / st["calls"] if st["calls"] else 0.0
+    st.update(error_share=round(share, 6), max_share=config.SANDBOX_ERROR_MAX_SHARE,
+              ok=share <= config.SANDBOX_ERROR_MAX_SHARE)
+    return st
+
+
+def report_budget(step):
+    """Print the sandbox counts of a step; returns error_budget()."""
+    b = error_budget()
+    path = os.environ.get(config.SANDBOX_REPORT_ENV)
+    if path:
+        import json
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(dict(b, step=step), f, indent=2)
+    print(f"Sandbox calls ({step}): {b['calls']}, retried {b['retried']} (recovered {b['recovered']}), "
+          f"failed after retry {b['errors']} = {100 * b['error_share']:.2f}% "
+          f"(limit {100 * b['max_share']:.2f}%)" + (f" {b['errors_by_kind']}" if b["errors"] else ""))
+    if not b["ok"]:
+        print(f"ERROR: {step}: sandbox errors exceed config.SANDBOX_ERROR_MAX_SHARE "
+              f"({b['errors']} of {b['calls']} calls); the step failed.", file=sys.stderr)
+    return b
 
 
 def _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables):

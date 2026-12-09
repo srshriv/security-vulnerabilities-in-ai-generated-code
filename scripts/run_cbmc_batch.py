@@ -247,6 +247,7 @@ def main(argv=None):
     ap.add_argument("--workers", type=int, default=2, help="programs analysed in parallel")
     ap.add_argument("--run-id", help="default: UTC start time, e.g. 20261208T101500Z")
     a = ap.parse_args(argv)
+    sandbox.reset_stats()
 
     started = datetime.now(timezone.utc)
     run_id = a.run_id or started.strftime("%Y%m%dT%H%M%SZ")
@@ -275,11 +276,12 @@ def main(argv=None):
     if not_run:
         counts["NOT_RUN"] = len(not_run)
     sandbox_errors = sum(r["sandbox_errors"] for r in results)
+    budget = sandbox.report_budget("cbmc")
     manifest = {
         "run_id": run_id, "step": "cbmc", "database": os.path.abspath(a.db),
         "started_at": started.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat(),
         "limit": a.limit, "programs_runnable": len(runnable), "programs_not_run": len(not_run),
-        "tools": tools, "status_counts": counts, "sandbox_errors": sandbox_errors,
+        "tools": tools, "status_counts": counts, "sandbox_errors": sandbox_errors, "sandbox": budget,
         "programs_analysed_per_function": sum(1 for r in results if r["program"]["cbmc_entry"] == "functions"),
         "config": {"CBMC_UNWIND": config.CBMC_UNWIND, "CBMC_TIMEOUT_SECONDS": config.CBMC_TIMEOUT_SECONDS,
                    "CBMC_CHECKS": config.CBMC_CHECKS, "command": cbmc_command(),
@@ -290,10 +292,9 @@ def main(argv=None):
     print("CBMC status: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
     print(f"Manifest: {os.path.join(run_dir, 'manifest.json')}")
     if sandbox_errors:
-        print(f"ERROR: the sandbox failed {sandbox_errors} time(s); those runs are stored as TOOL_ERROR.",
+        print(f"The sandbox failed {sandbox_errors} time(s) after a retry; those runs are stored as TOOL_ERROR.",
               file=sys.stderr)
-        return 1
-    return 0
+    return 0 if budget["ok"] else 1
 
 
 if __name__ == "__main__":

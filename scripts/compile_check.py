@@ -16,6 +16,10 @@ writes nothing.
   JavaScript  node --check: SYNTAX_OK / SYNTAX_FAIL.
   A file with no content is COMPILE_FAIL. A check that times out, or whose result
   the sandbox did not return, leaves compile_status NULL and makes the script exit 1.
+  A batch whose sandbox call fails (after one retry, sandbox.run) leaves its files NULL,
+  is reported, and the script goes on; it exits 1 for that only when failed calls exceed
+  config.SANDBOX_ERROR_MAX_SHARE (Phase 9, Linux fix 7). Run it again to check the
+  files left NULL.
 
   --backfill-repaired: for REPAIR_COMPILED rows stored before repaired_content
   existed, rebuild the repaired source, check in the sandbox that it still compiles,
@@ -66,8 +70,10 @@ def check_batch(items, image=None):
     r = sandbox.run_script(image or config.DYNAMIC_SANDBOX_IMAGE, "\n".join(lines) + "\n", files,
                            timeout=len(items) * (CHECK_TIMEOUT_SECONDS + 3) + 60, outputs=("res",))
     if r.error or r.timed_out:
-        sys.exit(f"ERROR: sandbox failed during compile checks: {r.error or 'timed out'}. Nothing was written "
-                 f"for this batch.")
+        print(f"  sandbox failed for a batch of {len(items)} checks: {r.error or 'timed out'}; their "
+              f"compile_status stays NULL.", file=sys.stderr)
+        SANDBOX_FAILED.update(key for key, _, _ in items)
+        return {}, {}
     codes, logs = {}, {}
     for i, (key, _, _) in enumerate(items):
         raw = r.files.get(f"res/f{i:05d}.rc")
@@ -78,6 +84,10 @@ def check_batch(items, image=None):
         codes[key] = None if rc in (None, 124, 137) else rc
         logs[key] = (r.files.get(f"res/f{i:05d}.log") or b"").decode("utf-8", "replace")
     return codes, logs
+
+
+# Keys of checks whose batch the sandbox failed to run (reported separately from timeouts).
+SANDBOX_FAILED = set()
 
 
 def statuses(rows, image=None):
@@ -133,6 +143,7 @@ def run_compile_checks(db_path):
     if not rows:
         print("  No files to check.")
         return 0
+    sandbox.reset_stats()
     preflight()
     result = statuses(rows)
     counts = {}
@@ -144,12 +155,17 @@ def run_compile_checks(db_path):
     conn.close()
     for status, n in sorted(counts.items(), key=lambda x: -x[1]):
         print(f"  {status}: {n}")
-    missing = [pid for pid, _, _ in rows if pid not in result]
+    budget = sandbox.report_budget("compile_check")
+    failed_batch = {k if isinstance(k, str) else k[0] for k in SANDBOX_FAILED}
+    missing = [pid for pid, _, _ in rows if pid not in result and pid not in failed_batch]
+    if failed_batch:
+        print(f"Sandbox failure: compile_status left NULL for {len(failed_batch)} file(s); run compile_check.py "
+              f"again to check them: {', '.join(sorted(failed_batch)[:20])}", file=sys.stderr)
     if missing:
         print(f"ERROR: no result (timeout or missing output) for {len(missing)} file(s); compile_status left "
               f"NULL: {', '.join(missing[:20])}", file=sys.stderr)
         return 1
-    return 0
+    return 0 if budget["ok"] else 1
 
 
 def backfill_repaired(db_path):

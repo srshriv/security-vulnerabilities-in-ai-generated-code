@@ -52,14 +52,16 @@ Output
   dynamic_results: one row per program per run (UPSERT on run_id, program_id), written
   as each program finishes. Old rows are never reused: every run has its own run_id.
   dynamic_runs: one row per run; complete = 1 only for a run over every language with
-  no --limit and no sandbox failure (readers use the newest complete run).
+  no --limit whose sandbox errors are within config.SANDBOX_ERROR_MAX_SHARE (readers use
+  the newest complete run).
   results/dynamic/<run_id>/: c/<program_id>/, python/<program_id>/ (raw output),
   manifest.json.
   Smoke tests: run on tests/fixtures/test_corpus.db (or a copy), not on the corpus;
   a --limit run is never complete.
 
-Exit status: 0; 1 when the sandbox itself failed for some program (SANDBOX_ERROR);
-2 on preflight errors (Docker or image missing).
+Exit status: 0; 1 when sandbox calls that failed after their retry exceed
+config.SANDBOX_ERROR_MAX_SHARE (each such program is stored as SANDBOX_ERROR);
+2 on preflight errors (Docker or image missing, sanitizer self-test failed).
 """
 import argparse
 import json
@@ -696,6 +698,7 @@ def main(argv=None):
     if a.fuzz_seconds <= 0:
         sys.exit("ERROR: --fuzz-seconds must be positive.")
 
+    sandbox.reset_stats()
     started = datetime.now(timezone.utc)
     run_id = a.run_id or started.strftime("%Y%m%dT%H%M%SZ")
     languages = LANGUAGES if a.language == "all" else (a.language,)
@@ -753,7 +756,8 @@ def main(argv=None):
                 print(f"  {i}/{len(futures)} executed")
 
     sandbox_errors = sum(v for (lang, st), v in counts.items() if st == "SANDBOX_ERROR")
-    complete = int(a.limit is None and set(languages) == set(LANGUAGES) and sandbox_errors == 0)
+    budget = sandbox.report_budget("dynamic")
+    complete = int(a.limit is None and set(languages) == set(LANGUAGES) and budget["ok"])
     finished = datetime.now(timezone.utc)
     manifest_path = os.path.join(run_dir, "manifest.json")
     by_lang = {}
@@ -764,6 +768,7 @@ def main(argv=None):
         "started_at": started.isoformat(), "finished_at": finished.isoformat(),
         "languages": list(languages), "limit": a.limit, "complete": bool(complete),
         "seed_run": a.seed_run, "tools": tools, "status_counts": by_lang, "sandbox_errors": sandbox_errors,
+        "sandbox": budget,
         "config": {"DYNAMIC_AFL_SECONDS": a.fuzz_seconds,
                    "DYNAMIC_AFL_EXEC_TIMEOUT_MS": config.DYNAMIC_AFL_EXEC_TIMEOUT_MS,
                    "DYNAMIC_EXEC_TIMEOUT_SECONDS": config.DYNAMIC_EXEC_TIMEOUT_SECONDS,
@@ -793,10 +798,9 @@ def main(argv=None):
     print(f"Run complete (used by readers by default): {'yes' if complete else 'no'}")
     print(f"Manifest: {manifest_path}")
     if sandbox_errors:
-        print(f"ERROR: the sandbox failed for {sandbox_errors} program(s) (exec_status SANDBOX_ERROR).",
+        print(f"The sandbox failed for {sandbox_errors} program(s) after a retry (exec_status SANDBOX_ERROR).",
               file=sys.stderr)
-        return 1
-    return 0
+    return 0 if budget["ok"] else 1
 
 
 if __name__ == "__main__":

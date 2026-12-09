@@ -32,7 +32,8 @@ For every SAT program of the current formal run (run_cbmc_batch.py):
      formal_function_results.replay_result.
 Build and run logs: results/formal/<run_id>/replay/<program_id>[/<function>]/.
 
-Exits 2 when the sandbox is unavailable, 1 when the sandbox itself failed.
+Exits 2 when the sandbox is unavailable; 1 when sandbox calls that failed after their retry
+exceed config.SANDBOX_ERROR_MAX_SHARE.
 """
 import argparse
 import json
@@ -219,6 +220,7 @@ def main(argv=None):
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--replace", action="store_true", help="discard earlier replay results of this run")
     a = ap.parse_args(argv)
+    sandbox.reset_stats()
 
     started = datetime.now(timezone.utc)
     run_id, progs = load(a.db, a.limit)
@@ -245,20 +247,20 @@ def main(argv=None):
     for r in results:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     sandbox_errors = sum(r["sandbox_errors"] for r in results)
+    budget = sandbox.report_budget("replay")
     with open(os.path.join(root, "manifest.json"), "w") as f:
         json.dump({"run_id": run_id, "step": "replay", "started_at": started.isoformat(),
                    "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit,
                    "sat_programs": len(progs), "tools": tools, "status_counts": counts,
-                   "sandbox_errors": sandbox_errors,
+                   "sandbox_errors": sandbox_errors, "sandbox": budget,
                    "config": {"REPLAY_CC": config.REPLAY_CC, "REPLAY_CFLAGS": config.REPLAY_CFLAGS,
                               "REPLAY_TIMEOUT_SECONDS": config.REPLAY_TIMEOUT_SECONDS,
                               "REPLAY_ENV": config.REPLAY_ENV,
                               "REPLAY_NONDET_FUNCTIONS": sorted(config.REPLAY_NONDET_FUNCTIONS)}}, f, indent=2)
     print("Replay: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "no SAT programs"))
     if sandbox_errors:
-        print(f"ERROR: the sandbox failed {sandbox_errors} time(s); stored as HARNESS_ERROR.", file=sys.stderr)
-        return 1
-    return 0
+        print(f"The sandbox failed {sandbox_errors} time(s) after a retry; stored as HARNESS_ERROR.", file=sys.stderr)
+    return 0 if budget["ok"] else 1
 
 
 if __name__ == "__main__":
