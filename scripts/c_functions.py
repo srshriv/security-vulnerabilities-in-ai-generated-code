@@ -200,8 +200,8 @@ def plan_replay(entry, counterexample, function=None, no_body_functions=(), sour
                          same failure class (config.REPLAY_CLASS_MATCH) at the same place
       place, property_class, libc_functions, stdin_reads, argc
       input_adapted      True when replay_inputs adapted a scanf %s value CBMC chose that scanf
-                         cannot deliver (white space, bytes after the NUL); adapted_inputs:
-                         [{read, function, line, conversion, target, original, delivered}]
+                         cannot deliver (white space, empty, bytes after the NUL); adapted_inputs:
+                         [{read, function, line, conversion, target, kinds, original, delivered}]
                          (original/delivered: hex bytes). It does not change how the replay
                          is judged.
     """

@@ -329,11 +329,14 @@ def main(argv=None):
         results = list(ex.map(lambda p: analyse_program(run_id, p), progs))
     store(a.db, run_id, results, reset=a.replace)
 
-    counts, adapted_counts = {}, {}
+    counts, adapted_counts, kind_counts = {}, {}, {}
     for r in results:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
         if fc.input_adapted(r.get("details")):
             adapted_counts[r["status"]] = adapted_counts.get(r["status"], 0) + 1
+        for k in sorted(fc.adaptation_kinds(r.get("details"))):
+            kind_counts.setdefault(k, {})
+            kind_counts[k][r["status"]] = kind_counts[k].get(r["status"], 0) + 1
     sandbox_errors = sum(r["sandbox_errors"] for r in results)
     budget = sandbox.report_budget("replay")
     with open(os.path.join(root, "manifest.json"), "w") as f:
@@ -341,6 +344,7 @@ def main(argv=None):
                    "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit,
                    "sat_programs": len(progs), "tools": tools, "status_counts": counts,
                    "adapted_input_status_counts": adapted_counts,
+                   "adapted_input_status_counts_by_kind": kind_counts,
                    "sandbox_errors": sandbox_errors, "sandbox": budget,
                    "unexplained_signal": counts.get("UNEXPLAINED_SIGNAL", 0),
                    "config": {"REPLAY_CC": config.REPLAY_CC, "REPLAY_CFLAGS": config.REPLAY_CFLAGS,
@@ -350,6 +354,8 @@ def main(argv=None):
     print("Replay: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "no SAT programs"))
     print("Replay with adapted scanf %s input (counted above too): "
           + (", ".join(f"{k}={v}" for k, v in sorted(adapted_counts.items())) or "none"))
+    for kind, c in sorted(kind_counts.items()):
+        print(f"  {kind}: " + ", ".join(f"{k}={v}" for k, v in sorted(c.items())))
     print(f"Replay UNEXPLAINED_SIGNAL (bare signal on every re-run; never CONFIRMED): "
           f"{counts.get('UNEXPLAINED_SIGNAL', 0)}")
     if sandbox_errors:

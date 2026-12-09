@@ -115,11 +115,15 @@ def test_scanf_conversion_errors():
     with pytest.raises(ri.ReplayInputError) as e:
         ri.stdin_bytes(ce_of(scanf_steps(ret_value="1")), SCANF_SRC)
     assert e.value.code == "STDIN_UNCONVERTIBLE" and "returns 1 of 2" in e.value.message
-    # white space in a %s value is no longer refused but adapted (Linux round 2, B.2 (ii)):
-    # test_scanf_white_space_is_adapted; an empty value is still refused
+    # white space and empty %s values are no longer refused but adapted (Linux round 2 and its
+    # decision): test_scanf_white_space_is_adapted, test_real_trace_empty_string_is_filled. What
+    # stays refused for %s: a value longer than the width, and an unreadable value
     with pytest.raises(ri.ReplayInputError) as e:
-        ri.stdin_bytes(ce_of(scanf_steps(name="{ 0, 'a', 0, 0, 0, 0, 0, 0 }")), SCANF_SRC)
-    assert e.value.code == "STDIN_UNCONVERTIBLE" and "empty" in e.value.message
+        ri.stdin_bytes(ce_of(scanf_steps(name="{ 'a', 'b', 'c', 'd', 0, 0, 0, 0 }")), SCANF_SRC.replace("%7s", "%3s"))
+    assert e.value.code == "STDIN_UNCONVERTIBLE" and "%s value longer than width 3" in e.value.message
+    with pytest.raises(ri.ReplayInputError) as e:
+        ri.stdin_bytes(ce_of(scanf_steps(name="name_buf!0")), SCANF_SRC)
+    assert e.value.code == "STDIN_UNCONVERTIBLE" and "unreadable string 'name_buf!0' for %s" in e.value.message
     src = SCANF_SRC.replace('"%d %7s"', "FMT")
     with pytest.raises(ri.ReplayInputError) as e:
         ri.stdin_bytes(ce_of(scanf_steps()), src)
@@ -408,19 +412,23 @@ def test_real_trace_targets_are_the_values_scanf_writes():
     assert all(o["hidden"] for o in objs)       # the havoc itself is hidden in the real trace
 
 
-def test_real_trace_empty_string_stays_unconvertible():
+def test_real_trace_empty_string_is_filled():
     # Linux round 2, B.2 (ii): CBMC really chose bytes scanf %s cannot deliver: an empty string.
-    with pytest.raises(ri.ReplayInputError) as e:
-        ri.stdin_bytes(real_format_ce(), SCANF_SRC)
-    assert e.value.code == "STDIN_UNCONVERTIBLE"
-    assert "%s value is empty after cutting at the first NUL (CBMC chose 0000000000000000 for main::1::name)" \
-        in e.value.message
+    # Decision: an empty %s value becomes the single byte "A" (kind empty_filled).
+    data, details = ri.stdin_bytes(real_format_ce(), SCANF_SRC)
+    assert data == b"-2147483648 A\n"
+    assert details[0]["adapted"] == [{"conversion": 2, "target": "main::1::name", "kinds": ["empty_filled"],
+                                      "original": "0000000000000000", "delivered": "41"}]
     plan = c_functions.plan_replay("main", real_format_ce(), source=SCANF_SRC)
-    assert not plan["ok"] and plan["code"] == "STDIN_UNCONVERTIBLE" and not plan["input_adapted"]
-    # a NUL first and other bytes behind it: still empty after the cut
-    with pytest.raises(ri.ReplayInputError) as e:
-        ri.stdin_bytes(real_format_ce(name=b"\0ab\0\0\0\0\0"), SCANF_SRC)
-    assert e.value.code == "STDIN_UNCONVERTIBLE" and "CBMC chose 0061620000000000" in e.value.message
+    assert plan["ok"] and plan["routes"] == ["stdin"] and plan["require_match"], plan["reason"]
+    assert plan["input_adapted"] is True
+    assert plan["adapted_inputs"] == [{"read": 0, "function": "scanf", "line": 5, "conversion": 2,
+                                       "target": "main::1::name", "kinds": ["empty_filled"],
+                                       "original": "0000000000000000", "delivered": "41"}]
+    # a NUL first and other bytes behind it: empty after the cut, and bytes dropped
+    _, details = ri.stdin_bytes(real_format_ce(name=b"\0ab\0\0\0\0\0"), SCANF_SRC)
+    assert details[0]["adapted"][0]["kinds"] == ["empty_filled", "after_nul_dropped"]
+    assert details[0]["adapted"][0]["original"] == "0061620000000000"
 
 
 @pytest.mark.parametrize("traced", ["__isoc99_scanf", "__isoc23_scanf"])
@@ -505,15 +513,15 @@ def test_scanf_white_space_is_adapted():
     # Linux round 2, B.2 (ii): cut at the first NUL, each white space byte becomes 'A'
     data, details = ri.stdin_bytes(ce_of(scanf_steps(name="{ 'a', ' ', 'b', 0, 0, 0, 0, 0 }")), SCANF_SRC)
     assert data == b"9 aAb\n"
-    assert details[0]["adapted"] == [{"conversion": 2, "target": "main::1::name", "original": "6120620000000000",
-                                      "delivered": "614162"}]
+    assert details[0]["adapted"] == [{"conversion": 2, "target": "main::1::name", "kinds": ["whitespace_replaced"],
+                                      "original": "6120620000000000", "delivered": "614162"}]
     # every C white space byte
     data, details = ri.stdin_bytes(ce_of(scanf_steps(name="{ '\\t', 'q', 10, 13, 11, 12, 0, 0 }")), SCANF_SRC)
     assert data == b"9 AqAAAA\n" and details[0]["adapted"][0]["delivered"] == b"AqAAAA".hex()
     # only bytes after the NUL dropped: adapted too; a plain C string is not
     _, details = ri.stdin_bytes(ce_of(scanf_steps(name="{ 'a', 'b', 0, 'z', 0, 0, 0, 0 }")), SCANF_SRC)
-    assert details[0]["adapted"] == [{"conversion": 2, "target": "main::1::name", "original": "6162007a00000000",
-                                      "delivered": "6162"}]
+    assert details[0]["adapted"] == [{"conversion": 2, "target": "main::1::name", "kinds": ["after_nul_dropped"],
+                                      "original": "6162007a00000000", "delivered": "6162"}]
     assert "adapted" not in ri.stdin_bytes(ce_of(scanf_steps()), SCANF_SRC)[1][0]
     # the width still applies to the adapted value
     with pytest.raises(ri.ReplayInputError) as e:
@@ -529,8 +537,8 @@ def test_real_format_adapted_input_in_plan_and_replay_details():
     assert plan["stdin"] == b"-2147483648 aAb\n" and plan["require_match"]
     assert plan["input_adapted"] is True
     assert plan["adapted_inputs"] == [{"read": 0, "function": "scanf", "line": 5, "conversion": 2,
-                                       "target": "main::1::name", "original": ADAPTED_NAME.hex(),
-                                       "delivered": b"aAb".hex()}]
+                                       "target": "main::1::name", "kinds": ["whitespace_replaced", "after_nul_dropped"],
+                                       "original": ADAPTED_NAME.hex(), "delivered": b"aAb".hex()}]
     d = replay_cbmc.details_of(plan, None)
     assert d["input_adapted"] is True and d["adapted_inputs"] == plan["adapted_inputs"]
     assert d["stdin_reads"][0]["adapted"][0]["original"] == ADAPTED_NAME.hex()
@@ -538,6 +546,9 @@ def test_real_format_adapted_input_in_plan_and_replay_details():
                                                           source=SCANF_SRC), None)["input_adapted"] is False
     assert fc.input_adapted(d) and fc.input_adapted({"functions": {"f": None, "g": d}})
     assert not fc.input_adapted(None) and not fc.input_adapted({"functions": {"f": {"input_adapted": False}}})
+    assert fc.adaptation_kinds(d) == {"whitespace_replaced", "after_nul_dropped"}
+    assert fc.adaptation_kinds({"functions": {"f": None, "g": d}}) == {"whitespace_replaced", "after_nul_dropped"}
+    assert fc.adaptation_kinds(None) == set()
 
 
 def test_adapted_input_is_judged_like_any_replay():
@@ -586,6 +597,18 @@ def test_real_stdin_replay_of_the_real_format_trace(tmp_path):
 
 
 @needs_dynamic_image
+def test_real_stdin_replay_of_the_unchanged_real_trace(tmp_path):
+    # what test_real_cbmc_scanf_trace_replays_through_stdin does on Linux, from the captured
+    # trace: CBMC's empty name becomes "A"; b[INT_MIN] gives the matching UBSan report
+    plan = c_functions.plan_replay("main", real_format_ce(), source=SCANF_SRC)
+    assert plan["ok"] and plan["routes"] == ["stdin"], plan["reason"]
+    st, reason, _, sb, match = replay_cbmc.replay(SCANF_SRC, str(tmp_path / "r"), plan,
+                                                  image=config.DYNAMIC_SANDBOX_IMAGE)
+    assert (st, sb) == ("CONFIRMED", False) and match["matched"], (st, reason, match)
+    assert replay_cbmc.details_of(plan, match)["adapted_inputs"][0]["kinds"] == ["empty_filled"]
+
+
+@needs_dynamic_image
 def test_real_stdin_replay_with_adapted_input(tmp_path):
     plan = c_functions.plan_replay("main", real_format_ce(name=ADAPTED_NAME), source=SCANF_SRC)
     assert plan["input_adapted"]
@@ -628,16 +651,19 @@ def test_formal_summary_counts_adapted_replays_separately():
             "cbmc_cwes": None, "cbmc_failures": None, "formal_flag": 1, "formal_function_flag": 0,
             "klee_status": None, "klee_error": None, "klee_test_cases": None, "klee_paths_explored": None,
             "not_confirmed_reason": None, "klee_replay_result": None}
-    adapted = json.dumps({"input_adapted": True, "adapted_inputs": [{"original": "6120620000000000"}]})
-    rows = [dict(base, program_id="p1", asan_harness_result="CONFIRMED", replay_details=adapted),
+    adapted = json.dumps({"input_adapted": True, "adapted_inputs": [{"kinds": ["whitespace_replaced"],
+                                                                      "original": "6120620000000000"}]})
+    filled = json.dumps({"input_adapted": True, "adapted_inputs": [{"kinds": ["empty_filled"],
+                                                                     "original": "0000000000000000"}]})
+    rows = [dict(base, program_id="p1", asan_harness_result="CONFIRMED", replay_details=filled),
             dict(base, program_id="p2", asan_harness_result="NOT_CONFIRMED", replay_details=adapted),
             dict(base, program_id="p3", asan_harness_result="CONFIRMED",
                  replay_details=json.dumps({"input_adapted": False})),
             dict(base, program_id="p4", asan_harness_result="CONFIRMED", replay_details=None),
             dict(base, program_id="p5", cbmc_entry="functions", formal_flag=0, formal_function_flag=1,
                  asan_harness_result="NOT_CONFIRMED",
-                 replay_details=json.dumps({"functions": {"f": {"input_adapted": True}, "g": None}}))]
-    fn_rows = [("SAT", None, "NOT_CONFIRMED", json.dumps({"input_adapted": True})),
+                 replay_details=json.dumps({"functions": {"f": json.loads(filled), "g": None}}))]
+    fn_rows = [("SAT", None, "NOT_CONFIRMED", filled),
                ("SAT", None, "HARNESS_ERROR", None)]
     whole = formal_summary._section(rows, fn_rows, "whole_program")["replay"]
     assert whole["result_counts"] == {"CONFIRMED": 3, "NOT_CONFIRMED": 1}
@@ -650,3 +676,13 @@ def test_formal_summary_counts_adapted_replays_separately():
     assert both["adapted_input"]["result_counts"] == {"CONFIRMED": 1, "NOT_CONFIRMED": 2}
     assert both["adapted_input"]["functions"] == 1
     assert both["adapted_input"]["function_result_counts"] == {"NOT_CONFIRMED": 1}
+    # counted separately by kind (decision, item 2)
+    assert set(whole["adapted_input"]["by_kind"]) == set(ri.ADAPTATION_KINDS) == set(formal_summary.ADAPTATION_KINDS)
+    assert whole["adapted_input"]["by_kind"]["empty_filled"] == {
+        "programs": 1, "result_counts": {"CONFIRMED": 1}, "functions": 0, "function_result_counts": {}}
+    assert whole["adapted_input"]["by_kind"]["whitespace_replaced"] == {
+        "programs": 1, "result_counts": {"NOT_CONFIRMED": 1}, "functions": 0, "function_result_counts": {}}
+    assert whole["adapted_input"]["by_kind"]["after_nul_dropped"]["programs"] == 0
+    assert both["adapted_input"]["by_kind"]["empty_filled"] == {
+        "programs": 2, "result_counts": {"CONFIRMED": 1, "NOT_CONFIRMED": 1}, "functions": 1,
+        "function_result_counts": {"NOT_CONFIRMED": 1}}

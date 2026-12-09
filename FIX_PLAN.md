@@ -521,11 +521,13 @@ amd64): 612 passed, 29 skipped, 0 failed.
 | A4 | Semgrep versions | requirements.txt pins `semgrep==1.188.0` and the image installs 1.188.0: same version, no change | Test that the two pins agree; `run_static.preflight` refuses a run when the host's and the image's `semgrep --version` differ |
 | B | `test_real_cbmc_scanf_trace_replays_through_stdin`: "STDIN_UNCONVERTIBLE: %s value is empty or holds white space" | **(ii)**: CBMC really chose `name = {0,0,0,0,0,0,0,0}` (an empty string; name does not matter for `b[n]`). The parser took the right values, the hidden writes inside `__isoc99_vfscanf` (n = -2147483648, name all NUL), not the values from the declarations. The real trace also showed a parser weakness: the element writes `name[0l]`..`name[7l]` and `goto_symex::return_value::__isoc99_vfscanf` each counted as a target, so a third conversion would have read `name[0l]` | Fixture replaced by the real CBMC 5.95.1 Linux trace (header says so; it parses to exactly the counterexample in that run's result.json). `replay_inputs.target_objects`: one target per object (last whole value, then later element writes); `goto_symex::*` is not a target. %s adaptation: cut at the first NUL, white space → 'A'; `adapted` per read (conversion, target, original and delivered bytes as hex); `plan["input_adapted"]` / `plan["adapted_inputs"]`; `replay_details` (existing JSON column, so no migration) carries both. Empty after the cut stays STDIN_UNCONVERTIBLE. CONFIRMED rule unchanged. `formal_summary.py` replay: `adapted_input` (programs, result counts, functions) and `trace_input_result_counts`; `replay_cbmc.py` manifest `adapted_input_status_counts` |
 
-Open after round 2: under the rule "empty after the cut stays STDIN_UNCONVERTIBLE", the real CBMC
-trace of `SCANF_SRC` is still not replayable, so `test_real_cbmc_scanf_trace_replays_through_stdin`
-still fails on Linux at its `plan["ok"]` assertion, now with "%s value is empty after cutting at
-the first NUL (CBMC chose 0000000000000000 for main::1::name)". The same trace with name set to
-"ab" or "a b" (adapted) replays CONFIRMED in the dynamic image here (n = INT_MIN). Decision needed.
+Decision after round 2 (empty %s): an empty %s value is delivered as the single byte "A".
+
+| # | Decision | Change |
+|---|----------|--------|
+| D1 | Empty %s after the cut becomes "A" | `replay_inputs.render`: each adapted value records `kinds` (`replay_inputs.ADAPTATION_KINDS`): `empty_filled`, `whitespace_replaced`, and `after_nul_dropped` (non-zero bytes after the first NUL; part of the round 2 cut), with the original and delivered bytes, in the read's details, `plan["adapted_inputs"]` and `replay_details`. The real trace of `SCANF_SRC` now gives stdin `-2147483648 A`, and in the dynamic image here it replays CONFIRMED (UBSan index -2147483648 at line 6), so `test_real_cbmc_scanf_trace_replays_through_stdin` should pass on Linux unchanged |
+| D2 | Count adapted replays by kind | `formal_summary.py` replay `adapted_input.by_kind` (programs, result counts, functions per kind; a replay with several kinds counts under each); `replay_cbmc.py` manifest `adapted_input_status_counts_by_kind` |
+| D3 | %s only | %c and %[ unchanged. For %s, STDIN_UNCONVERTIBLE remains only for a value longer than the width and for an unreadable value (both tested) |
 
 ---
 

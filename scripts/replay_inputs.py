@@ -36,9 +36,14 @@ is not a program object.
 %s and bytes scanf cannot deliver: CBMC's model may choose any bytes for a %s target, also
 ones that scanf %s never stores (white space, an empty string, bytes after the NUL). The
 input is then adapted: cut at the first NUL byte, each white space byte (C isspace) replaced
-by 'A'. The read's details get "adapted": [{conversion, target, original (hex of the bytes
-CBMC chose), delivered (hex)}]. A value is adapted when white space was replaced or a
-non-zero byte after the first NUL was dropped. A value that is empty after the cut stays
+by 'A', and a value that is empty after the cut becomes the single byte 'A' (Linux round 2
+decision). The read's details get "adapted": [{conversion, target, kinds, original (hex of
+the bytes CBMC chose), delivered (hex)}], kinds (ADAPTATION_KINDS) naming each change made:
+  whitespace_replaced  white space bytes became 'A'
+  empty_filled         the value was empty after the cut and became "A"
+  after_nul_dropped    non-zero bytes after the first NUL were dropped
+A plain C string (only NUL bytes after the first NUL) is not adapted. Only %s is adapted;
+%c and %[ are unchanged. A %s value longer than the width, or unreadable, stays
 STDIN_UNCONVERTIBLE. An adapted input changes nothing in how a replay is judged: CONFIRMED
 still needs a sanitizer report that matches the CBMC property.
 
@@ -283,6 +288,7 @@ def float_text(value, binary):
 
 
 WHITE_SPACE = b" \t\n\r\v\f"
+ADAPTATION_KINDS = ("whitespace_replaced", "empty_filled", "after_nul_dropped")
 
 
 def render(conv, length, width, step, adapted=None):
@@ -313,14 +319,21 @@ def render(conv, length, width, step, adapted=None):
         if raw is None:
             raise ReplayInputError("STDIN_UNCONVERTIBLE", f"unreadable string {step['value']!r} for %s")
         cut, _, rest = raw.partition(b"\0")
+        kinds = []
         if not cut:
-            raise ReplayInputError("STDIN_UNCONVERTIBLE", f"%s value is empty after cutting at the first NUL "
-                                   f"(CBMC chose {raw.hex() or 'no bytes'} for {step.get('identifier')})")
-        b = bytes(ord("A") if ch in WHITE_SPACE else ch for ch in cut)
+            b = b"A"
+            kinds.append("empty_filled")
+        else:
+            b = bytes(ord("A") if ch in WHITE_SPACE else ch for ch in cut)
+            if b != cut:
+                kinds.append("whitespace_replaced")
+        if any(rest):
+            kinds.append("after_nul_dropped")
         if width and len(b) > width:
             raise ReplayInputError("STDIN_UNCONVERTIBLE", f"%s value longer than width {width}")
-        if adapted is not None and (b != cut or any(rest)):
-            adapted.append({"target": step.get("identifier"), "original": raw.hex(), "delivered": b.hex()})
+        if adapted is not None and kinds:
+            adapted.append({"target": step.get("identifier"), "kinds": kinds, "original": raw.hex(),
+                            "delivered": b.hex()})
         return b
     else:
         text = float_text(step["value"], step.get("binary"))
@@ -538,8 +551,8 @@ def stdin_bytes(ce, source):
         d = {"function": fn, "trace_function": traced, "line": line, "bytes": len(piece), "return_value": ret,
              "read": k}
         if adapted:
-            d["adapted"] = [{"conversion": a["conversion"], "target": a["target"], "original": a["original"],
-                             "delivered": a["delivered"]} for a in adapted]
+            d["adapted"] = [{"conversion": a["conversion"], "target": a["target"], "kinds": a["kinds"],
+                             "original": a["original"], "delivered": a["delivered"]} for a in adapted]
         details.append(d)
     return data, details
 

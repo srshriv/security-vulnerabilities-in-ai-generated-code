@@ -28,6 +28,14 @@ def _adapted(details_json):
     return fc.input_adapted(fc.loads(details_json))
 
 
+def _kinds(details_json):
+    return fc.adaptation_kinds(fc.loads(details_json))
+
+
+# replay_inputs.ADAPTATION_KINDS (not imported: replay_inputs needs c_functions)
+ADAPTATION_KINDS = ("whitespace_replaced", "empty_filled", "after_nul_dropped")
+
+
 def _counts(rows):
     return dict(sorted(Counter("NULL (not run)" if r is None else r for r in rows).items()))
 
@@ -103,6 +111,13 @@ def _section(rows, fn_rows, view):
                 "result_counts": _counts(r["asan_harness_result"] for r in adapted),
                 "functions": len(fn_adapted),
                 "function_result_counts": _counts(r[2] for r in fn_adapted),
+                "by_kind": {k: {"programs": sum(1 for r in adapted if k in _kinds(r["replay_details"])),
+                                "result_counts": _counts(r["asan_harness_result"] for r in adapted
+                                                         if k in _kinds(r["replay_details"])),
+                                "functions": sum(1 for r in fn_adapted if k in _kinds(r[3])),
+                                "function_result_counts": _counts(r[2] for r in fn_adapted if k in _kinds(r[3]))}
+                            for k in ADAPTATION_KINDS},
+                "note": "a replay with several kinds is counted under each of them",
             },
             "trace_input_result_counts": _counts(r["asan_harness_result"] for r in sat
                                                  if not _adapted(r["replay_details"])),

@@ -64,3 +64,13 @@ def input_adapted(details):
     if "functions" in details:
         return any(input_adapted(d) for d in (details["functions"] or {}).values())
     return bool(details.get("input_adapted"))
+
+
+def adaptation_kinds(details):
+    """Set of replay_inputs adaptation kinds in a replay's details (program details, or
+    per-function details under "functions")."""
+    if not details:
+        return set()
+    if "functions" in details:
+        return set().union(*[adaptation_kinds(d) for d in (details["functions"] or {}).values()])
+    return {k for a in details.get("adapted_inputs") or [] for k in a.get("kinds") or []}
