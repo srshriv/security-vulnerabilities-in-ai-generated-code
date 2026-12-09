@@ -355,7 +355,13 @@ CREATE TABLE IF NOT EXISTS rater_decisions (
     decision TEXT,
     note TEXT,
     timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    superseded INTEGER  -- 1 = older duplicate kept for the record; readers use rows where this IS NULL
+    superseded INTEGER,  -- 1 = older duplicate kept for the record; readers use rows where this IS NULL
+    -- Phase 10 (collection v2), written only by attrib.py; NULL on earlier decisions:
+    -- credit_scope: how much of the file the AI credit covers (whole_file, functions, part,
+    -- unclear), asked for Y decisions on collection_batch 2 files; credited_functions: the
+    -- function names the comment gives (comma-separated), when credit_scope is functions.
+    credit_scope TEXT,
+    credited_functions TEXT
 );
 
 -- Legacy table of the earlier probe script: no longer written or read (kept so old rows stay

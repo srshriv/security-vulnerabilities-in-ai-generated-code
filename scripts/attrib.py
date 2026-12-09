@@ -16,6 +16,14 @@ migrated (scripts/migrate.py).
   python3 scripts/attrib.py finalize --resolved disagreements.csv
   python3 scripts/attrib.py exclude --csv exclude_ids.csv
   python3 scripts/attrib.py summary --partial partial_ids.txt
+
+Collection v2 (FIX_PLAN Phase 10): for a file with raw_files.collection_batch = 2, a Y
+decision also records credit_scope (whole_file, functions, part, unclear) and, for
+functions, credited_functions (the names the comment gives). export writes both columns;
+import reads them when present (CSV files without them still import; their fields stay
+NULL). Decisions made before Phase 10 keep NULL in both fields and stay valid. The
+exclusion reason "dataset" (EXCLUSION_REASONS) marks files of repositories that are
+datasets or benchmarks of AI-generated programs.
 """
 import argparse, csv, os, sqlite3, sys
 from datetime import datetime
@@ -33,6 +41,24 @@ CODEBOOK = """CODEBOOK
   U = the AI produced a lookup table, mapping, list of constants or code
       stored inside a string, OR the comment is too vague to tell."""
 LABELS = ("Y", "N", "U")
+
+# Phase 10: how much of a batch-2 file the AI credit covers (Y decisions only).
+CREDIT_SCOPES = ("whole_file", "functions", "part", "unclear")
+CREDIT_CODEBOOK = """CREDIT SCOPE (collection batch 2, Y decisions only)
+  W whole_file = the comment credits the AI with the whole file.
+  F functions  = the comment credits one or more whole functions (give their names
+                 when the comment names them).
+  P part       = less than the file and not whole functions: some lines, a block, a
+                 skeleton, a translation of part of it.
+  X unclear    = the comment does not say how much the AI wrote."""
+CREDIT_KEYS = {"W": "whole_file", "F": "functions", "P": "part", "X": "unclear"}
+
+# Known exclusion reasons (corpus_exclusions.reason). Other reasons used before Phase 10
+# are kept as they are.
+EXCLUSION_REASONS = {
+    "dataset": "the repository is a dataset or benchmark of AI-generated programs "
+               "(e.g. training data, model outputs collected for evaluation), not a project",
+}
 
 
 def connect():
@@ -56,12 +82,63 @@ def read_ids(path):
         return [int(x) for x in (l.strip() for l in f) if x.isdigit()]
 
 
-def save(c, file_id, rater, decision, note=""):
+def has_credit_columns(c):
+    return {"credit_scope", "credited_functions"} <= {r[1] for r in c.execute("PRAGMA table_info(rater_decisions)")}
+
+
+def check_credit(decision, credit_scope, credited_functions):
+    """Exit unless the credit fields are valid for this decision."""
+    if credit_scope is not None and credit_scope not in CREDIT_SCOPES:
+        sys.exit(f"ERROR: credit_scope {credit_scope!r} is not one of {', '.join(CREDIT_SCOPES)}.")
+    if credit_scope is not None and decision != "Y":
+        sys.exit(f"ERROR: credit_scope is recorded for Y decisions only (decision {decision!r}).")
+    if credited_functions and credit_scope != "functions":
+        sys.exit("ERROR: credited_functions needs credit_scope 'functions'.")
+
+
+def save(c, file_id, rater, decision, note="", credit_scope=None, credited_functions=None):
     # One current row per (file_id, rater_id): partial unique index created by scripts/migrate.py.
+    check_credit(decision, credit_scope, credited_functions)
+    if has_credit_columns(c):
+        # A new decision replaces the credit fields too (a changed decision clears them).
+        c.execute("INSERT INTO rater_decisions (file_id, rater_id, decision, note, timestamp, credit_scope, "
+                  "credited_functions) VALUES (?,?,?,?,?,?,?) "
+                  "ON CONFLICT(file_id, rater_id) WHERE superseded IS NULL DO UPDATE SET decision=excluded.decision, "
+                  "note=excluded.note, timestamp=excluded.timestamp, credit_scope=excluded.credit_scope, "
+                  "credited_functions=excluded.credited_functions",
+                  (file_id, rater, decision, note, datetime.now().isoformat(), credit_scope, credited_functions or None))
+        return
+    if credit_scope is not None or credited_functions:
+        sys.exit("ERROR: rater_decisions has no credit_scope column. Run scripts/migrate.py on this database first.")
     c.execute("INSERT INTO rater_decisions (file_id, rater_id, decision, note, timestamp) VALUES (?,?,?,?,?) "
               "ON CONFLICT(file_id, rater_id) WHERE superseded IS NULL DO UPDATE SET decision=excluded.decision, note=excluded.note, "
               "timestamp=excluded.timestamp",
               (file_id, rater, decision, note, datetime.now().isoformat()))
+
+
+def batch_of(c, file_id):
+    if "collection_batch" not in {r[1] for r in c.execute("PRAGMA table_info(raw_files)")}:
+        return None
+    r = c.execute("SELECT collection_batch FROM raw_files WHERE id=?", (file_id,)).fetchone()
+    return r[0] if r else None
+
+
+def ask_credit():
+    """Credit scope and function names of a batch-2 Y decision; None when the rater quits (Q)."""
+    inp = input
+    print(CREDIT_CODEBOOK)
+    while True:
+        ch = inp("Credit scope [W/F/P/X, Q]: ").strip().upper()
+        if ch == "Q":
+            return None
+        if ch in CREDIT_KEYS:
+            break
+    scope = CREDIT_KEYS[ch]
+    names = None
+    if scope == "functions":
+        names = ", ".join(n.strip() for n in inp("Function names the comment gives (comma-separated, "
+                                                   "empty if it names none): ").split(",") if n.strip()) or None
+    return scope, names
 
 
 def require_tables(c, *names):
@@ -159,7 +236,17 @@ def cmd_rate(a):
         new = prev if ch == "K" else ch
         if new not in LABELS:
             print("No earlier decision to keep; choose Y, N or U."); continue
-        save(c, fid, a.rater, new, "recheck" if a.recheck else "")
+        scope = names = None
+        if new == "Y" and batch_of(c, fid) == 2:
+            if ch == "K" and has_credit_columns(c):
+                scope, names = c.execute("SELECT credit_scope, credited_functions FROM rater_decisions WHERE file_id=? "
+                                         "AND rater_id=? AND superseded IS NULL", (fid, a.rater)).fetchone()
+            if scope is None:
+                got = ask_credit()
+                if got is None:
+                    break
+                scope, names = got
+        save(c, fid, a.rater, new, "recheck" if a.recheck else "", scope, names)
         if a.recheck:
             c.execute("INSERT INTO recheck_log VALUES (?,?,?,?,?)", (fid, a.rater, prev, new, datetime.now().isoformat()))
         c.commit(); session += 1
@@ -193,13 +280,18 @@ def cmd_sample(a):
           f"{len(strata)} model x language groups).")
 
 
+EXPORT_COLUMNS = ["file_id", "repo_name", "file_path", "decision", "note", "timestamp", "credit_scope",
+                  "credited_functions"]
+
+
 def cmd_export(a):
     c = connect()
-    rows = c.execute("SELECT d.file_id, r.repo_name, r.file_path, d.decision, d.note, d.timestamp "
+    credit = "d.credit_scope, d.credited_functions" if has_credit_columns(c) else "NULL, NULL"
+    rows = c.execute(f"SELECT d.file_id, r.repo_name, r.file_path, d.decision, d.note, d.timestamp, {credit} "
                      "FROM rater_decisions d JOIN raw_files r ON r.id=d.file_id WHERE d.rater_id=? AND d.superseded IS NULL ORDER BY d.file_id",
                      (a.rater,)).fetchall()
     with open(a.out, "w", newline="") as f:
-        w = csv.writer(f); w.writerow(["file_id", "repo_name", "file_path", "decision", "note", "timestamp"]); w.writerows(rows)
+        w = csv.writer(f); w.writerow(EXPORT_COLUMNS); w.writerows(rows)
     print(f"Exported {len(rows)} ratings for {a.rater} to {a.out}")
 
 
@@ -208,11 +300,25 @@ def cmd_import(a):
     lookup = {(r[1], r[2]): r[0] for r in c.execute("SELECT id, repo_name, file_path FROM raw_files")}
     n = miss = 0
     with open(a.csv) as f:
-        for r in csv.DictReader(f):
-            fid = lookup.get((r["repo_name"], r["file_path"]))  # match by repo+path, not id
-            if fid is None or r["decision"] not in LABELS:
-                miss += 1; continue
-            save(c, fid, a.rater, r["decision"], r.get("note", "")); n += 1
+        rows = list(csv.DictReader(f))
+    # The credit fields of every row are checked before anything is saved (columns absent
+    # in CSV files written before Phase 10: both fields stay NULL).
+    for k, r in enumerate(rows, 2):
+        scope = (r.get("credit_scope") or "").strip() or None
+        names = (r.get("credited_functions") or "").strip() or None
+        if scope is not None and scope not in CREDIT_SCOPES:
+            sys.exit(f"ERROR: {a.csv} line {k}: credit_scope {scope!r} is not one of {', '.join(CREDIT_SCOPES)}. Nothing imported.")
+        if scope is not None and r["decision"] != "Y":
+            sys.exit(f"ERROR: {a.csv} line {k}: credit_scope given for decision {r['decision']!r} (Y only). Nothing imported.")
+        if names and scope != "functions":
+            sys.exit(f"ERROR: {a.csv} line {k}: credited_functions needs credit_scope 'functions'. Nothing imported.")
+    for r in rows:
+        fid = lookup.get((r["repo_name"], r["file_path"]))  # match by repo+path, not id
+        if fid is None or r["decision"] not in LABELS:
+            miss += 1; continue
+        save(c, fid, a.rater, r["decision"], r.get("note", ""),
+             (r.get("credit_scope") or "").strip() or None, (r.get("credited_functions") or "").strip() or None)
+        n += 1
     c.commit()
     print(f"Imported {n} ratings as {a.rater}; {miss} rows could not be matched or had no Y/N/U decision.")
 
@@ -305,6 +411,8 @@ def cmd_exclude(a):
                       (int(r["file_id"]), r["reason"])); n += 1
     c.commit()
     print(f"{n} files marked as excluded:", dict(c.execute("SELECT reason, COUNT(*) FROM corpus_exclusions GROUP BY 1").fetchall()))
+    for reason, text in EXCLUSION_REASONS.items():
+        print(f"  reason '{reason}': {text}")
 
 
 def cmd_summary(a):
