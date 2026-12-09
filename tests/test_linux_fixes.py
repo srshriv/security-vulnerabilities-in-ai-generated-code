@@ -324,8 +324,9 @@ def test_real_rerun_report_replaces_bare_signal(tmp_path):
 
 @needs_formal
 def test_real_replay_bare_signal_is_unexplained(tmp_path):
-    status, reason, _, _ = replay_cbmc.replay(fixture_text("dynamic", "signal_no_report.c"), str(tmp_path))
+    status, reason, _, sb, match = replay_cbmc.replay(fixture_text("dynamic", "signal_no_report.c"), str(tmp_path))
     assert status == "UNEXPLAINED_SIGNAL", reason
+    assert sb is False and match is None
 
 
 # ---------------------------------------------------------------- 6. KLEE and a full /work

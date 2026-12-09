@@ -172,6 +172,11 @@ def _interpret(result, plan):
 
 
 def replay(source, out_dir, plan=None, image=None):
+    """(status, reason, summary, sandbox_failed, match). plan: the dict of
+    c_functions.plan_replay (None: plain replay of main with no input)."""
+    if plan is not None and not isinstance(plan, dict):
+        raise TypeError(f"replay() takes the plan dict of c_functions.plan_replay, not {type(plan).__name__} "
+                        "(the harness string of the old replay_plan form)")
     plan = plan or {}
     harness = plan.get("harness")
     args = list(plan.get("args") or [])

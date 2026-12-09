@@ -482,6 +482,9 @@ def run(run_id=None, resume=None, limit=None):
     conn = config.connect()
     fc.require_view(conn, config.ANALYSIS_SET)
     require_tables(conn)
+    # Phase 11.7: the run's scope (run_scope.py); checked before anything is written, so a bad
+    # --limit (below 1) leaves no started run behind
+    scope = run_scope.scope_set(conn, limit)
     sample, allocation = draw_sample(conn)
     if not sample:
         conn.close()
@@ -501,10 +504,8 @@ def run(run_id=None, resume=None, limit=None):
         f"SELECT program_id, original_content FROM {config.ANALYSIS_SET}")}
     todo = [(pid, lang, tool, m) for pid, lang, tool in sample for m in models if (pid, m["model"]) not in answered]
     skipped = len(sample) * len(models) - len(todo)
-    if limit is not None:
-        # Phase 11.7: the run's scope (run_scope.py), the sampled programs inside it
-        scope = run_scope.scope_set(conn, limit)
-        todo = [t for t in todo if t[0] in scope]
+    if scope is not None:
+        todo = [t for t in todo if t[0] in scope]          # the sampled programs inside the scope
     print(f"LLM security review run {run_id} (mode {config.REVIEW_MODE})")
     print(f"  reviewers: {', '.join(m['provider'] + ':' + m['model'] for m in models)}")
     print(f"  sample: {len(sample)} programs ({sample_csv}); "

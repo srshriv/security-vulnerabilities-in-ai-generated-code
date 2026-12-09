@@ -130,13 +130,36 @@ def test_dataset_exclusion_reason(adb, tmp_path, capsys):
     assert "reason 'dataset'" in capsys.readouterr().out
 
 
+PHASE9_RATER_DECISIONS = """
+CREATE TABLE rater_decisions_phase9 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER REFERENCES raw_files(id),
+    rater_id TEXT,
+    decision TEXT,
+    note TEXT,
+    timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    superseded INTEGER  -- 1 = older duplicate kept for the record; readers use rows where this IS NULL
+);
+INSERT INTO rater_decisions_phase9 (id, file_id, rater_id, decision, note, timestamp, superseded)
+    SELECT id, file_id, rater_id, decision, note, timestamp, superseded FROM rater_decisions;
+DROP TABLE rater_decisions;
+ALTER TABLE rater_decisions_phase9 RENAME TO rater_decisions;
+CREATE UNIQUE INDEX ux_rater_decisions_file_rater ON rater_decisions(file_id, rater_id) WHERE superseded IS NULL;
+"""
+
+
 def test_old_decisions_stay_valid_after_migration(tmp_path, base_db_path):
     p = tmp_path / "old.db"
     shutil.copyfile(base_db_path, p)
     c = sqlite3.connect(str(p))
-    c.execute("ALTER TABLE rater_decisions DROP COLUMN credit_scope")
-    c.execute("ALTER TABLE rater_decisions DROP COLUMN credited_functions")
-    c.commit()
+    # The rater_decisions table of the Phase 9 schema (before credit_scope / credited_functions),
+    # rebuilt with statements every SQLite version runs the same way. ALTER TABLE ... DROP COLUMN
+    # differs by version: Ubuntu 24.04's SQLite 3.45 (and macOS's 3.39) failed on the second drop
+    # with "incomplete input" because a comma inside a comment of the column list cut the
+    # rewritten definition (test_migrate.py::test_schema_comments_inside_tables_have_no_commas).
+    c.executescript(PHASE9_RATER_DECISIONS)
+    assert [r[1] for r in c.execute("PRAGMA table_info(rater_decisions)")] == \
+        ["id", "file_id", "rater_id", "decision", "note", "timestamp", "superseded"]
     # without the new columns: batch-1 rating works, a credit scope asks for the migration
     attrib.save(c, 1, "rater_A", "Y")
     with pytest.raises(SystemExit, match="migrate.py"):

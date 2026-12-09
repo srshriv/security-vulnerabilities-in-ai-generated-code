@@ -493,6 +493,21 @@ database. **None of these fixes has run on the real database or on Linux.**
 - The import list counts programs, not import statements; it gives import names, not PyPI
   distributions, and uses the host Python's `sys.stdlib_module_names` (version recorded).
 
+### Phase 11: Linux round 1
+
+Evidence: `127b420` on Linux, formal and dynamic images built (static C image not yet):
+605 passed, 10 failed, 2 skipped. On macOS every pytest run now uses `.venv` (requirements.txt
+installed, `.venv/bin` on PATH), so only tests needing a Docker image (and CodeQL) skip here.
+
+| # | Failure | Fix |
+|---|---------|-----|
+| 1 | `test_formal.py` real replay tests, `test_linux_fixes.py` replay of a bare signal: old `replay(source, out, harness)` 4-tuple form | Callers build the plan with `c_functions.plan_replay` (as `replay_cbmc.analyse_program` does) and take the 5-tuple; `replay()` raises TypeError for a non-dict plan |
+| 2 | `test_llm_review.py` resume test expected 5 asked programs for `--limit 5` | Expects the 13 programs of the first 5 per language (C 5, JavaScript 3, Python 5) by name |
+| 3 | `limit=0` used as "no limit" | `limit=None`; `run_llm_review.run` checks the limit before it writes the run row (new test) |
+| 4 | Second `DROP COLUMN` on rater_decisions: "incomplete input" (SQLite 3.45.1; reproduced with macOS's 3.39.4) | Cause: dropping the last column, SQLite cuts back to the nearest comma, which was inside a `--` comment of the column list, so `)` ended up commented out. Comments inside column lists of `schema.sql` now carry no comma (rater_decisions, raw_files, dynamic_results; test in `test_migrate.py`). `migrate.py` checked on a Phase 9 database with SQLite 3.39.4. The test builds the Phase 9 table with CREATE / INSERT / DROP / RENAME instead of DROP COLUMN |
+| 5 | Real CBMC: "STDIN_UNCONVERTIBLE: no call of __isoc99_scanf found at line 5" | `replay_inputs.GLIBC_NAMES`: `__isoc99_` / `__isoc23_` + scanf, fscanf, sscanf, vscanf, vfscanf, vsscanf and `_IO_getc` map to the source name; the source is searched for the source name (then the traced one), the trace for the traced one; details record both. Fixture `tests/fixtures/formal/cbmc_trace_isoc99_scanf.xml` (hand-written in CBMC 5.95.1's format with glibc names: no network here to capture a real one) |
+| 6 | `test_static.py:136`: static C image not built | No code change |
+
 ---
 
 ## Not fixable in code (authors must do these)

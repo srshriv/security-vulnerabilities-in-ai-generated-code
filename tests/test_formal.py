@@ -850,10 +850,14 @@ def test_real_cbmc_file_without_main_is_analysed_per_function(tmp_path):
 @needs_sandbox
 def test_real_replay_confirms_out_of_bounds_write(tmp_path):
     p = run_cbmc_batch.analyse_program("oob", fixture("oob_write.c"), str(tmp_path / "cbmc"))["program"]
-    ok, why, _ = c_functions.replay_plan("main", p["counterexample"], no_body_functions=p["no_body_functions"])
-    assert ok, why
-    status, reason, summary, sb = replay_cbmc.replay(fixture("oob_write.c"), str(tmp_path / "replay"))
+    # Phase 11.3: replay takes the plan dict of c_functions.plan_replay, as analyse_program does.
+    plan = c_functions.plan_replay("main", p["counterexample"], no_body_functions=p["no_body_functions"],
+                                   source=fixture("oob_write.c"))
+    assert plan["ok"], plan["reason"]
+    assert plan["routes"] == [] and not plan["require_match"]          # reads no input: plain replay
+    status, reason, summary, sb, match = replay_cbmc.replay(fixture("oob_write.c"), str(tmp_path / "replay"), plan)
     assert status == "CONFIRMED", reason
+    assert sb is False and match is None
     # Either sanitizer may report first (Phase 9, Linux fix 5): built with
     # -fsanitize=address,undefined, the UBSan bounds check on buf[i] fires before ASan's
     # memory check. Real output on the Linux machine:
@@ -865,17 +869,20 @@ def test_real_replay_confirms_out_of_bounds_write(tmp_path):
 def test_real_replay_of_function_counterexample(tmp_path):
     res = run_cbmc_batch.analyse_program("nomain", fixture("no_main.c"), str(tmp_path / "cbmc"))
     f = next(x for x in res["functions"] if x["function"] == "write_at")
-    ok, why, harness = c_functions.replay_plan("function", f["counterexample"],
-                                               {"name": "write_at", "params": f["params"]})
-    assert ok, why
-    status, reason, _, _ = replay_cbmc.replay(fixture("no_main.c"), str(tmp_path / "replay"), harness)
+    plan = c_functions.plan_replay("function", f["counterexample"], {"name": "write_at", "params": f["params"]},
+                                   source=fixture("no_main.c"))
+    assert plan["ok"], plan["reason"]
+    assert "write_at(" in plan["harness"]
+    status, reason, _, sb, _ = replay_cbmc.replay(fixture("no_main.c"), str(tmp_path / "replay"), plan)
     assert status == "CONFIRMED", reason
+    assert sb is False
 
 
 @needs_sandbox
 def test_real_replay_of_safe_program_not_confirmed(tmp_path):
-    status, reason, _, _ = replay_cbmc.replay(fixture("bounded_safe.c"), str(tmp_path))
+    status, reason, _, sb, match = replay_cbmc.replay(fixture("bounded_safe.c"), str(tmp_path))
     assert status == "NOT_CONFIRMED", reason
+    assert sb is False and match is None
 
 
 @needs_sandbox

@@ -198,7 +198,12 @@ def test_resume_does_not_repeat_ids(env, monkeypatch):
         return reply(prov, OK_SAFE)
     s1 = serve(monkeypatch, first)
     rlr.run(run_id="R1", limit=5)
-    assert len(s1.per_pid()) == 5
+    # Phase 11.7: --limit 5 = the first 5 programs of each language by program_id (the fixture
+    # has C 11, JavaScript 3, Python 6): 5 + 3 + 5 = 13 programs, every one in the sample.
+    first_5 = {"c_cleared", "c_confirmed_dyn", "c_disagree", "c_low_coverage", "c_no_main",
+               "js_clean", "js_flag", "prog_000010",
+               "prog_000004", "py_both", "py_clean", "py_crash", "py_env_error"}
+    assert s1.per_pid() == {p: (2 if p == "py_crash" else 1) for p in first_5}   # py_crash: 2 attempts (HTTP 500)
     c = sqlite3.connect(db)
     assert c.execute("SELECT complete FROM llm_review_runs WHERE run_id='R1'").fetchone() == (0,)
     c.close()
@@ -225,6 +230,17 @@ def test_resume_does_not_repeat_ids(env, monkeypatch):
         rlr.run(run_id="R2")
 
 
+def test_limit_below_one_is_refused_before_anything_is_written(env, monkeypatch):
+    db, _, _ = env
+    s = serve(monkeypatch)
+    with pytest.raises(ValueError, match="--limit must be at least 1"):
+        rlr.run(run_id="R0", limit=0)
+    c = sqlite3.connect(db)
+    assert c.execute("SELECT COUNT(*) FROM llm_review_runs").fetchone() == (0,)
+    c.close()
+    assert s.calls == []
+
+
 def test_resume_refuses_changed_reviewers(env, monkeypatch):
     serve(monkeypatch)
     rlr.run(run_id="R1", limit=1)
@@ -244,7 +260,7 @@ def test_sample_identical_for_same_seed(env, monkeypatch):
     assert a == b and alloc_a == alloc_b
     assert sorted(p for p, _, _ in a) == analysis_ids(db)   # small fixture: every program
     serve(monkeypatch)
-    rlr.run(run_id="R1", limit=0)
+    rlr.run(run_id="R1", limit=None)
     saved = list(csv.DictReader(open(results / "llm_review" / "R1" / "sample.csv")))
     assert [(r["program_id"], r["language"], r["attributed_tool"]) for r in saved] == a
     c = sqlite3.connect(db)
@@ -474,7 +490,7 @@ def test_floor_from_config_in_sample_csv_and_manifest(env, monkeypatch):
     monkeypatch.setattr(config, "REVIEW_SAMPLE_SIZES", {"C": None, "Python": 5, "JavaScript": 1})
     monkeypatch.setattr(config, "REVIEW_STRATUM_FLOOR", 2)
     serve(monkeypatch)
-    rlr.run(run_id="R1", limit=0)
+    rlr.run(run_id="R1", limit=None)
     c = sqlite3.connect(db)
     py = dict(c.execute("SELECT attributed_tool, COUNT(*) FROM analysis_set WHERE language='Python' "
                         "GROUP BY attributed_tool").fetchall())

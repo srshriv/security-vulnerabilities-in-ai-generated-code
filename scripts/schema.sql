@@ -15,11 +15,11 @@ CREATE TABLE IF NOT EXISTS raw_files (
     -- synthetic_generate.py only: model ID sent to the API and model ID its reply names
     generator_model_requested TEXT,
     generator_model_reported TEXT,
-    -- collection v2 (FIX_PLAN Phase 10), written only by scripts/import_v2.py:
+    -- collection v2 (FIX_PLAN Phase 10) written only by scripts/import_v2.py:
     -- collection_batch 2; NULL on rows of the first collection (never back-filled).
     -- licence: SPDX id of the repository when the file was retrieved ('NONE' = no licence named).
-    -- phrase_group TOOL / GENERIC (search_keyword is the phrase, ai_tool its attributed tool,
-    -- 'unspecified' for GENERIC); matched_line / matched_line_number: the line that passed the
+    -- phrase_group TOOL / GENERIC (search_keyword is the phrase; ai_tool its attributed tool
+    -- or 'unspecified' for GENERIC); matched_line / matched_line_number: the line that passed the
     -- content check; content_sha256: SHA-256 of the downloaded bytes; staging_candidate_id /
     -- selection_run_id: the staging rows the file came from.
     collection_batch INTEGER,
@@ -297,8 +297,8 @@ CREATE TABLE IF NOT EXISTS dynamic_results (
     functions_covered INTEGER,
     functions_total INTEGER,
     function_coverage_pct REAL,
-    -- Phase 11.5: ENV_ERROR subtype of the program (config.ENV_ERROR_SUBTYPES), the modules
-    -- its ENV_ERROR runs could not import (JSON list), and whether it ran with its project
+    -- Phase 11.5: ENV_ERROR subtype of the program (config.ENV_ERROR_SUBTYPES); the modules
+    -- its ENV_ERROR runs could not import (JSON list); whether it ran with its project
     -- snapshot importable (project_context: SNAPSHOT_FULL / SNAPSHOT_PARTIAL / NONE)
     env_error_subtype TEXT,
     missing_modules TEXT,
@@ -382,10 +382,10 @@ CREATE TABLE IF NOT EXISTS rater_decisions (
     note TEXT,
     timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     superseded INTEGER,  -- 1 = older duplicate kept for the record; readers use rows where this IS NULL
-    -- Phase 10 (collection v2), written only by attrib.py; NULL on earlier decisions:
-    -- credit_scope: how much of the file the AI credit covers (whole_file, functions, part,
-    -- unclear), asked for Y decisions on collection_batch 2 files; credited_functions: the
-    -- function names the comment gives (comma-separated), when credit_scope is functions.
+    -- Phase 10 (collection v2) written only by attrib.py; NULL on earlier decisions:
+    -- credit_scope: how much of the file the AI credit covers (whole_file / functions / part /
+    -- unclear) asked for Y decisions on collection_batch 2 files; credited_functions: the
+    -- function names the comment gives (comma-separated list) when credit_scope is functions.
     credit_scope TEXT,
     credited_functions TEXT
 );

@@ -33,8 +33,12 @@ For argc' > 1 every argv[1..argc'-1] string must be in the trace (input or assig
 Every failure raises ReplayInputError(code, message); codes: FILE_INPUT,
 STDIN_UNCONVERTIBLE, ARGV_UNKNOWN.
 
-The XML shape follows CBMC's XML trace writer and its library models (CBMC 5.95); it is not
-yet checked against real CBMC traces (tests/test_p11_3_replay.py real-tool tests, Linux).
+A real CBMC trace names the call by glibc's symbol (__isoc99_scanf for source text scanf,
+GLIBC_NAMES); the source is searched for the source-level name (source_name), the trace for
+the traced one.
+
+The XML shape follows CBMC's XML trace writer and its library models (CBMC 5.95). The real
+CBMC test (tests/test_p11_3_replay.py, needs_formal, Linux) checks it against real traces.
 """
 import re
 import struct
@@ -43,14 +47,32 @@ from c_functions import integer_value
 
 PROGRAM_FILE = "prog.c"
 
-SCANF_FUNCTIONS = {"scanf": 0, "__isoc99_scanf": 0, "fscanf": 1, "__isoc99_fscanf": 1}
-VSCANF_FUNCTIONS = {"vscanf", "vfscanf", "__isoc99_vscanf", "__isoc99_vfscanf"}
-CHAR_FUNCTIONS = {"getchar": None, "getchar_unlocked": None, "getc": 0, "fgetc": 0, "_IO_getc": 0,
-                  "getc_unlocked": 0}
+# Source-level names (as the program text calls them) -> position of the stream / format.
+SCANF_FUNCTIONS = {"scanf": 0, "fscanf": 1}
+VSCANF_FUNCTIONS = {"vscanf", "vfscanf"}
+CHAR_FUNCTIONS = {"getchar": None, "getchar_unlocked": None, "getc": 0, "fgetc": 0, "getc_unlocked": 0}
 LINE_FUNCTIONS = {"fgets": 2, "gets": None}
 BLOCK_FUNCTIONS = {"read": 0, "fread": 3}
-STDIN_FUNCTIONS = set(SCANF_FUNCTIONS) | VSCANF_FUNCTIONS | set(CHAR_FUNCTIONS) | set(LINE_FUNCTIONS) | \
+# Names under which a call appears in a real CBMC trace when the source says the key's
+# value. CBMC preprocesses with gcc and glibc's <stdio.h>, whose declarations carry an asm
+# label: in C99 or later mode scanf is the symbol __isoc99_scanf (glibc >= 2.7), and with
+# C2x/C23 features (glibc >= 2.38) __isoc23_scanf; likewise for the whole scanf family.
+# Older glibc defines getc as the macro _IO_getc. Seen on Linux (Phase 11, round 1):
+# "no call of __isoc99_scanf found at line 5" for source text scanf(...).
+_ISO_SCANF = ("scanf", "fscanf", "sscanf", "vscanf", "vfscanf", "vsscanf")
+GLIBC_NAMES = {f"{prefix}{name}": name for prefix in ("__isoc99_", "__isoc23_") for name in _ISO_SCANF}
+GLIBC_NAMES["_IO_getc"] = "getc"
+
+
+def source_name(function):
+    """The name the program text uses for a function named `function` in a CBMC trace."""
+    return GLIBC_NAMES.get(function, function)
+
+
+_SOURCE_STDIN = set(SCANF_FUNCTIONS) | VSCANF_FUNCTIONS | set(CHAR_FUNCTIONS) | set(LINE_FUNCTIONS) | \
     set(BLOCK_FUNCTIONS)
+# Every name (source-level or glibc's) of a function that reads stdin.
+STDIN_FUNCTIONS = _SOURCE_STDIN | {g for g, name in GLIBC_NAMES.items() if name in _SOURCE_STDIN}
 # Functions whose values come from a file (never replayed: FILE_INPUT).
 FILE_FUNCTIONS = {"fopen", "fopen64", "fdopen", "freopen", "open", "open64", "openat"}
 
@@ -299,8 +321,9 @@ def _is_program_object(step, library):
 
 
 def _return_value(window, after, function, call_line):
+    names = {f"{function}#return_value", f"{source_name(function)}#return_value"}
     for st in window:
-        if st["kind"] == "assign" and (st.get("identifier") or "") == f"{function}#return_value":
+        if st["kind"] == "assign" and (st.get("identifier") or "") in names:
             v = integer_value(st["value"], st.get("binary"), 64, True)
             if v is not None:
                 return v
@@ -339,7 +362,7 @@ def stdin_reads(steps):
 
 
 def _library_scopes(window, function):
-    scopes = {function}
+    scopes = {function, source_name(function)}
     for st in window:
         if st["kind"] == "call" and st.get("function"):
             scopes.add(st["function"])
@@ -348,19 +371,26 @@ def _library_scopes(window, function):
 
 def stdin_bytes(ce, source):
     """(stdin bytes, details) for a counterexample whose trace reads input, or raises
-    ReplayInputError. details: [{function, line, bytes, return_value}] per read."""
+    ReplayInputError. details: [{function (source name), trace_function, line, bytes,
+    return_value, read}] per read."""
     reads = stdin_reads((ce or {}).get("steps") or [])
     data, details, eof = b"", [], False
     for k, rd in enumerate(reads):
-        fn, line = rd["function"], rd["line"]
-        if fn in FILE_FUNCTIONS:
-            raise ReplayInputError("FILE_INPUT", f"the trace opens a file ({fn} at line {line})")
+        traced, line = rd["function"], rd["line"]
+        if traced in FILE_FUNCTIONS:
+            raise ReplayInputError("FILE_INPUT", f"the trace opens a file ({traced} at line {line})")
+        # The source says scanf where the trace says __isoc99_scanf (GLIBC_NAMES); a program
+        # may also call the glibc name itself.
+        fn = source_name(traced)
         args = call_arguments(source, line, fn)
+        if args is None and fn != traced:
+            args = call_arguments(source, line, traced)
         if args is None:
-            raise ReplayInputError("STDIN_UNCONVERTIBLE", f"no call of {fn} found at line {line} of the source")
-        lib = _library_scopes(rd["window"], fn)
+            shown = fn if fn == traced else f"{fn} (trace: {traced})"
+            raise ReplayInputError("STDIN_UNCONVERTIBLE", f"no call of {shown} found at line {line} of the source")
+        lib = _library_scopes(rd["window"], traced)
         targets = [st for st in rd["window"] if st["kind"] == "assign" and _is_program_object(st, lib)]
-        ret = _return_value(rd["window"], rd["after"], fn, line)
+        ret = _return_value(rd["window"], rd["after"], traced, line)
         if fn in VSCANF_FUNCTIONS:
             raise ReplayInputError("STDIN_UNCONVERTIBLE", f"{fn}: the format comes from the caller")
         piece = None
@@ -447,7 +477,8 @@ def stdin_bytes(ce, source):
             raise ReplayInputError("STDIN_UNCONVERTIBLE", f"{fn} at line {line} reads after an end of input")
         eof = eof or eof_here
         data += piece
-        details.append({"function": fn, "line": line, "bytes": len(piece), "return_value": ret, "read": k})
+        details.append({"function": fn, "trace_function": traced, "line": line, "bytes": len(piece),
+                        "return_value": ret, "read": k})
     return data, details
 
 

@@ -102,7 +102,8 @@ def test_trace_steps_keep_call_sites_in_order():
 def test_scanf_values_become_stdin_bytes():
     data, details = ri.stdin_bytes(ce_of(scanf_steps()), SCANF_SRC)
     assert data == b"9 ab\n"
-    assert details == [{"function": "scanf", "line": 5, "bytes": 5, "return_value": 2, "read": 0}]
+    assert details == [{"function": "scanf", "trace_function": "scanf", "line": 5, "bytes": 5, "return_value": 2,
+                        "read": 0}]
     plan = c_functions.plan_replay("main", ce_of(scanf_steps()), source=SCANF_SRC)
     assert plan["ok"] and plan["stdin"] == b"9 ab\n" and plan["routes"] == ["stdin"] and plan["require_match"]
     assert plan["place"] == {"file": "prog.c", "line": 6, "how": "failure"} and plan["property_class"] == "array_bounds"
@@ -345,6 +346,91 @@ def test_confirmation_sources():
     states["dynamic"] = "FLAGGED"
     assert build_pillar_matrix.confirmation_sources("C", states, dict(rec, sanitizer_crash=1),
                                                     "whole_program_plus_functions") == ["fuzzing", "cbmc_replay"]
+
+
+# ---------------------------------------------------------------- glibc names in real traces (Phase 11, Linux round 1)
+
+REAL_SCANF_XML = os.path.join(os.path.dirname(__file__), "fixtures", "formal", "cbmc_trace_isoc99_scanf.xml")
+
+
+def real_format_ce(old="__isoc99_scanf", new="__isoc99_scanf"):
+    with open(REAL_SCANF_XML, encoding="utf-8") as f:
+        return parse_cbmc_xml.classify(f.read().replace(old, new))["counterexample"]
+
+
+def test_glibc_names_map_to_source_names():
+    for prefix in ("__isoc99_", "__isoc23_"):
+        for name in ("scanf", "fscanf", "sscanf", "vscanf", "vfscanf", "vsscanf"):
+            assert ri.source_name(prefix + name) == name
+    assert ri.source_name("_IO_getc") == "getc" and ri.source_name("scanf") == "scanf"
+    assert {"__isoc99_scanf", "__isoc23_scanf", "__isoc99_fscanf", "__isoc23_vfscanf", "_IO_getc"} <= ri.STDIN_FUNCTIONS
+    assert "__isoc99_sscanf" not in ri.STDIN_FUNCTIONS                  # reads a string, not stdin
+    assert {"__isoc23_scanf", "__isoc23_sscanf"} <= config.REPLAY_NONDET_FUNCTIONS
+
+
+@pytest.mark.parametrize("traced", ["__isoc99_scanf", "__isoc23_scanf"])
+def test_real_format_trace_with_glibc_scanf_name_becomes_stdin_bytes(traced):
+    ce = real_format_ce(new=traced)
+    calls = [(s["function"], s["file"], s["line"]) for s in ce["steps"] if s["kind"] == "call"]
+    assert (traced, "prog.c", 5) in calls and ce["called_functions"] == ["main", traced, "vfscanf"]
+    data, details = ri.stdin_bytes(ce, SCANF_SRC)
+    assert data == b"9 ab\n"
+    assert details == [{"function": "scanf", "trace_function": traced, "line": 5, "bytes": 5, "return_value": 2,
+                        "read": 0}]
+    plan = c_functions.plan_replay("main", ce, source=SCANF_SRC)
+    assert plan["ok"], plan["reason"]
+    assert plan["stdin"] == b"9 ab\n" and plan["routes"] == ["stdin"] and plan["require_match"]
+    assert plan["place"] == {"file": "prog.c", "line": 6, "how": "failure"} and plan["property_class"] == "array_bounds"
+
+
+def test_real_format_trace_return_value_mismatch_is_still_refused():
+    ce = real_format_ce()
+    for st in ce["steps"]:
+        if st.get("identifier") == "__isoc99_scanf#return_value":
+            st["value"], st["binary"] = "1", None
+    with pytest.raises(ri.ReplayInputError) as e:
+        ri.stdin_bytes(ce, SCANF_SRC)
+    assert "scanf at line 5 returns 1 of 2" in e.value.message
+
+
+def test_glibc_name_without_a_source_call_names_both():
+    with pytest.raises(ri.ReplayInputError) as e:
+        ri.stdin_bytes(real_format_ce(), SCANF_SRC.replace("scanf(", "my_read("))
+    assert e.value.code == "STDIN_UNCONVERTIBLE"
+    assert "no call of scanf (trace: __isoc99_scanf) found at line 5" in e.value.message
+
+
+def test_source_that_calls_the_glibc_name_itself():
+    src = SCANF_SRC.replace("scanf(", "__isoc99_scanf(")
+    assert ri.stdin_bytes(real_format_ce(), src)[0] == b"9 ab\n"
+
+
+def test_glibc_fscanf_and_getc_names():
+    src = 'int main(void){\n int n; FILE *f = 0;\n fscanf(stdin, "%d", &n);\n fscanf(f, "%d", &n);\n}\n'
+    steps = [call("__isoc99_fscanf", 3), assign("main::1::n", "7", func="vfscanf", file="<builtin-library-vfscanf>"),
+             assign("__isoc99_fscanf#return_value", "1", func="__isoc99_fscanf"), ret("__isoc99_fscanf", 3)]
+    assert ri.stdin_bytes(ce_of(steps), src) == (b"7\n", [{"function": "fscanf", "trace_function": "__isoc99_fscanf",
+                                                          "line": 3, "bytes": 2, "return_value": 1, "read": 0}])
+    steps = [call("__isoc99_fscanf", 4), ret("__isoc99_fscanf", 4)]
+    with pytest.raises(ri.ReplayInputError) as e:
+        ri.stdin_bytes(ce_of(steps), src)
+    assert e.value.code == "FILE_INPUT" and "reads from f" in e.value.message
+    src = 'int main(void){\n char b[4];\n int c = getc(stdin);\n b[c] = 1;\n}\n'
+    steps = [call("_IO_getc", 3), assign("_IO_getc#return_value", "66", func="_IO_getc"), ret("_IO_getc", 3)]
+    assert ri.stdin_bytes(ce_of(steps), src)[0] == b"B"
+
+
+def test_replay_refuses_the_old_harness_string():
+    with pytest.raises(TypeError, match="plan dict of c_functions.plan_replay"):
+        replay_cbmc.replay("int main(void){return 0;}\n", "/nonexistent", "int main(void) { f(1); }\n")
+
+
+@needs_dynamic_image
+def test_real_stdin_replay_of_the_real_format_trace(tmp_path):
+    plan = c_functions.plan_replay("main", real_format_ce(), source=SCANF_SRC)
+    st, reason, _, sb, match = replay_cbmc.replay(SCANF_SRC, str(tmp_path / "r"), plan,
+                                                  image=config.DYNAMIC_SANDBOX_IMAGE)
+    assert (st, sb) == ("CONFIRMED", False) and match["matched"], (st, reason, match)
 
 
 # ---------------------------------------------------------------- real CBMC (Linux)

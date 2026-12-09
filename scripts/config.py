@@ -419,7 +419,8 @@ REPLAY_ENV = {"ASAN_OPTIONS": "detect_leaks=0:abort_on_error=0:symbolize=1",
 # replayed (HARNESS_ERROR). Functions without a body in the program are treated alike.
 REPLAY_NONDET_FUNCTIONS = frozenset("""
 scanf fscanf sscanf vscanf vfscanf vsscanf __isoc99_scanf __isoc99_fscanf __isoc99_sscanf
-__isoc99_vscanf __isoc99_vfscanf __isoc99_vsscanf
+__isoc99_vscanf __isoc99_vfscanf __isoc99_vsscanf __isoc23_scanf __isoc23_fscanf __isoc23_sscanf
+__isoc23_vscanf __isoc23_vfscanf __isoc23_vsscanf
 getchar getc fgetc _IO_getc getc_unlocked getchar_unlocked fgets gets getline getdelim
 fread read pread recv recvfrom recvmsg fopen fdopen open
 getenv secure_getenv rand random rand_r drand48 lrand48 mrand48 srand

@@ -189,3 +189,22 @@ def test_migrate_replaces_one_row_per_program_dynamic_key(db, tmp_path):
         c.execute("INSERT INTO dynamic_results (program_id, run_id) VALUES ('prog_000004', 'R2')")
     assert c.execute("SELECT atheris_exception_type FROM dynamic_results WHERE run_id IS NULL").fetchall() == [("OLD",)]
     c.close()
+
+
+def test_schema_comments_inside_tables_have_no_commas():
+    """SQLite keeps each CREATE TABLE text with its comments and rewrites that text on ALTER
+    TABLE. Dropping the last column, it cuts back from the column name to the nearest comma.
+    SQLite 3.45.1 (Ubuntu 24.04) and 3.39.4 (macOS) find a comma inside a "--" comment there,
+    so the closing parenthesis ends up in the comment: "error in table rater_decisions after drop
+    column: incomplete input" (Phase 11, Linux round 1). Comments in a column list carry no comma."""
+    import config
+    c = sqlite3.connect(":memory:")
+    with open(os.path.join(config.SCRIPTS_DIR, "schema.sql"), encoding="utf-8") as f:
+        c.executescript(f.read())
+    bad = []
+    for name, sql in c.execute("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL"):
+        for line in sql[sql.index("("):].splitlines():
+            if "--" in line and "," in line.split("--", 1)[1]:
+                bad.append(f"{name}: {line.strip()}")
+    c.close()
+    assert bad == []

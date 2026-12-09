@@ -1,0 +1,123 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  CBMC 5.95.1 XML output (cbmc prog.c - -xml-ui - -trace - -unwind 10 - -unwinding-assertions
+  - -bounds-check - -pointer-check - -signed-overflow-check - -div-by-zero-check) for
+  tests/test_p11_3_replay.py SCANF_SRC, in the format of real traces on Linux (glibc 2.35):
+  the source says scanf, but gcc's preprocessing with glibc's <stdio.h> makes the call
+  __isoc99_scanf, so the trace names __isoc99_scanf (the Phase 11 Linux run failed on exactly
+  this: "no call of __isoc99_scanf found at line 5 of the source"). Locations carry
+  working-directory; library functions are in <builtin-library-NAME>; the havoc of the scanf
+  targets happens inside CBMC's vfscanf model.
+
+  Written by hand from that run's error and CBMC's trace format; not captured from a CBMC run
+  (no CBMC on the development machine). tests/test_p11_3_replay.py::
+  test_real_cbmc_scanf_trace_replays_through_stdin checks real CBMC on Linux.
+-->
+<cprover>
+<program>CBMC 5.95.1 (cbmc-5.95.1)</program>
+<message type="STATUS-MESSAGE"><text>CBMC version 5.95.1 (cbmc-5.95.1) 64-bit x86_64 linux</text></message>
+<message type="STATUS-MESSAGE"><text>Parsing prog.c</text></message>
+<message type="STATUS-MESSAGE"><text>Converting</text></message>
+<message type="STATUS-MESSAGE"><text>Type-checking prog</text></message>
+<message type="STATUS-MESSAGE"><text>Generating GOTO Program</text></message>
+<message type="STATUS-MESSAGE"><text>Adding CPROVER library (x86_64)</text></message>
+<message type="STATUS-MESSAGE"><text>Removal of function pointers and virtual functions</text></message>
+<message type="STATUS-MESSAGE"><text>Generic Property Instrumentation</text></message>
+<message type="STATUS-MESSAGE"><text>Running with 8 object bits, 56 offset bits (default)</text></message>
+<message type="STATUS-MESSAGE"><text>Starting Bounded Model Checking</text></message>
+<message type="STATUS-MESSAGE"><text>Runtime Symex: 0.00542s</text></message>
+<message type="STATUS-MESSAGE"><text>Passing problem to propositional reduction</text></message>
+<message type="STATUS-MESSAGE"><text>Running propositional reduction</text></message>
+<message type="STATUS-MESSAGE"><text>SAT checker: instance is SATISFIABLE</text></message>
+<result property="main.array_bounds.1" status="SUCCESS"/>
+<result property="main.array_bounds.2" status="FAILURE">
+  <goto_trace>
+    <assignment assignment_type="state" base_name="__CPROVER_dead_object" display_name="__CPROVER_dead_object" hidden="true" identifier="__CPROVER_dead_object" mode="C" step_nr="2" thread="0">
+      <location file="&lt;built-in-additions&gt;" line="9" working-directory="/work/in"/>
+      <full_lhs>__CPROVER_dead_object</full_lhs>
+      <full_lhs_value binary="0000000000000000000000000000000000000000000000000000000000000000">NULL</full_lhs_value>
+    </assignment>
+    <assignment assignment_type="state" base_name="stdin" display_name="stdin" hidden="true" identifier="stdin" mode="C" step_nr="12" thread="0">
+      <location file="&lt;builtin-library-stdin&gt;" line="1" working-directory="/work/in"/>
+      <full_lhs>stdin</full_lhs>
+      <full_lhs_value binary="0000001100000000000000000000000000000000000000000000000000000000">&amp;stdin_file$object</full_lhs_value>
+    </assignment>
+    <function_call hidden="false" step_nr="18" thread="0">
+      <function display_name="main" identifier="main">
+        <location file="prog.c" function="main" line="2" working-directory="/work/in"/>
+      </function>
+      <location file="&lt;built-in-additions&gt;" line="0" working-directory="/work/in"/>
+    </function_call>
+    <assignment assignment_type="state" base_name="n" display_name="n" hidden="false" identifier="main::1::n" mode="C" step_nr="21" thread="0">
+      <location file="prog.c" function="main" line="3" working-directory="/work/in"/>
+      <full_lhs>n</full_lhs>
+      <full_lhs_value binary="00000000000000000000000000000000">0</full_lhs_value>
+    </assignment>
+    <function_call hidden="false" step_nr="24" thread="0">
+      <function display_name="__isoc99_scanf" identifier="__isoc99_scanf">
+        <location file="&lt;builtin-library-__isoc99_scanf&gt;" function="__isoc99_scanf" line="5" working-directory="/work/in"/>
+      </function>
+      <location file="prog.c" function="main" line="5" working-directory="/work/in"/>
+    </function_call>
+    <assignment assignment_type="actual_parameter" base_name="format" display_name="__isoc99_scanf::format" hidden="false" identifier="__isoc99_scanf::format" mode="C" step_nr="25" thread="0">
+      <location file="prog.c" function="main" line="5" working-directory="/work/in"/>
+      <full_lhs>format</full_lhs>
+      <full_lhs_value binary="0000010000000000000000000000000000000000000000000000000000000000">"%d %7s"</full_lhs_value>
+    </assignment>
+    <assignment assignment_type="state" base_name="list" display_name="__isoc99_scanf::1::list" hidden="true" identifier="__isoc99_scanf::1::list" mode="C" step_nr="28" thread="0">
+      <location file="&lt;builtin-library-__isoc99_scanf&gt;" function="__isoc99_scanf" line="8" working-directory="/work/in"/>
+      <full_lhs>list</full_lhs>
+      <full_lhs_value binary="0000010100000000000000000000000000000000000000000000000000000000">&amp;va_arg_array$object</full_lhs_value>
+    </assignment>
+    <function_call hidden="false" step_nr="30" thread="0">
+      <function display_name="vfscanf" identifier="vfscanf">
+        <location file="&lt;builtin-library-vfscanf&gt;" function="vfscanf" line="3" working-directory="/work/in"/>
+      </function>
+      <location file="&lt;builtin-library-__isoc99_scanf&gt;" function="__isoc99_scanf" line="9" working-directory="/work/in"/>
+    </function_call>
+    <assignment assignment_type="state" base_name="result" display_name="vfscanf::1::result" hidden="false" identifier="vfscanf::1::result" mode="C" step_nr="35" thread="0">
+      <location file="&lt;builtin-library-vfscanf&gt;" function="vfscanf" line="8" working-directory="/work/in"/>
+      <full_lhs>result</full_lhs>
+      <full_lhs_value binary="00000000000000000000000000000010">2</full_lhs_value>
+    </assignment>
+    <assignment assignment_type="state" base_name="n" display_name="n" hidden="false" identifier="main::1::n" mode="C" step_nr="41" thread="0">
+      <location file="&lt;builtin-library-vfscanf&gt;" function="vfscanf" line="21" working-directory="/work/in"/>
+      <full_lhs>n</full_lhs>
+      <full_lhs_value binary="00000000000000000000000000001001">9</full_lhs_value>
+    </assignment>
+    <assignment assignment_type="state" base_name="name" display_name="name" hidden="false" identifier="main::1::name" mode="C" step_nr="47" thread="0">
+      <location file="&lt;builtin-library-vfscanf&gt;" function="vfscanf" line="21" working-directory="/work/in"/>
+      <full_lhs>name</full_lhs>
+      <full_lhs_value>{ 'a', 'b', 0, 0, 0, 0, 0, 0 }</full_lhs_value>
+    </assignment>
+    <function_return hidden="false" step_nr="52" thread="0">
+      <function display_name="vfscanf" identifier="vfscanf">
+        <location file="&lt;builtin-library-vfscanf&gt;" function="vfscanf" line="3" working-directory="/work/in"/>
+      </function>
+      <location file="&lt;builtin-library-vfscanf&gt;" function="vfscanf" line="25" working-directory="/work/in"/>
+    </function_return>
+    <assignment assignment_type="state" base_name="result" display_name="__isoc99_scanf::1::result" hidden="false" identifier="__isoc99_scanf::1::result" mode="C" step_nr="54" thread="0">
+      <location file="&lt;builtin-library-__isoc99_scanf&gt;" function="__isoc99_scanf" line="9" working-directory="/work/in"/>
+      <full_lhs>result</full_lhs>
+      <full_lhs_value binary="00000000000000000000000000000010">2</full_lhs_value>
+    </assignment>
+    <assignment assignment_type="state" base_name="__isoc99_scanf#return_value" display_name="__isoc99_scanf#return_value" hidden="true" identifier="__isoc99_scanf#return_value" mode="C" step_nr="57" thread="0">
+      <location file="&lt;builtin-library-__isoc99_scanf&gt;" function="__isoc99_scanf" line="11" working-directory="/work/in"/>
+      <full_lhs>__isoc99_scanf#return_value</full_lhs>
+      <full_lhs_value binary="00000000000000000000000000000010">2</full_lhs_value>
+    </assignment>
+    <function_return hidden="false" step_nr="58" thread="0">
+      <function display_name="__isoc99_scanf" identifier="__isoc99_scanf">
+        <location file="&lt;builtin-library-__isoc99_scanf&gt;" function="__isoc99_scanf" line="5" working-directory="/work/in"/>
+      </function>
+      <location file="&lt;builtin-library-__isoc99_scanf&gt;" function="__isoc99_scanf" line="11" working-directory="/work/in"/>
+    </function_return>
+    <failure hidden="false" property="main.array_bounds.2" reason="array 'b' upper bound in b[(signed long int)n]" step_nr="61" thread="0">
+      <location file="prog.c" function="main" line="6" working-directory="/work/in"/>
+    </failure>
+  </goto_trace>
+</result>
+<result property="main.pointer_dereference.1" status="SUCCESS"/>
+<message type="STATUS-MESSAGE"><text>VERIFICATION FAILED</text></message>
+<cprover-status>FAILURE</cprover-status>
+</cprover>
