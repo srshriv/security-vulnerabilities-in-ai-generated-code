@@ -810,3 +810,42 @@ def collection_phrases():
            for w in COLLECTION_TOOL_WORDINGS for name, tool in COLLECTION_TOOL_NAMES.items()]
     out += [(p, "GENERIC", COLLECTION_GENERIC_TOOL) for p in COLLECTION_GENERIC_PHRASES]
     return out
+
+# ---------------------------------------------------------------------------
+# Collection v2 (Phase 10, item 2): search, staging database
+# ---------------------------------------------------------------------------
+# The collector writes only to the staging database, never to the corpus database. The
+# staging database (and the project snapshots, item 6) must be outside the repository:
+# scripts refuse a path inside REPO_ROOT. Set COLLECTION_STAGING_DB to choose the file.
+COLLECTION_DATA_DIR = os.path.abspath(os.path.expanduser(
+    os.environ.get("COLLECTION_DATA_DIR", "~/vuln-study-data/collection_v2")))
+COLLECTION_STAGING_DB = os.path.abspath(os.path.expanduser(
+    os.environ.get("COLLECTION_STAGING_DB", os.path.join(COLLECTION_DATA_DIR, "staging.db"))))
+
+# Languages of collection v2 and the file extension searched for each
+# (code search qualifier extension:<ext>).
+COLLECTION_LANGUAGES = {"C": "c", "Python": "py", "JavaScript": "js"}
+
+# GitHub code search lists at most 1,000 results per query. A query that reports more is
+# split by file size (size:LO..HI, bytes) until every part reports at most this many.
+COLLECTION_SEARCH_RESULT_LIMIT = 1000
+COLLECTION_SEARCH_PER_PAGE = 100
+# GitHub code search indexes only files smaller than 384 KB. A split query covers
+# 0..COLLECTION_SEARCH_SIZE_MAX in halves, plus one part size:>COLLECTION_SEARCH_SIZE_MAX so
+# the parts together cover everything the unsplit query could return.
+COLLECTION_SEARCH_SIZE_MAX = 384 * 1024
+
+# GitHub API through the authenticated gh CLI (gh api). Code search allows 10 requests per
+# minute; other REST calls 5,000 per hour.
+GH_MIN_INTERVAL_SECONDS = {"search": 7.0, "core": 0.75}
+GH_CALL_TIMEOUT_SECONDS = 120
+# Network errors, gh failures without an HTTP reply and HTTP 5xx are retried this many times
+# in all, waiting GH_RETRY_BACKOFF_SECONDS * 2**(attempt-1) between tries; then the step
+# stops with an error (and can be resumed).
+GH_MAX_ATTEMPTS = 6
+GH_RETRY_BACKOFF_SECONDS = 5
+# Rate-limit refusals (HTTP 403/429 with rate-limit headers or a "rate limit" message) are
+# waited out; more than this many waits in a row for one request stops the step.
+GH_MAX_RATE_LIMIT_WAITS = 30
+# Wait for a secondary rate limit that sends neither Retry-After nor a reset time.
+GH_SECONDARY_LIMIT_WAIT_SECONDS = 60

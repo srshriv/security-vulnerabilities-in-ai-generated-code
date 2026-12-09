@@ -1,0 +1,157 @@
+"""
+fake_github.py - a mocked GitHub for the collection v2 tests (FIX_PLAN Phase 10).
+
+FakeGitHub.run(args, timeout) stands in for running `gh api -i -X GET PATH -f k=v ...`
+and answers from an in-memory index, in the shape `gh api -i` prints (status line,
+headers, blank line, body). No network is used.
+
+Endpoints:
+  search/code                            q = '"<phrase>" extension:<ext>[ size:A..B| size:>N]'
+  repos/O/R                              repository metadata
+  repos/O/R/contents/PATH  -f ref=SHA    raw file content (Accept: application/vnd.github.raw)
+  repos/O/R/commits/REF                  {"sha": ...}
+  repos/O/R/git/trees/SHA -f recursive=1 tree listing
+  repos/O/R/tarball/SHA                  archive bytes
+
+Failures can be scripted with fail_next: a list of "network", "5xx", "ratelimit",
+"secondary" consumed one per call.
+"""
+import json
+import re
+import urllib.parse
+from dataclasses import dataclass, field
+
+Q_RE = re.compile(r'^"(?P<phrase>[^"]+)" extension:(?P<ext>\w+)(?: size:(?:(?P<lo>\d+)\.\.(?P<hi>\d+)|>(?P<gt>\d+)))?$')
+
+
+@dataclass
+class FakeFile:
+    repo: str
+    path: str
+    sha: str
+    content: bytes
+    phrases: tuple          # phrases the fake search index matches this file for
+    size: int = None
+
+    def __post_init__(self):
+        if self.size is None:
+            self.size = len(self.content)
+
+
+@dataclass
+class FakeRepo:
+    name: str
+    license: str = "MIT"      # spdx id, or None for no licence
+    size_kb: int = 10
+    default_branch: str = "main"
+    stars: int = 0
+    head_sha: str = None
+    tree: list = field(default_factory=list)       # [(path, bytes)] at every commit
+    tarball: bytes = b"TARBALL"
+
+
+def reply(status, body, headers=None):
+    head = f"HTTP/2.0 {status} X\r\n" + "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
+    if not isinstance(body, bytes):
+        body = json.dumps(body).encode()
+    return head.encode() + b"\r\n" + body
+
+
+class FakeGitHub:
+    def __init__(self, files=(), repos=(), clock=None):
+        self.files = list(files)
+        self.repos = {r.name: r for r in repos}
+        self.fail_next = []
+        self.calls = []
+        self.clock = clock
+
+    def add(self, f):
+        self.files.append(f)
+
+    def repo(self, name):
+        if name not in self.repos:
+            self.repos[name] = FakeRepo(name)
+        return self.repos[name]
+
+    # --- the gh runner -------------------------------------------------------------
+    def run(self, args, timeout):
+        assert args[:5] == ["gh", "api", "-i", "-X", "GET"], args
+        path = args[5]
+        params, accept = {}, None
+        i = 6
+        while i < len(args):
+            if args[i] == "-f":
+                k, v = args[i + 1].split("=", 1)
+                params[k] = v
+            elif args[i] == "-H":
+                accept = args[i + 1].split(":", 1)[1].strip()
+            i += 2
+        self.calls.append((path, params))
+        if self.fail_next:
+            kind = self.fail_next.pop(0)
+            if kind == "network":
+                return 1, b"", b"error connecting to api.github.com"
+            if kind == "5xx":
+                return 1, reply(502, {"message": "Bad Gateway"}), b""
+            if kind == "ratelimit":
+                return 1, reply(403, {"message": "API rate limit exceeded"},
+                                {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "0"}), b""
+            if kind == "secondary":
+                return 1, reply(403, {"message": "You have exceeded a secondary rate limit"},
+                                {"Retry-After": "1"}), b""
+        out = self.route(path, params, accept)
+        return (0 if out.startswith(b"HTTP/2.0 2") else 1), out, b""
+
+    def route(self, path, params, accept):
+        if path == "search/code":
+            return self.search(params)
+        m = re.match(r"^repos/([^/]+/[^/]+)(?:/(.*))?$", path)
+        if not m:
+            return reply(404, {"message": "Not Found"})
+        name, rest = m.group(1), m.group(2)
+        if name not in self.repos and not any(f.repo == name for f in self.files):
+            return reply(404, {"message": "Not Found"})
+        repo = self.repo(name)
+        if rest is None:
+            return reply(200, {"full_name": name, "stargazers_count": repo.stars, "size": repo.size_kb,
+                               "default_branch": repo.default_branch,
+                               "license": {"spdx_id": repo.license} if repo.license else None})
+        if rest.startswith("contents/"):
+            fpath = urllib.parse.unquote(rest[len("contents/"):])
+            ref = params.get("ref")
+            for f in self.files:
+                if f.repo == name and f.path == fpath and f.sha == ref:
+                    return reply(200, f.content)
+            for p, data in repo.tree:
+                if p == fpath and ref in (repo.head_sha, None):
+                    return reply(200, data)
+            return reply(404, {"message": "Not Found"})
+        if rest.startswith("commits/"):
+            if repo.head_sha is None:
+                return reply(404, {"message": "No commit found"})
+            return reply(200, {"sha": repo.head_sha})
+        if rest.startswith("git/trees/"):
+            return reply(200, {"sha": rest.split("/")[-1], "truncated": False,
+                               "tree": [{"path": p, "type": "blob", "size": len(d)} for p, d in repo.tree]})
+        if rest.startswith("tarball/"):
+            return reply(200, repo.tarball)
+        return reply(404, {"message": "Not Found"})
+
+    def search(self, params):
+        m = Q_RE.match(params["q"])
+        assert m, params["q"]
+        phrase, ext = m.group("phrase"), m.group("ext")
+        hits = [f for f in self.files if phrase in f.phrases and f.path.endswith("." + ext)]
+        if m.group("lo") is not None:
+            lo, hi = int(m.group("lo")), int(m.group("hi"))
+            hits = [f for f in hits if lo <= f.size <= hi]
+        elif m.group("gt") is not None:
+            hits = [f for f in hits if f.size > int(m.group("gt"))]
+        hits.sort(key=lambda f: (f.repo, f.path))
+        per, page = int(params.get("per_page", 30)), int(params.get("page", 1))
+        if per * page > 1000 and per * (page - 1) >= 1000:
+            return reply(422, {"message": "Cannot access beyond the first 1000 results"})
+        chunk = hits[per * (page - 1): per * page]
+        items = [{"path": f.path, "repository": {"full_name": f.repo},
+                  "html_url": f"https://github.com/{f.repo}/blob/{f.sha}/{f.path}"} for f in chunk]
+        return reply(200, {"total_count": len(hits), "incomplete_results": False, "items": items})
