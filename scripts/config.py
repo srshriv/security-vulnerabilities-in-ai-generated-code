@@ -293,12 +293,25 @@ def formal_run_dir(run_id):
 
 
 def klee_output_dir(run_id, program_id, function=None):
-    """KLEE --output-dir of one program (or of one function harness). The only
-    place KLEE output is written to or read from."""
+    """Host directory that holds the files klee_runner.py brings back from the sandbox for
+    one program (or one function harness): build.log, klee.log, *.rc and KLEE's own
+    output directory KLEE_OUT_DIR_NAME below it."""
     parts = [formal_run_dir(run_id), "klee", program_id]
     if function:
         parts.append(function)
     return os.path.join(*parts)
+
+
+# Name of KLEE's --output-dir inside the sandbox work directory; klee_runner.py copies it
+# back under klee_output_dir(), so the .ktest files are in klee_tests_dir() (Phase 11.1:
+# klee_seed_prep.py looked one level too high and found none).
+KLEE_OUT_DIR_NAME = "klee-out"
+
+
+def klee_tests_dir(run_id, program_id, function=None):
+    """KLEE's output directory (test*.ktest, test*.err, info) of one program / harness.
+    The only place .ktest files are read from."""
+    return os.path.join(klee_output_dir(run_id, program_id, function), KLEE_OUT_DIR_NAME)
 
 
 # CBMC. Status values stored in formal_results.cbmc_status:

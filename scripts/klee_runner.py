@@ -24,7 +24,8 @@ Results (formal_results; per function also formal_function_results):
   klee_error    JSON list of KLEE error kinds (test*.<kind>.err), [] when KLEE found none,
                 NULL when KLEE did not finish
   klee_test_cases, klee_paths_explored   from the KLEE output; NULL when not measured
-KLEE output directories: config.klee_output_dir(run_id, program_id[, function]).
+KLEE output: config.klee_output_dir(run_id, program_id[, function]) holds the logs; KLEE's
+own output directory (.ktest files) is below it, config.klee_tests_dir(...).
 cbmc_* columns are never touched; programs with cbmc_status NOT_RUN are skipped.
 
 Exits 2 when the sandbox is unavailable; 1 when sandbox calls that failed after their retry
@@ -67,7 +68,7 @@ def posix_args():
 def klee_command(posix):
     """The exact KLEE command line run in the sandbox (recorded in the formal manifest).
     posix: whole program with symbolic arguments and stdin; else a function harness."""
-    parts = ["klee", "--output-dir=klee-out", f"--max-time={config.KLEE_MAX_TIME_SECONDS}s",
+    parts = ["klee", f"--output-dir={config.KLEE_OUT_DIR_NAME}", f"--max-time={config.KLEE_MAX_TIME_SECONDS}s",
              *config.KLEE_BOUND_OPTIONS, "--libc=uclibc", "--posix-runtime", "prog.bc"]
     if posix:
         parts.append(posix_args())
@@ -107,14 +108,15 @@ def interpret(result, out_dir):
         return res, False
     log = _text(files, "klee.log") or ""
     klee_rc = (_text(files, "klee.rc") or "").strip()
-    info = _text(files, "klee-out/info")
+    out = config.KLEE_OUT_DIR_NAME + "/"
+    info = _text(files, out + "info")
     if _NO_MAIN.search(log):
         res.update(status="NO_ENTRY_POINT", error_text=log[-1500:])
         return res, False
     if klee_rc != "0" or info is None:
         res.update(status="TOOL_ERROR", error_text=f"klee exit {klee_rc or '?'}: {log[-3000:]}")
         return res, False
-    names = [p.split("/", 1)[1] for p in files if p.startswith("klee-out/") and "/" not in p.split("/", 1)[1]]
+    names = [p[len(out):] for p in files if p.startswith(out) and "/" not in p[len(out):]]
     m = _PATHS.search(info) or _PATHS.search(log)
     res.update(status="OK",
                errors=sorted({mm.group(1) for n in names for mm in [_ERR.match(n)] if mm}),
@@ -127,7 +129,7 @@ def run_klee(source, out_dir, posix, image=None):
     r = sandbox.run(image or config.FORMAL_SANDBOX_IMAGE, ["sh", "run.sh"],
                     {"prog.c": source, "run.sh": run_script(posix)},
                     timeout=BUILD_TIMEOUT_SECONDS + config.KLEE_MAX_TIME_SECONDS + config.KLEE_TIMEOUT_GRACE_SECONDS,
-                    outputs=("build.rc", "build.log", "klee.rc", "klee.log", "klee-out"))
+                    outputs=("build.rc", "build.log", "klee.rc", "klee.log", config.KLEE_OUT_DIR_NAME))
     return interpret(r, out_dir)
 
 

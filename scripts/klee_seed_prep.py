@@ -10,8 +10,12 @@ For every C program of the formal run (cbmc_status other than NOT_RUN):
     symbolic stdin object ("stdin") become one seed. seed_type = 'klee'.
   * otherwise (no KLEE run, no test cases, no stdin object): the fixed seeds in
     DEFAULT_SEEDS are written. seed_type = 'default'.
+The .ktest files are read from config.klee_tests_dir() (KLEE's output directory
+klee-out/ below config.klee_output_dir()). A program whose number of .ktest files differs
+from the klee_test_cases klee_runner.py stored is reported (problems; exit 1).
 Seeds go to results/formal/<run_id>/afl_seeds/<program_id>/ with seeds.json
-(seed_type, files, number of .ktest files read); index.json lists every program.
+(seed_type, files, number of .ktest files read); index.json lists every program with its
+seed type and number of .ktest files read, and the total.
 Nothing is written to the database. Pure Python: no tool is run.
 """
 import argparse
@@ -70,11 +74,21 @@ def read_ktest(data):
             "objects": objects}
 
 
-def seeds_for(run_id, pid, entry, status):
-    """(seed_type, [bytes], ktests_read, problems)."""
+def seeds_for(run_id, pid, entry, status, expected_tests=None):
+    """(seed_type, [bytes], ktests_read, problems).
+
+    The .ktest files are read from config.klee_tests_dir(run_id, pid): KLEE's own output
+    directory, which klee_runner.py copies back below config.klee_output_dir(). When
+    klee_runner.py counted test cases (expected_tests, formal_results.klee_test_cases)
+    and a different number of .ktest files is found there, that is recorded as a problem
+    (Phase 11.1: a wrong directory gave 0 seeds for every program without an error)."""
     seeds, problems, ktests = [], [], []
     if entry == "posix" and status == "OK":
-        ktests = sorted(glob.glob(os.path.join(config.klee_output_dir(run_id, pid), "*.ktest")))
+        tests_dir = config.klee_tests_dir(run_id, pid)
+        ktests = sorted(glob.glob(os.path.join(tests_dir, "*.ktest")))
+        if expected_tests is not None and expected_tests != len(ktests):
+            problems.append(f"klee_runner.py counted {expected_tests} test case(s), but {len(ktests)} .ktest "
+                            f"file(s) are in {tests_dir}")
         for kt in ktests:
             with open(kt, "rb") as f:
                 try:
@@ -98,7 +112,7 @@ def main(argv=None):
 
     conn = config.connect(a.db, read_only=True)
     run_id = fc.current_run(conn)
-    rows = conn.execute("SELECT program_id, klee_entry, klee_status FROM formal_results WHERE run_id=? "
+    rows = conn.execute("SELECT program_id, klee_entry, klee_status, klee_test_cases FROM formal_results WHERE run_id=? "
                         "AND cbmc_status != 'NOT_RUN' ORDER BY program_id", (run_id,)).fetchall()
     conn.close()
     if a.limit:
@@ -109,8 +123,8 @@ def main(argv=None):
             sys.exit(f"ERROR: {root} exists; use --replace to write the seeds again.")
         shutil.rmtree(root)
     index, bad = {}, 0
-    for pid, entry, status in rows:
-        seed_type, seeds, n_kt, problems = seeds_for(run_id, pid, entry, status)
+    for pid, entry, status, expected in rows:
+        seed_type, seeds, n_kt, problems = seeds_for(run_id, pid, entry, status, expected)
         d = os.path.join(root, pid)
         os.makedirs(d)
         files = []
@@ -123,13 +137,15 @@ def main(argv=None):
                 "klee_entry": entry, "klee_status": status, "problems": problems}
         with open(os.path.join(d, "seeds.json"), "w") as f:
             json.dump(meta, f, indent=2)
-        index[pid] = {"seed_type": seed_type, "seeds": len(files), "problems": len(problems)}
+        index[pid] = {"seed_type": seed_type, "seeds": len(files), "ktests_read": n_kt,
+                      "klee_test_cases": expected, "problems": len(problems)}
         bad += bool(problems)
-    with open(os.path.join(root, "index.json"), "w") as f:
-        json.dump({"run_id": run_id, "programs": index}, f, indent=2)
     n_klee = sum(1 for v in index.values() if v["seed_type"] == "klee")
+    n_ktests = sum(v["ktests_read"] for v in index.values())
+    with open(os.path.join(root, "index.json"), "w") as f:
+        json.dump({"run_id": run_id, "ktests_read": n_ktests, "programs": index}, f, indent=2)
     print(f"Seeds for {len(index)} programs of formal run {run_id}: klee={n_klee}, "
-          f"default={len(index) - n_klee}. Written to {root}")
+          f"default={len(index) - n_klee}; {n_ktests} .ktest file(s) read. Written to {root}")
     if bad:
         print(f"ERROR: unreadable .ktest files for {bad} program(s); see seeds.json 'problems'.", file=sys.stderr)
         return 1

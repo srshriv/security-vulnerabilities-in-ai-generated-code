@@ -330,7 +330,7 @@ def test_read_ktest():
 
 
 def test_seed_type_klee_or_default(results_dir):
-    d = config.klee_output_dir("R1", "prog_000001")
+    d = config.klee_tests_dir("R1", "prog_000001")
     os.makedirs(d)
     with open(os.path.join(d, "test000001.ktest"), "wb") as f:
         f.write(ktest_bytes([("stdin", b"hello"), ("stdin-stat", b"\x00" * 8)]))
