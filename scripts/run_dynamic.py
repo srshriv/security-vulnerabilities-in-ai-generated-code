@@ -20,7 +20,10 @@ Programs: every program of analysis_set in the chosen languages.
        (seed_type 'default').
     4. Every seed, up to config.DYNAMIC_MAX_REPLAY_CRASHES crash inputs and
        config.DYNAMIC_MAX_REPLAY_HANGS hang inputs are run again with symbolized
-       sanitizer output and a config.DYNAMIC_EXEC_TIMEOUT_SECONDS limit.
+       sanitizer output and a config.DYNAMIC_EXEC_TIMEOUT_SECONDS limit. A replay killed
+       by a signal without a sanitizer report is run config.SIGNAL_RERUNS more times
+       (deduplicate_crashes.resolve_reruns): a re-run's report is used, else the input is
+       UNEXPLAINED_SIGNAL (never a crash; counts in exec_details).
        deduplicate_crashes.py reads each report: CWE from the sanitizer error type
        only, crashes grouped by the top program frames. An AFL++ crash input that does
        not crash again is counted, not reported as a crash.
@@ -30,8 +33,9 @@ Programs: every program of analysis_set in the chosen languages.
        "out of N existing" figure). When both are present they must agree, else
        coverage_status EDGES_TOTAL_MISMATCH. edge_coverage_pct = edges hit /
        edges_total; NULL (with coverage_status) when either is unknown.
-    Status: CRASH, else TIMEOUT (a replay exceeded the limit), else FUZZ_ERROR
-    (afl-fuzz failed), else NO_CRASH.
+    Status: CRASH, else UNEXPLAINED_SIGNAL (an input gave only bare signals), else
+    TIMEOUT (a replay exceeded the limit), else FUZZ_ERROR (afl-fuzz failed), else
+    NO_CRASH.
   C not in analysis_set_c_runnable: NOT_RUNNABLE.
   Python with compile_status SYNTAX_OK, one container per program: python3 prog.py under
     coverage.py with config.PYTHON_HEADLESS_ENV (Qt offscreen, SDL dummy, matplotlib Agg),
@@ -78,6 +82,9 @@ SHOWMAP_MAP_SIZE_RE = re.compile(r"Captured \d+ tuples \(map size (\d+)")
 CRASH_TIME_RE = re.compile(r"time:(\d+)")
 MAP_LINE_RE = re.compile(r"^\d+:\d+$")
 TRACEBACK = "Traceback (most recent call last):"
+# grep -E pattern of a sanitizer report in a replay's stderr (as deduplicate_crashes reads it).
+SANITIZER_MARKERS = "ERROR: AddressSanitizer|runtime error: |SUMMARY: (AddressSanitizer|UndefinedBehaviorSanitizer)"
+RERUN_RE = re.compile(r"\.r\d+$")
 EXC_LINE_RE = re.compile(r"([A-Za-z_][\w.]*)(?::|$)")
 SYNTAX_OK = "SYNTAX_OK"
 
@@ -113,7 +120,7 @@ def new_row(pid, language, compile_status, run_id):
 def c_wall_timeout(n_seeds, fuzz_seconds):
     replays = n_seeds + config.DYNAMIC_MAX_REPLAY_CRASHES + config.DYNAMIC_MAX_REPLAY_HANGS
     return (3 * config.DYNAMIC_BUILD_TIMEOUT_SECONDS + fuzz_seconds + config.DYNAMIC_AFL_GRACE_SECONDS
-            + replays * (config.DYNAMIC_EXEC_TIMEOUT_SECONDS + 3))
+            + replays * (1 + config.SIGNAL_RERUNS) * (config.DYNAMIC_EXEC_TIMEOUT_SECONDS + 3))
 
 
 def c_driver(fuzz_seconds):
@@ -131,11 +138,26 @@ def c_driver(fuzz_seconds):
 R=res
 mkdir -p $R/replay $R/crashes $R/hangs
 cap() {{ head -c 200000 "$1" >"$2"; rm -f "$1"; }}
-replay() {{
+run1() {{
   s=$(date +%s%N)
   env {replay_env} timeout -k 2 {t} ./prog <"$1" >/dev/null 2>$R/replay/.tmp
-  echo $? >$R/replay/$2.rc
+  rc=$?
+  echo $rc >$R/replay/$2.rc
   echo $(( ($(date +%s%N) - s) / 1000000 )) >$R/replay/$2.ms
+}}
+replay() {{
+  run1 "$1" "$2"
+  # killed by a signal without a sanitizer report: run again (Linux fix 4b)
+  if [ $rc -gt 128 ] && [ $rc -le 192 ] && ! grep -qE '{SANITIZER_MARKERS}' $R/replay/.tmp; then
+    cap $R/replay/.tmp $R/replay/$2.err
+    k=1
+    while [ $k -le {config.SIGNAL_RERUNS} ]; do
+      run1 "$1" "$2.r$k"
+      cap $R/replay/.tmp $R/replay/$2.r$k.err
+      k=$((k+1))
+    done
+    return
+  fi
   cap $R/replay/.tmp $R/replay/$2.err
 }}
 timeout -k 5 {b} {cc} {cflags} -c prog.c -o prog.o >$R/.build 2>&1
@@ -224,17 +246,22 @@ def interpret_c(files, row):
                    coverage_status="NOT_RUN")
         return row
 
+    def report(base):
+        rc = _int(files, f"replay/{base}.rc")
+        ms = _int(files, f"replay/{base}.ms")
+        return dd.parse_report(_text(files, f"replay/{base}.err"), rc, _replay_timed_out(rc, ms))
+
     reports = []
     for name in sorted(files):
-        if name.startswith("replay/") and name.endswith(".rc"):
+        if name.startswith("replay/") and name.endswith(".rc") and not RERUN_RE.search(name[:-3]):
             base = name[len("replay/"):-3]
-            rc = _int(files, name)
-            ms = _int(files, f"replay/{base}.ms")
-            rep = dd.parse_report(_text(files, f"replay/{base}.err"), rc, _replay_timed_out(rc, ms))
-            reports.append((base, rep))
+            reruns = [report(f"{base}.r{k}") for k in range(1, config.SIGNAL_RERUNS + 1)
+                      if f"replay/{base}.r{k}.rc" in files]
+            reports.append((base, dd.resolve_reruns(report(base), reruns)))
     stacks = dd.group_stacks(reports)
     crashed = {n for n, r in reports if r["outcome"] == "CRASH"}
     timeouts = {n for n, r in reports if r["outcome"] == "TIMEOUT"}
+    unexplained = {n: r["rerun_counts"] for n, r in reports if r["outcome"] == "UNEXPLAINED_SIGNAL"}
     fuzz_rc = _int(files, "fuzz.rc")
 
     index = {}
@@ -247,6 +274,9 @@ def interpret_c(files, row):
 
     if stacks:
         status, err = "CRASH", None
+    elif unexplained:
+        status, err = "UNEXPLAINED_SIGNAL", (f"{len(unexplained)} input(s) killed by a signal without a sanitizer "
+                                             f"report on every run: {json.dumps(unexplained, sort_keys=True)}")[:4000]
     elif timeouts:
         status, err = "TIMEOUT", None
     elif fuzz_rc != 0:
@@ -295,13 +325,16 @@ def interpret_c(files, row):
         "hang_inputs_replayed": sum(1 for n, _ in reports if n.startswith("hang_")),
         "hang_inputs_timed_out": sum(1 for n in timeouts if n.startswith("hang_")),
         "replay_timeouts": sorted(timeouts),
+        "unexplained_signals": unexplained,
+        "reports_from_rerun": sorted(n for n, r in reports if r.get("rerun")),
         "edges_total_source": total_source, "edge_map_sizes": map_sizes,
         "unmapped_error_types": sorted({et for s in stacks for et in s["error_types"]
                                         if config.UNMAPPED_CWE in s["cwes"]}),
     }
     row.update(
         exec_status=status, exec_error=err, inputs_run=len(reports),
-        outcome_counts={o: sum(1 for _, r in reports if r["outcome"] == o) for o in ("CRASH", "TIMEOUT", "NO_CRASH")},
+        outcome_counts={o: sum(1 for _, r in reports if r["outcome"] == o)
+                        for o in ("CRASH", "UNEXPLAINED_SIGNAL", "TIMEOUT", "NO_CRASH")},
         crash_stacks=stacks,
         dynamic_cwes=sorted({c for s in stacks for c in s["cwes"] if c != config.UNMAPPED_CWE}),
         confirmed_crash_count=len(stacks), unique_crash_hashes=[s["stack_hash"] for s in stacks],
@@ -628,7 +661,9 @@ def upsert(conn, row):
     conn.commit()
 
 
-def preflight(languages, image=None):
+def preflight(languages, image=None, self_test=True):
+    """Tool versions for the manifest, or exit 2. For C, the sanitizer start-up self-test
+    (sandbox.require_sanitizer_self_test) must pass; its result is recorded."""
     image = image or config.DYNAMIC_SANDBOX_IMAGE
     ok, reason = sandbox.check(image)
     if not ok:
@@ -639,6 +674,8 @@ def preflight(languages, image=None):
     if "C" in languages:
         tools["afl-clang-fast"] = sandbox.tool_version(image, [config.DYNAMIC_C_CC, "--version"])
         tools["llvm-symbolizer"] = sandbox.tool_version(image, ["llvm-symbolizer", "--version"])
+        if self_test:
+            tools["sanitizer_self_test"] = sandbox.require_sanitizer_self_test("dynamic")
     if "Python" in languages:
         tools["python3"] = sandbox.tool_version(image, ["python3", "--version"])
         tools["coverage"] = sandbox.tool_version(image, ["python3", "-m", "coverage", "--version"])

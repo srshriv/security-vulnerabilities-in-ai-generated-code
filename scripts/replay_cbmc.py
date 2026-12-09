@@ -21,11 +21,14 @@ For every SAT program of the current formal run (run_cbmc_batch.py):
      limit of config.REPLAY_TIMEOUT_SECONDS (environment config.REPLAY_ENV).
   3. formal_results.asan_harness_result:
        CONFIRMED      ASan or UBSan printed a report
+       UNEXPLAINED_SIGNAL  the run was killed by a signal without a sanitizer report, and
+                      so were all config.SIGNAL_RERUNS re-runs (a re-run's report gives
+                      CONFIRMED); never CONFIRMED. The reason holds the counts.
        NOT_CONFIRMED  the program finished without a sanitizer report
        HARNESS_ERROR  not replayable, or the build failed (not_confirmed_reason says why)
        TIMEOUT        the run exceeded its limit
-     For 'functions' programs: CONFIRMED if any SAT function is confirmed, else TIMEOUT,
-     NOT_CONFIRMED, HARNESS_ERROR in that order; per function in
+     For 'functions' programs: CONFIRMED if any SAT function is confirmed, else
+     UNEXPLAINED_SIGNAL, TIMEOUT, NOT_CONFIRMED, HARNESS_ERROR in that order; per function in
      formal_function_results.replay_result.
 Build and run logs: results/formal/<run_id>/replay/<program_id>[/<function>]/.
 
@@ -49,14 +52,34 @@ _SANITIZER = re.compile(r"ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer|Le
 _SUMMARY = re.compile(r"^(SUMMARY: .*|.*runtime error:.*)$", re.MULTILINE)
 
 
+SANITIZER_MARKERS = "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer)|runtime error:"
+RERUN_OUTPUTS = tuple(f"run.r{k}.{ext}" for k in range(1, config.SIGNAL_RERUNS + 1) for ext in ("rc", "err"))
+
+
 def run_script():
     cc = " ".join([config.REPLAY_CC, *config.REPLAY_CFLAGS])
+    t = config.REPLAY_TIMEOUT_SECONDS
     return (f"{cc} prog.c -o prog >build.log 2>&1\n"
             "echo $? >build.rc\n"
             "if [ \"$(cat build.rc)\" = 0 ]; then\n"
-            f"  timeout --kill-after=2 {config.REPLAY_TIMEOUT_SECONDS} ./prog </dev/null >run.out 2>run.err\n"
-            "  echo $? >run.rc\n"
+            f"  timeout --kill-after=2 {t} ./prog </dev/null >run.out 2>run.err\n"
+            "  rc=$?\n"
+            "  echo $rc >run.rc\n"
+            "  # killed by a signal without a sanitizer report: run again (Linux fix 4b)\n"
+            f"  if [ $rc -gt 128 ] && [ $rc -le 192 ] && ! grep -qE '{SANITIZER_MARKERS}' run.err; then\n"
+            f"    for k in $(seq 1 {config.SIGNAL_RERUNS}); do\n"
+            f"      timeout --kill-after=2 {t} ./prog </dev/null >/dev/null 2>run.r$k.err\n"
+            "      echo $? >run.r$k.rc\n"
+            "    done\n"
+            "  fi\n"
             "fi\n")
+
+
+def _is_signal(rc):
+    try:
+        return 128 < int(rc) <= 128 + 64
+    except (TypeError, ValueError):
+        return False
 
 
 def interpret(result):
@@ -75,6 +98,18 @@ def interpret(result):
     if _SANITIZER.search(err):
         m = _SUMMARY.search(err)
         return "CONFIRMED", None, (m.group(1).strip()[:500] if m else None), False
+    if _is_signal(run_rc) and run_rc != "137":
+        counts = {f"exit {run_rc}": 1}
+        for k in range(1, config.SIGNAL_RERUNS + 1):
+            rrc, rerr = f.get(f"run.r{k}.rc", "").strip(), f.get(f"run.r{k}.err", "")
+            if _SANITIZER.search(rerr):
+                m = _SUMMARY.search(rerr)
+                note = f"[re-run {k} after exit {run_rc}]"
+                return "CONFIRMED", None, (f"{m.group(1).strip()[:450]} {note}" if m else note), False
+            key = f"exit {rrc or '?'}"
+            counts[key] = counts.get(key, 0) + 1
+        return ("UNEXPLAINED_SIGNAL", f"killed by signal {int(run_rc) - 128} without a sanitizer report; outcomes "
+                f"of {1 + config.SIGNAL_RERUNS} runs: {json.dumps(counts, sort_keys=True)}", None, False)
     if run_rc in ("124", "137"):
         return "TIMEOUT", f"run exceeded {config.REPLAY_TIMEOUT_SECONDS} s", None, False
     return "NOT_CONFIRMED", f"program exited with status {run_rc or '?'} without a sanitizer report", None, False
@@ -83,8 +118,10 @@ def interpret(result):
 def replay(source, out_dir, harness=None, image=None):
     files = {"prog.c": source + ("\n" + harness if harness else ""), "run.sh": run_script()}
     r = sandbox.run(image or config.FORMAL_SANDBOX_IMAGE, ["sh", "run.sh"], files,
-                    timeout=config.REPLAY_BUILD_TIMEOUT_SECONDS + config.REPLAY_TIMEOUT_SECONDS + 10,
-                    outputs=("build.rc", "build.log", "run.rc", "run.out", "run.err"), env=config.REPLAY_ENV)
+                    timeout=(config.REPLAY_BUILD_TIMEOUT_SECONDS
+                             + (1 + config.SIGNAL_RERUNS) * (config.REPLAY_TIMEOUT_SECONDS + 3) + 10),
+                    outputs=("build.rc", "build.log", "run.rc", "run.out", "run.err") + RERUN_OUTPUTS,
+                    env=config.REPLAY_ENV)
     os.makedirs(out_dir, exist_ok=True)
     sandbox.write_outputs(r, out_dir)
     if harness:
@@ -95,7 +132,7 @@ def replay(source, out_dir, harness=None, image=None):
 
 def combine(results):
     """Program result from per-function results [(status, reason, summary)]."""
-    for want in ("CONFIRMED", "TIMEOUT", "NOT_CONFIRMED"):
+    for want in ("CONFIRMED", "UNEXPLAINED_SIGNAL", "TIMEOUT", "NOT_CONFIRMED"):
         hits = [r for r in results if r[0] == want]
         if hits:
             return want, (None if want == "CONFIRMED" else "; ".join(r[1] for r in hits if r[1])[:4000]), hits[0][2]
@@ -191,7 +228,8 @@ def main(argv=None):
         print(f"ERROR: sandbox unavailable ({reason}); nothing was replayed.", file=sys.stderr)
         return 2
     tools = {"image": image, "base_image": (sandbox.image_info(image) or {}).get("base_image"),
-             "cc": sandbox.tool_version(image, [config.REPLAY_CC, "--version"])}
+             "cc": sandbox.tool_version(image, [config.REPLAY_CC, "--version"]),
+             "sanitizer_self_test": sandbox.require_sanitizer_self_test("formal")}
     root = os.path.join(config.formal_run_dir(run_id), "replay")
     if os.path.exists(root):
         if not a.replace:

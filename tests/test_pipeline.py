@@ -44,6 +44,7 @@ def ready(full_db, tmp_path, monkeypatch):
                         ("DYNAMIC_RUNS_DIR", results / "dynamic"), ("LLM_REVIEW_RUNS_DIR", results / "llm_review")):
         monkeypatch.setattr(config, name, str(value))
     monkeypatch.setattr(sandbox, "check", lambda image: (True, None))
+    monkeypatch.setattr(sandbox, "sanitizer_self_test", lambda stage: {"stage": stage, "ok": True})
     monkeypatch.setattr(run_static, "preflight", lambda languages: {})
     monkeypatch.setattr(config, "REVIEWER_MODELS", FINAL)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")

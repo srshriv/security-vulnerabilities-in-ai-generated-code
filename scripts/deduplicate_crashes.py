@@ -5,13 +5,15 @@ them by stack (dynamic pillar, used by run_dynamic.py).
 parse_report(stderr, rc, timed_out)
     One replay of a C program built with ASan + UBSan (config.DYNAMIC_C_CFLAGS),
     run with config.DYNAMIC_REPLAY_ENV. Returns a dict with
-      outcome       CRASH (sanitizer report, or killed by a signal), TIMEOUT (the run
-                    exceeded its limit) or NO_CRASH (anything else, any exit code)
+      outcome       CRASH (sanitizer report), TIMEOUT (the run exceeded its limit),
+                    UNEXPLAINED_SIGNAL (killed by a signal without a sanitizer report:
+                    never a crash, see resolve_reruns) or NO_CRASH (anything else, any
+                    exit code)
       sanitizer     'ASan' / 'UBSan' / None
       error_type    sanitizer error type, from the report's SUMMARY line (e.g.
                     stack-buffer-overflow, SEGV, signed-integer-overflow), or from the
                     ERROR line when there is no SUMMARY; 'signal:<n>' for a signal
-                    without a report
+                    without a report (UNEXPLAINED_SIGNAL)
       access        'read' / 'write' for ASan memory errors, else None
       cwe           from config.SANITIZER_CWE_MAP_FILE (asan_to_cwe.json) by error type
                     only (UBSan types are looked up as 'UBSan:<type>'); UNMAPPED when
@@ -21,6 +23,12 @@ parse_report(stderr, rc, timed_out)
                     the program, as 'function file:line'
       stack_hash    first 16 hex digits of SHA-256 over program_frames; a crash with no
                     program frame is keyed by its error type instead
+
+resolve_reruns(report, reruns)
+    Phase 9 decision (Linux fix 4b): in a sanitizer build a signal exit without a sanitizer
+    report is never CRASH. Such an input is run config.SIGNAL_RERUNS more times; the first
+    re-run with a sanitizer report replaces the report, else the result stays
+    UNEXPLAINED_SIGNAL with the counts of every outcome.
 
 group_stacks(reports)
     De-duplicates CRASH reports by stack_hash.
@@ -114,9 +122,10 @@ def parse_report(stderr, rc, timed_out):
         if rep["sanitizer"] == "ASan":
             acc = ACCESS_RE.search(stderr)
             rep["access"] = acc.group(1).lower() if acc else None
-    elif rc is not None and 128 < rc <= 128 + 64:
-        rep["outcome"] = "CRASH"
+    elif is_signal(rc):
+        rep["outcome"] = "UNEXPLAINED_SIGNAL"
         rep["error_type"] = f"signal:{rc - 128}"
+        return rep
     else:
         return rep
 
@@ -129,6 +138,26 @@ def parse_report(stderr, rc, timed_out):
     key = "\n".join(rep["program_frames"]) if rep["program_frames"] else f"no-program-frame:{rep['error_type']}"
     rep["stack_hash"] = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
     return rep
+
+
+def is_signal(rc):
+    """True for the shell's exit status of a process killed by a signal (128 + n)."""
+    return rc is not None and 128 < rc <= 128 + 64
+
+
+def resolve_reruns(report, reruns):
+    """Final report of one input whose first run gave `report`; reruns: reports of the
+    re-runs (config.SIGNAL_RERUNS of them when the first run was UNEXPLAINED_SIGNAL)."""
+    if report["outcome"] != "UNEXPLAINED_SIGNAL":
+        return report
+    runs = [report] + list(reruns)
+    counts = {}
+    for r in runs:
+        counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
+    for i, r in enumerate(reruns, 1):
+        if r["outcome"] == "CRASH" and r["sanitizer"] is not None:
+            return dict(r, rerun=i, first_run_exit_code=report["exit_code"], rerun_counts=counts)
+    return dict(report, rerun_counts=counts, reruns=len(reruns))
 
 
 def group_stacks(reports):

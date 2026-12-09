@@ -216,6 +216,37 @@ SANDBOX_MAX_OUTPUT_BYTES = 512 * 1024 * 1024
 # Image label holding the digest-pinned base image a sandbox image was built from.
 SANDBOX_BASE_IMAGE_LABEL = "org.vuln-study.base-image"
 
+# Sanitizer start-up self-test (Phase 9, Linux fix 4a). Before a step runs sanitizer
+# builds, a trivial program is built in the sandbox like the corpus programs (dynamic:
+# DYNAMIC_C_CC + DYNAMIC_C_CFLAGS; formal: REPLAY_CC + REPLAY_CFLAGS) and started
+# SANITIZER_SELF_TEST_STARTS times. Any failed start refuses the run: with high mmap ASLR
+# entropy (kernel vm.mmap_rnd_bits=32) sanitizer runtimes die at start-up with a bare
+# SIGSEGV (Linux test: 8 of 40 starts; 0 of 40 after vm.mmap_rnd_bits=28). The sysctl is
+# not readable without root, so the behaviour is tested, not the setting.
+SANITIZER_SELF_TEST_STARTS = 50
+SANITIZER_SELF_TEST_SOURCE = """#include <stdlib.h>
+#include <string.h>
+int main(void) {
+    char stack[64];
+    char *heap = malloc(64);
+    if (!heap) return 2;
+    memset(stack, 1, sizeof(stack));
+    memcpy(heap, stack, sizeof(stack));
+    int r = heap[63] - 1;
+    free(heap);
+    return r;
+}
+"""
+SANITIZER_SELF_TEST_FIX = ("This is the known start-up failure of sanitizer runtimes under high mmap ASLR "
+                           "entropy. On the host run 'sudo sysctl -w vm.mmap_rnd_bits=28' (persist it with "
+                           "'echo vm.mmap_rnd_bits=28 | sudo tee /etc/sysctl.d/90-mmap-rnd-bits.conf'), "
+                           "then start again. See README.md (Install).")
+# In a sanitizer build, a run killed by a signal without a sanitizer report is never a
+# crash (Phase 9, Linux fix 4b): the input is run SIGNAL_RERUNS more times; a re-run's
+# sanitizer report is used if there is one, else the result is UNEXPLAINED_SIGNAL with
+# the counts of every outcome (run_dynamic.py, replay_cbmc.py).
+SIGNAL_RERUNS = 3
+
 # ---------------------------------------------------------------------------
 # Formal pillar (run_cbmc_batch.py, klee_runner.py, replay_cbmc.py,
 # run_calibration.py, formal_summary.py)
@@ -282,6 +313,8 @@ KLEE_SYM_BUFFER_BYTES = 64             # per pointer parameter of a function har
 # Replay of CBMC counterexamples (replay_cbmc.py): the program is built with
 # REPLAY_CC REPLAY_CFLAGS and run in the sandbox. formal_results.asan_harness_result:
 #   CONFIRMED      an ASan or UBSan report was printed
+#   UNEXPLAINED_SIGNAL  killed by a signal without a sanitizer report on the run and on
+#                  each of SIGNAL_RERUNS re-runs (never CONFIRMED; counts in the reason)
 #   NOT_CONFIRMED  the program ran to completion without a sanitizer report
 #   HARNESS_ERROR  the counterexample cannot be replayed or the build failed (reason kept)
 #   TIMEOUT        the run exceeded REPLAY_TIMEOUT_SECONDS
@@ -337,7 +370,11 @@ def dynamic_run_dir(run_id):
 # run, so it is left out of every denominator, counted separately, and its dynamic pillar
 # state is NOT_RUN.
 #   C (AFL++, stdin):
-#     CRASH          a replayed AFL++ crash input or seed gives a sanitizer report or a signal
+#     CRASH          a replayed AFL++ crash input or seed gives a sanitizer report (a bare
+#                    signal is never a crash: SIGNAL_RERUNS)
+#     UNEXPLAINED_SIGNAL  no crash; an input was killed by a signal without a sanitizer
+#                    report on its first run and on every re-run (counts kept). Not
+#                    executed: the program did not run as built (pillar state NOT_RUN)
 #     TIMEOUT        no crash; a replayed hang input exceeds DYNAMIC_EXEC_TIMEOUT_SECONDS
 #     NO_CRASH       afl-fuzz ran for DYNAMIC_AFL_SECONDS; no crash and no observed timeout
 #     FUZZ_ERROR     afl-fuzz failed and no seed crashed (error text kept); never clean

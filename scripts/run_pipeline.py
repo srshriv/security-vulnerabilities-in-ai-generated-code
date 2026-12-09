@@ -65,6 +65,8 @@ import config
 import sandbox
 
 STAGES = config.PIPELINE_STAGES
+# Sanitizer self-test results of the last preflight() ({stage: result}), for the manifest.
+SELF_TESTS = {}
 README = "README.md"
 
 
@@ -152,6 +154,14 @@ def preflight(db_path, stages):
             if not ok:
                 hint = "" if "docker build" in reason else f"; build the image with 'docker build -t {image} {directory}'"
                 problems.append(f"The {stage} stage needs the Docker sandbox: {reason}{hint}. Docker must be running.")
+                continue
+            # Sanitizer start-up self-test (Linux fix 4a); the result goes into the manifest.
+            res = SELF_TESTS[stage] = sandbox.sanitizer_self_test(stage)
+            if not res["ok"]:
+                problems.append(f"Sanitizer self-test of the {stage} stage failed in {image}: "
+                                + (res["error"] or f"{res['failed']} of {res['starts']} starts of a trivial "
+                                   f"{res['compiler']} sanitizer build failed (exit codes {res['exit_codes']}). "
+                                   + config.SANITIZER_SELF_TEST_FIX))
     if "probe" in stages:
         problems += _probe_problems()
     if "report" in stages:
@@ -254,13 +264,14 @@ def image_versions(stages):
         if stage in stages:
             info = sandbox.image_info(image) or {}
             out[image] = {"id": info.get("id"), "base_image": info.get("base_image"),
-                          "base_image_expected": sandbox.IMAGE_BASES.get(image)}
+                          "base_image_expected": sandbox.IMAGE_BASES.get(image),
+                          "sanitizer_self_test": SELF_TESTS.get(stage)}
     if "formal" in stages:
         import run_cbmc_batch
         out[config.FORMAL_SANDBOX_IMAGE].update(run_cbmc_batch.preflight())
     if "dynamic" in stages:
         import run_dynamic
-        out[config.DYNAMIC_SANDBOX_IMAGE].update(run_dynamic.preflight(["C", "Python"]))
+        out[config.DYNAMIC_SANDBOX_IMAGE].update(run_dynamic.preflight(["C", "Python"], self_test=False))
     return out
 
 

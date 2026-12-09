@@ -118,10 +118,12 @@ def test_unmapped_error_type_gets_no_default_cwe():
     assert (rep["cwe"], rep["cwe_source"]) == (config.UNMAPPED_CWE, None)
 
 
-def test_signal_without_report_is_crash_with_unmapped_cwe():
+def test_signal_without_report_is_never_a_crash():
+    # Phase 9 decision (Linux fix 4b; replaces the Phase 5 rule "a signal is a crash"): in a
+    # sanitizer build a bare signal is UNEXPLAINED_SIGNAL, never CRASH, and gets no CWE.
     rep = dd.parse_report("", 134, False)
-    assert (rep["outcome"], rep["error_type"], rep["cwe"]) == ("CRASH", "signal:6", config.UNMAPPED_CWE)
-    assert rep["stack_hash"]
+    assert (rep["outcome"], rep["error_type"], rep["cwe"]) == ("UNEXPLAINED_SIGNAL", "signal:6", None)
+    assert rep["stack_hash"] is None and dd.group_stacks([("seed_s000", rep)]) == []
 
 
 def test_words_in_output_are_not_crashes():

@@ -258,6 +258,87 @@ def write_outputs(result, dest_dir, prefix=""):
     return written
 
 
+SELF_TEST_SCRIPT = r"""set -u
+{cc} {cflags} selftest.c -o selftest {libs} >build.log 2>&1
+echo $? >build.rc
+[ "$(cat build.rc)" = 0 ] || exit 0
+: >rcs
+i=0
+while [ $i -lt {starts} ]; do
+  env {env} ./selftest </dev/null >/dev/null 2>.err
+  rc=$?
+  echo $rc >>rcs
+  [ $rc = 0 ] || {{ [ -s first_failure.err ] || head -c 4000 .err >first_failure.err; }}
+  i=$((i+1))
+done
+rm -f .err
+"""
+
+
+def self_test_settings(stage):
+    """(image, compiler, cflags, libs, env) a stage builds and runs corpus programs with."""
+    if stage == "dynamic":
+        return (config.DYNAMIC_SANDBOX_IMAGE, config.DYNAMIC_C_CC, tuple(config.DYNAMIC_C_CFLAGS),
+                tuple(config.DYNAMIC_C_LIBS), dict(config.DYNAMIC_REPLAY_ENV))
+    if stage == "formal":
+        return (config.FORMAL_SANDBOX_IMAGE, config.REPLAY_CC, tuple(config.REPLAY_CFLAGS), (),
+                dict(config.REPLAY_ENV))
+    raise ValueError(stage)
+
+
+def sanitizer_self_test(stage, source=None, starts=None):
+    """Build a trivial program with the stage's sanitizer settings in its sandbox image and
+    start it `starts` times (config.SANITIZER_SELF_TEST_STARTS). Returns a dict for the
+    manifest; "ok" is True only when the build succeeded and every start exited 0."""
+    import shlex
+    image, cc, cflags, libs, env = self_test_settings(stage)
+    starts = starts or config.SANITIZER_SELF_TEST_STARTS
+    script = SELF_TEST_SCRIPT.format(cc=shlex.quote(cc), cflags=" ".join(shlex.quote(f) for f in cflags),
+                                     libs=" ".join(shlex.quote(f) for f in libs), starts=int(starts),
+                                     env=" ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(env.items())))
+    r = run_script(image, script, {"selftest.c": source or config.SANITIZER_SELF_TEST_SOURCE},
+                   timeout=120 + 10 * int(starts),
+                   outputs=("build.rc", "build.log", "rcs", "first_failure.err"))
+    out = {"stage": stage, "image": image, "compiler": cc, "cflags": list(cflags), "starts": int(starts),
+           "build_rc": None, "started": 0, "failed": None, "exit_codes": {}, "first_failure": None,
+           "error": None, "ok": False}
+    if r.error or r.timed_out:
+        out["error"] = f"sandbox: {r.error or 'self-test exceeded its time limit'}"
+        return out
+    text = {k: v.decode("utf-8", "replace") for k, v in r.files.items()}
+    try:
+        out["build_rc"] = int(text.get("build.rc", "").strip())
+    except ValueError:
+        out["error"] = "self-test recorded no build result"
+        return out
+    if out["build_rc"] != 0:
+        out["error"] = f"self-test build failed: {text.get('build.log', '')[-2000:]}"
+        return out
+    rcs = [ln.strip() for ln in text.get("rcs", "").splitlines() if ln.strip()]
+    for rc in rcs:
+        out["exit_codes"][rc] = out["exit_codes"].get(rc, 0) + 1
+    out["started"] = len(rcs)
+    out["failed"] = sum(1 for rc in rcs if rc != "0") + (int(starts) - len(rcs))
+    out["first_failure"] = text.get("first_failure.err", "")[-2000:] or None
+    out["ok"] = out["failed"] == 0 and len(rcs) == int(starts)
+    return out
+
+
+def require_sanitizer_self_test(stage, source=None, starts=None):
+    """sanitizer_self_test(), or exit 2 with an instruction when any start failed."""
+    res = sanitizer_self_test(stage, source=source, starts=starts)
+    if not res["ok"]:
+        if res["error"]:
+            detail = res["error"]
+        else:
+            detail = (f"{res['failed']} of {res['starts']} starts failed (exit codes "
+                      + ", ".join(f"{k}: {v}x" for k, v in sorted(res["exit_codes"].items())) + "). "
+                      + config.SANITIZER_SELF_TEST_FIX)
+        sys.exit(f"ERROR: sanitizer self-test failed in {res['image']} ({res['compiler']} "
+                 f"{' '.join(res['cflags'])}): {detail} Nothing was run.")
+    return res
+
+
 def tool_version(image, argv):
     """First output line of a version command run in the sandbox, or exit non-zero."""
     r = run(image, argv, {".keep": ""}, timeout=60)
