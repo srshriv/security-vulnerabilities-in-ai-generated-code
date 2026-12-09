@@ -48,6 +48,10 @@ class FakeRepo:
     head_sha: str = None
     tree: list = field(default_factory=list)       # [(path, bytes)] at every commit
     tarball: bytes = b"TARBALL"
+    tree_truncated: bool = False
+    symlinks: list = field(default_factory=list)
+    missing_commits: list = field(default_factory=list)
+    submodules: list = field(default_factory=list)
 
 
 def reply(status, body, headers=None):
@@ -122,8 +126,8 @@ class FakeGitHub:
             for f in self.files:
                 if f.repo == name and f.path == fpath and f.sha == ref:
                     return reply(200, f.content)
-            for p, data in repo.tree:
-                if p == fpath and ref in (repo.head_sha, None):
+            for p, data in repo.tree:                 # the same tree at every commit
+                if p == fpath:
                     return reply(200, data)
             return reply(404, {"message": "Not Found"})
         if rest.startswith("commits/"):
@@ -131,9 +135,14 @@ class FakeGitHub:
                 return reply(404, {"message": "No commit found"})
             return reply(200, {"sha": repo.head_sha})
         if rest.startswith("git/trees/"):
-            return reply(200, {"sha": rest.split("/")[-1], "truncated": False,
-                               "tree": [{"path": p, "type": "blob", "size": len(d)} for p, d in repo.tree]})
+            return reply(200, {"sha": rest.split("/")[-1], "truncated": repo.tree_truncated,
+                               "tree": [{"path": p, "type": "blob", "mode": "100644", "size": len(d)}
+                                        for p, d in repo.tree]
+                               + [{"path": p, "type": "blob", "mode": "120000", "size": 4} for p in repo.symlinks]
+                               + [{"path": p, "type": "commit", "mode": "160000"} for p in repo.submodules]})
         if rest.startswith("tarball/"):
+            if rest.split("/", 1)[1] in repo.missing_commits:
+                return reply(404, {"message": "Not Found"})
             return reply(200, repo.tarball)
         return reply(404, {"message": "Not Found"})
 

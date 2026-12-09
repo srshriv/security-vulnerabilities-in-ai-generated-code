@@ -136,3 +136,42 @@ CREATE TABLE IF NOT EXISTS selection (
     selected INTEGER,
     UNIQUE(run_id, candidate_id)
 );
+
+-- Project snapshots of C files (item 6). One row per archive written under
+-- config.SNAPSHOT_DIR (archive_path is relative to it). snapshot_type FULL (GitHub tarball of
+-- the whole repository at commit_sha) or PARTIAL (header files, build files and the sources
+-- in the credited files' directories, packed into a tar.gz). repo_size_kb: the API's size of
+-- the repository as it is now. tree_truncated: 1 when GitHub's tree listing was truncated
+-- (a PARTIAL snapshot may then miss files). files_included: members of a PARTIAL archive.
+CREATE TABLE IF NOT EXISTS snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo_name TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    snapshot_type TEXT NOT NULL,
+    repo_size_kb INTEGER,
+    archive_path TEXT NOT NULL,
+    archive_bytes INTEGER NOT NULL,
+    archive_sha256 TEXT NOT NULL,
+    files_included INTEGER,
+    tree_truncated INTEGER,
+    created_at TEXT NOT NULL
+);
+
+-- Every C file of the corpus (raw_files, both collections) and its snapshot (item 6).
+-- basis: RECORDED_COMMIT (raw_files.commit_sha) or DEFAULT_BRANCH_VERIFIED (no commit SHA
+-- stored; the default branch's file equals the stored content, newlines normalised).
+-- snapshot_type FULL / PARTIAL (snapshot_id set) or CONTEXT_UNAVAILABLE with reason:
+-- REPO_NOT_FOUND, COMMIT_NOT_FOUND, NO_DEFAULT_BRANCH_COMMIT, FILE_NOT_ON_DEFAULT_BRANCH,
+-- CONTENT_CHANGED (the default branch's file differs from the stored content).
+CREATE TABLE IF NOT EXISTS snapshot_files (
+    raw_file_id INTEGER PRIMARY KEY,
+    repo_name TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    recorded_commit_sha TEXT,
+    commit_sha TEXT,
+    basis TEXT,
+    snapshot_type TEXT NOT NULL,
+    reason TEXT,
+    snapshot_id INTEGER REFERENCES snapshots(id),
+    created_at TEXT NOT NULL
+);

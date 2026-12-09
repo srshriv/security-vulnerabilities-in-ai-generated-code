@@ -863,3 +863,23 @@ COLLECTION_MAX_FILES_PER_REPO = 10
 # that has that many (a tool with fewer contributes all of its files).
 COLLECTION_SAMPLE_SIZE = {"C": None, "Python": 300, "JavaScript": 300}
 COLLECTION_MIN_PER_TOOL = 30
+
+# ---------------------------------------------------------------------------
+# Collection v2 (Phase 10, item 6): project snapshots of C files (snapshot_projects.py)
+# ---------------------------------------------------------------------------
+# Snapshot archives go here (outside the repository; refused inside it). Archives are
+# stored as downloaded / packed and never extracted on the host: snapshot code is
+# untrusted and is only ever opened inside the sandbox.
+SNAPSHOT_DIR = os.path.abspath(os.path.expanduser(
+    os.environ.get("SNAPSHOT_DIR", os.path.join(COLLECTION_DATA_DIR, "snapshots"))))
+# A repository whose size (GitHub API "size", KiB, of the repository as it is now) is at most
+# this many bytes is stored whole at the recorded commit (GitHub tarball). A larger one gets a
+# partial snapshot: header files, build files and the sources in the credited file's directory.
+SNAPSHOT_FULL_MAX_BYTES = 100 * 1024 * 1024
+SNAPSHOT_HEADER_EXTENSIONS = (".h", ".hh", ".hpp", ".hxx")
+SNAPSHOT_SOURCE_EXTENSIONS = (".c", ".h", ".inc", ".s", ".S")
+SNAPSHOT_BUILD_FILE_NAMES = ("Makefile", "makefile", "GNUmakefile", "CMakeLists.txt", "meson.build",
+                             "meson_options.txt", "configure", "configure.ac", "configure.in", "Makefile.am",
+                             "Makefile.in", "SConstruct", "SConscript", "BUILD", "BUILD.bazel", "WORKSPACE",
+                             "build.zig", "Kconfig", "Kbuild", "platformio.ini", "build.sh", "Android.mk")
+SNAPSHOT_BUILD_FILE_EXTENSIONS = (".mk", ".mak", ".cmake", ".vcxproj", ".sln", ".pro")
