@@ -58,7 +58,8 @@ CREATE TABLE IF NOT EXISTS repos (
 );
 
 -- One row per distinct file (repository, path, commit) found by any query (item 3).
--- status: PENDING (not downloaded yet), FETCHED, NOT_FOUND (HTTP 404), NOT_TEXT (contains a
+-- status: PENDING (not downloaded yet), NOT_SAMPLED (Python / JavaScript listed but not in the
+-- fetch oversample, fetch_samples; never downloaded), FETCHED, NOT_FOUND (HTTP 404), NOT_TEXT (contains a
 -- NUL byte or is not valid UTF-8; content not kept). Content is stored as text only and
 -- never executed. content_sha256: SHA-256 of the downloaded bytes. content_norm_sha256:
 -- SHA-256 of the whitespace-normalised text (filter_stage1.content_digest, the corpus's
@@ -78,6 +79,8 @@ CREATE TABLE IF NOT EXISTS candidates (
     star_count INTEGER,
     raw_url TEXT,
     retrieved_at TEXT,
+    -- Phase 10 decision D: 1 = in the fetch oversample, 0 = not (NOT_SAMPLED); NULL for C
+    fetch_sampled INTEGER,
     UNIQUE(repo_name, file_path, commit_sha)
 );
 
@@ -96,7 +99,28 @@ CREATE TABLE IF NOT EXISTS content_checks (
     reason TEXT NOT NULL,
     line_number INTEGER,
     matched_line TEXT,
+    -- Phase 10 decisions (B): the tool or model name as written in the matched line (TOOL
+    -- group; content_check.tool_written). attributed_tool is 'gpt4' instead of 'gpt' when it is
+    -- a GPT-4 family name.
+    tool_written TEXT,
     UNIQUE(candidate_id, phrase)
+);
+
+-- Phase 10 decisions (D): the seeded oversample drawn from the complete search listing before
+-- downloading (Python, JavaScript). One row per language and stratum (the tool of the file's
+-- first phrase: TOOL before GENERIC, then phrase order): listing_size = files listed for it,
+-- sampled = files drawn. C has no rows (every listed file is downloaded).
+CREATE TABLE IF NOT EXISTS fetch_samples (
+    language TEXT NOT NULL,
+    stratum_tool TEXT NOT NULL,
+    listing_size INTEGER NOT NULL,
+    sampled INTEGER NOT NULL,
+    language_listing_size INTEGER NOT NULL,
+    target INTEGER NOT NULL,
+    min_per_tool INTEGER NOT NULL,
+    seed INTEGER NOT NULL,
+    drawn_at TEXT NOT NULL,
+    UNIQUE(language, stratum_tool)
 );
 
 -- One row per run of select_v2.py (item 4). params: JSON of the limits used.
@@ -137,7 +161,7 @@ CREATE TABLE IF NOT EXISTS selection (
     UNIQUE(run_id, candidate_id)
 );
 
--- Project snapshots of C files (item 6). One row per archive written under
+-- Project snapshots of C and Python files (item 6; Python: Phase 10 decision G). One row per archive written under
 -- config.SNAPSHOT_DIR (archive_path is relative to it). snapshot_type FULL (GitHub tarball of
 -- the whole repository at commit_sha) or PARTIAL (header files, build files and the sources
 -- in the credited files' directories, packed into a tar.gz). repo_size_kb: the API's size of

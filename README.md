@@ -293,16 +293,23 @@ export COLLECTION_STAGING_DB=$HOME/vuln-study-data/collection_v2/staging.db
 export SNAPSHOT_DIR=$HOME/vuln-study-data/collection_v2/snapshots
 gh auth status                                   # gh must be logged in
 
+# 0. Smoke test against real GitHub (temporary folder; one phrase, C, page 1, 5 files,
+#    1 snapshot). Must end "SMOKE TEST: PASSED" (reading gh api output and the tarball
+#    redirect both OK)
+python3 scripts/collect_github.py --smoke
+
 # 1. Search: every phrase x language; queries over 1,000 results are split by file size.
 #    Exit status 3 = some part could not be split below 1,000 (CAPPED; listed in the output
 #    and in the report). Re-run the same command after any stop.
 python3 scripts/collect_github.py search
 
-# 2. Download every listed file (text only, never run) and check that the phrase is in it
+# 2. Download (text only, never run) and check that the phrase is in it: C every listed
+#    file; Python and JavaScript a seeded oversample of 5 x 300 (>= 150 per tool) drawn from
+#    the complete listing (sizes in fetch_samples; the rest NOT_SAMPLED, never downloaded)
 python3 scripts/collect_github.py fetch
 python3 scripts/collect_github.py status
 
-# 3. Migrate (adds raw_files.collection_batch and the other batch-2 columns, and
+# 3. Migrate (adds raw_files.collection_batch, tool_as_written and the other batch-2 columns, and
 #    rater_decisions.credit_scope / credited_functions; no existing value changes)
 python3 scripts/migrate.py --dry-run
 python3 scripts/migrate.py
@@ -319,23 +326,32 @@ python3 scripts/collection_report.py
 BACKUP=/path/to/backups/corpus-$(date +%Y%m%d-%H%M%S).sqlite3
 sqlite3 "$CORPUS_DB" ".backup '$BACKUP'"
 
-# 7. Import: dry run first (prints row counts before and after, then rolls back), then for real
+# 7. Import: dry run first (prints row counts before and after, then rolls back), then for real.
+#    Sets keyword_in_comment with the batch-1 comment rule and prints how many batch-2 files
+#    have the phrase outside a comment (they fail stage 1)
 python3 scripts/import_v2.py --backup "$BACKUP" --dry-run
 python3 scripts/import_v2.py --backup "$BACKUP"
 
-# 8. Project snapshots of every C file, both collections (archives are never extracted on
-#    the host; open them only inside the sandbox)
+# 8. Stage 1, both batches the same way (prints KEYWORD_NOT_IN_COMMENT per batch)
+python3 scripts/filter_stage1.py
+
+# 9. Project snapshots of every C and Python file, both collections (archives are never
+#    extracted on the host; open them only inside the sandbox)
 python3 scripts/snapshot_projects.py
 
-# 9. Rate the batch-2 files (a Y decision asks for the credit scope; exclusion reason
-#    "dataset" for repositories that are datasets or benchmarks of AI-generated programs)
+# 10. Rate the batch-2 files (a Y decision asks for the credit scope; exclusion reason
+#     "dataset" for repositories that are datasets or benchmarks of AI-generated programs)
 sqlite3 "$CORPUS_DB" "SELECT id FROM raw_files WHERE collection_batch = 2 ORDER BY id" > batch2_ids.txt
 python3 scripts/attrib.py rate --rater rater_A --ids batch2_ids.txt
+
+# 11. Credit scope of batch-1 files already rated Y (asks only scope and function names;
+#     no decision changes)
+python3 scripts/attrib.py scope --rater rater_A
+python3 scripts/attrib.py scope --rater rater_B
 ```
 
-Not covered by Phase 10: stage-1 filtering of the batch-2 rows. `filter_stage1.py` only
-takes rows whose `keyword_in_comment` is set, and nothing sets it for batch 2; how batch-2
-files enter `filtered_files` (and so the analysis set) is still to be decided.
+Batch-2 rows imported before `import_v2.py` set `keyword_in_comment` get it with
+`python3 scripts/verify_comment_location.py --batch2` (only rows where it is NULL).
 
 ### Attribution ratings
 

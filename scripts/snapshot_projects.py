@@ -3,17 +3,20 @@
 snapshot_projects.py - project snapshots for the C files of the corpus, both collections
 (FIX_PLAN Phase 10, item 6).
 
-For every C row of raw_files (GitHub rows; synthetic rows have no project):
+For every C and Python row of raw_files (GitHub rows; synthetic rows have no project; Python:
+Phase 10 decision G, for Phase 11.5c):
   * Commit: raw_files.commit_sha. A row without one (first collection) uses the default
     branch's current commit only if the file there still equals the stored content
     (newlines normalised); otherwise it is CONTEXT_UNAVAILABLE.
   * Repository size (GitHub API "size", the repository as it is now) at most
     config.SNAPSHOT_FULL_MAX_BYTES (100 MB): the whole repository at that commit (the
     GitHub tarball, stored as downloaded): snapshot_type FULL.
-  * Larger: snapshot_type PARTIAL, a tar.gz of the header files and build files of the whole
-    tree and the source files directly in the directory of each credited file
-    (config.SNAPSHOT_*), downloaded one by one at that commit. Symbolic links and
-    submodules are left out.
+  * Larger: snapshot_type PARTIAL, a tar.gz downloaded file by file at that commit. For C
+    files: the header files and build files of the whole tree and the source files directly
+    in the directory of each credited file; for Python files: every .py / .pyi file and the
+    Python project files of the tree (config.SNAPSHOT_*). Symbolic links and submodules are
+    left out. Archive names carry the first 12 hex digits of their SHA-256, so a later
+    snapshot of the same commit (e.g. for Python files) never overwrites an earlier archive.
 Files of one repository and commit share one snapshot. Records go to the staging database
 (snapshots, snapshot_files): snapshot type, basis, size in bytes, SHA-256, file count.
 
@@ -57,16 +60,24 @@ def is_build_file(path):
     return name in config.SNAPSHOT_BUILD_FILE_NAMES or name.endswith(config.SNAPSHOT_BUILD_FILE_EXTENSIONS)
 
 
-def partial_members(tree, credited_dirs):
-    """Paths of a PARTIAL snapshot: headers and build files anywhere, sources in credited dirs."""
+def language_of(path):
+    return "Python" if path.endswith(".py") else "C"
+
+
+def partial_members(tree, credited_dirs, languages=("C",)):
+    """Paths of a PARTIAL snapshot. C: headers and build files anywhere, sources in credited
+    dirs. Python: every .py / .pyi file and Python project file anywhere."""
     out = []
     for entry in tree:
         if entry.get("type") != "blob" or entry.get("mode") == "120000":
             continue
         p = entry["path"]
-        if p.endswith(config.SNAPSHOT_HEADER_EXTENSIONS) or is_build_file(p):
+        if "C" in languages and (p.endswith(config.SNAPSHOT_HEADER_EXTENSIONS) or is_build_file(p)
+                                 or (posixpath.dirname(p) in credited_dirs
+                                     and p.endswith(config.SNAPSHOT_SOURCE_EXTENSIONS))):
             out.append(p)
-        elif posixpath.dirname(p) in credited_dirs and p.endswith(config.SNAPSHOT_SOURCE_EXTENSIONS):
+        elif "Python" in languages and (p.endswith(config.SNAPSHOT_PY_EXTENSIONS)
+                                        or posixpath.basename(p) in config.SNAPSHOT_PY_PROJECT_FILES):
             out.append(p)
     return sorted(set(out))
 
@@ -127,7 +138,8 @@ class Snapshotter:
         return out
 
     def write_archive(self, name, sha, kind, data):
-        rel = os.path.join(name.replace("/", "__"), f"{sha}.{kind.lower()}.tar.gz")
+        digest = hashlib.sha256(data).hexdigest()[:12]
+        rel = os.path.join(name.replace("/", "__"), f"{sha}.{kind.lower()}.{digest}.tar.gz")
         path = os.path.join(self.dir, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".part"
@@ -136,7 +148,7 @@ class Snapshotter:
         os.replace(tmp, path)
         return rel
 
-    def snapshot(self, name, meta, sha, credited_dirs):
+    def snapshot(self, name, meta, sha, credited_dirs, languages=("C",)):
         """Write one archive; returns (snapshot_id, None) or (None, reason)."""
         size_kb = meta.get("size")
         if size_kb is not None and size_kb * 1024 <= config.SNAPSHOT_FULL_MAX_BYTES:
@@ -154,7 +166,7 @@ class Snapshotter:
                 sys.exit(f"ERROR: tree of {name}@{sha}: HTTP {r.status}")
             tree = r.json()
             truncated = int(bool(tree.get("truncated")))
-            members = partial_members(tree.get("tree", []), credited_dirs)
+            members = partial_members(tree.get("tree", []), credited_dirs, languages)
             buf = io.BytesIO()
             with tarfile.open(fileobj=buf, mode="w:gz") as tar:
                 for p in members:
@@ -195,10 +207,11 @@ class Snapshotter:
         for sha in sorted(by_commit):
             group = by_commit[sha]
             # files of this repository and commit already snapshotted in an earlier run count too
-            dirs = {posixpath.dirname(f[2]) for f, _ in group}
-            dirs |= {posixpath.dirname(p) for (p,) in self.st.execute(
-                "SELECT file_path FROM snapshot_files WHERE repo_name=? AND commit_sha=?", (name, sha))}
-            sid, reason = self.snapshot(name, meta, sha, dirs)
+            paths = [f[2] for f, _ in group] + [p for (p,) in self.st.execute(
+                "SELECT file_path FROM snapshot_files WHERE repo_name=? AND commit_sha=?", (name, sha))]
+            dirs = {posixpath.dirname(p) for p in paths if language_of(p) == "C"}
+            langs = tuple(sorted({language_of(p) for p in paths}))
+            sid, reason = self.snapshot(name, meta, sha, dirs, langs)
             for (rid, _, path, _, rec), basis in group:
                 if sid is None:
                     self.record_file(rid, name, path, rec, sha, basis, "CONTEXT_UNAVAILABLE", reason)
@@ -208,20 +221,25 @@ class Snapshotter:
             self.st.commit()
 
 
-def c_rows(corpus):
+def project_rows(corpus):
+    marks = ",".join("?" * len(config.SNAPSHOT_LANGUAGES))
     return corpus.execute("SELECT id, repo_name, file_path, file_content, commit_sha FROM raw_files "
-                          "WHERE language='C' AND repo_name != 'SYNTHETIC' ORDER BY repo_name, id").fetchall()
+                          f"WHERE language IN ({marks}) AND repo_name != 'SYNTHETIC' ORDER BY repo_name, id",
+                          config.SNAPSHOT_LANGUAGES).fetchall()
+
+
+c_rows = project_rows          # name used before Phase 10 decision G
 
 
 def run(corpus, st, api, snapshot_dir, limit=None, log=print):
     snap = Snapshotter(st, api, snapshot_dir, log)
     done = {r[0] for r in st.execute("SELECT raw_file_id FROM snapshot_files")}
     todo = defaultdict(list)
-    for row in c_rows(corpus):
+    for row in project_rows(corpus):
         if row[0] not in done:
             todo[row[1]].append(row)
     repos = sorted(todo)[:limit] if limit else sorted(todo)
-    log(f"snapshots: {sum(len(todo[r]) for r in repos)} C files in {len(repos)} repositories to do")
+    log(f"snapshots: {sum(len(todo[r]) for r in repos)} C / Python files in {len(repos)} repositories to do")
     for k, name in enumerate(repos, 1):
         snap.run_repo(name, todo[name])
         if k % 50 == 0:

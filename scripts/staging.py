@@ -51,5 +51,21 @@ def connect(path=None, create=False):
         os.makedirs(os.path.dirname(path), exist_ok=True)
     conn = sqlite3.connect(path, timeout=60.0)
     with open(SCHEMA_PATH) as f:
-        conn.executescript(f.read())
+        schema = f.read()
+    conn.executescript(schema)
+    add_missing_columns(conn, schema)
     return conn
+
+
+def add_missing_columns(conn, schema):
+    """Columns of the schema that an older staging database lacks are added (ALTER TABLE ADD
+    COLUMN, NULL in existing rows); nothing is removed or changed."""
+    ref = sqlite3.connect(":memory:")
+    ref.executescript(schema)
+    for (table,) in ref.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
+        have = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for _, name, typ, *_ in ref.execute(f"PRAGMA table_info({table})"):
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {typ}")
+    ref.close()
+    conn.commit()

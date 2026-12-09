@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS raw_files (
     content_sha256 TEXT,
     staging_candidate_id INTEGER,
     selection_run_id INTEGER,
+    -- Phase 10 decision B: the tool or model name as written in the matched comment (batch 2)
+    tool_as_written TEXT,
     UNIQUE(repo_name, file_path, commit_sha)
 );
 

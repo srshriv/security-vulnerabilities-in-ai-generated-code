@@ -35,10 +35,11 @@ import sys
 import config
 import staging
 from filter_stage1 import content_digest
+from verify_comment_location import phrase_in_comment
 
 BATCH = 2
 NEW_COLUMNS = ("collection_batch", "licence", "phrase_group", "matched_line", "matched_line_number",
-               "content_sha256", "staging_candidate_id", "selection_run_id")
+               "content_sha256", "staging_candidate_id", "selection_run_id", "tool_as_written", "keyword_in_comment")
 
 
 def table_names(conn):
@@ -99,7 +100,7 @@ def selected_rows(st, run_id):
     return st.execute(
         "SELECT c.id, c.repo_name, c.file_path, c.commit_sha, c.language, c.file_content, c.content_sha256, "
         "c.content_norm_sha256, c.licence, c.star_count, c.raw_url, c.retrieved_at, s.primary_phrase, "
-        "s.phrase_group, s.attributed_tool, q.query, k.matched_line, k.line_number "
+        "s.phrase_group, s.attributed_tool, q.query, k.matched_line, k.line_number, k.tool_written "
         "FROM selection s JOIN candidates c ON c.id=s.candidate_id "
         "JOIN search_queries q ON q.id=s.query_id "
         "JOIN content_checks k ON k.candidate_id=c.id AND k.phrase=s.primary_phrase "
@@ -107,7 +108,9 @@ def selected_rows(st, run_id):
 
 
 def import_rows(conn, rows, run_id):
-    """Insert inside the caller's transaction. Returns (inserted, already_imported)."""
+    """Insert inside the caller's transaction. Returns (inserted, already_imported, comment_fail):
+    comment_fail = {(language, tool): files whose phrase is not inside a comment
+    (keyword_in_comment 0; Phase 10 decision A: they fail stage 1 like batch-1 files)}."""
     existing = {}
     for rid, repo, path, sha, cand, run, content in conn.execute(
             "SELECT id, repo_name, file_path, commit_sha, staging_candidate_id, selection_run_id, file_content "
@@ -133,20 +136,24 @@ def import_rows(conn, rows, run_id):
     if conflicts:
         raise RuntimeError(f"{len(conflicts)} selected file(s) are already in the corpus (it changed since the "
                            f"selection; run select_v2.py again):\n  " + "\n  ".join(conflicts[:20]))
+    comment_fail = {}
     for row in rows:
         (cid, repo, path, sha, lang, content, sha256, norm, licence, stars, raw_url, when,
-         phrase, group, tool, query, line, line_no) = row
+         phrase, group, tool, query, line, line_no, written) = row
         if cid in mine:
             continue
+        in_comment = phrase_in_comment(lang, content, phrase, group)
+        if not in_comment:
+            comment_fail[(lang, tool)] = comment_fail.get((lang, tool), 0) + 1
         conn.execute(
             "INSERT INTO raw_files (repo_name, file_path, commit_sha, star_count, language, raw_url, search_keyword, "
             "search_query, ai_tool, file_content, collected_at, collection_batch, licence, phrase_group, "
-            "matched_line, matched_line_number, content_sha256, staging_candidate_id, selection_run_id) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "matched_line, matched_line_number, content_sha256, staging_candidate_id, selection_run_id, "
+            "tool_as_written, keyword_in_comment) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (repo, path, sha, stars, lang, raw_url, phrase, query, tool, content, when, BATCH, licence, group,
-             line, line_no, sha256, cid, run_id))
+             line, line_no, sha256, cid, run_id, written, in_comment))
         inserted += 1
-    return inserted, already
+    return inserted, already, comment_fail
 
 
 def print_counts(title, c):
@@ -182,7 +189,7 @@ def run(db, staging_path, backup, run_id=None, dry_run=False):
         old_rows = table_digest(conn, "raw_files", "id")
         old_max = conn.execute("SELECT MAX(id) FROM raw_files").fetchone()[0] or 0
         old_human = human_state(conn)
-        inserted, already = import_rows(conn, rows, run_id)
+        inserted, already, comment_fail = import_rows(conn, rows, run_id)
         if table_digest(conn, f"(SELECT * FROM raw_files WHERE id <= {int(old_max)})", "id") != old_rows:
             raise RuntimeError("an existing raw_files row changed")
         if human_state(conn) != old_human:
@@ -197,9 +204,11 @@ def run(db, staging_path, backup, run_id=None, dry_run=False):
     print_counts("After (dry run, rolled back):" if dry_run else "After:", after)
     print(f"{'Would insert' if dry_run else 'Inserted'} {inserted} row(s) with collection_batch = {BATCH}; "
           f"{already} already imported by this selection run.")
+    print(f"Phrase not inside a comment (keyword_in_comment = 0; these fail stage 1): {sum(comment_fail.values())} "
+          f"of {inserted}" + ("".join(f"\n  {lang} {tool}: {n}" for (lang, tool), n in sorted(comment_fail.items()))))
     conn.execute("ROLLBACK" if dry_run else "COMMIT")
     conn.close()
-    return inserted, already
+    return inserted, already, comment_fail
 
 
 def main(argv=None):

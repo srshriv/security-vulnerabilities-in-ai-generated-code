@@ -6,8 +6,11 @@ Rejection rules, applied in this order:
   NON_CODE_EXTENSION      file extension is a documentation/data format
   TOO_SMALL               content missing or under MIN_FILE_SIZE_BYTES bytes
   KEYWORD_NOT_IN_COMMENT  raw_files.keyword_in_comment = 0 (set by
-                          verify_comment_location.py); rows where it is NULL are not
-                          processed at all
+                          verify_comment_location.py for batch 1 and by import_v2.py /
+                          verify_comment_location.py --batch2 for batch 2, with the same
+                          comment rule; Phase 10 decision A); rows where it is NULL are not
+                          processed at all (counted and reported). Both collection batches
+                          are treated the same way.
   DUPLICATE               same SHA-256 of whitespace-normalised content as a file that
                           passed earlier (in this run or any earlier run)
   NEAR_DUPLICATE          same bottom-8 signature of hashed token 4-grams as an earlier
@@ -107,7 +110,15 @@ def run_stage1_filter():
         'WHERE f.id IS NULL AND r.keyword_in_comment IS NOT NULL'
     ).fetchall()
 
+    batch_col = 'collection_batch' in {r[1] for r in c.execute('PRAGMA table_info(raw_files)')}
+    batch_of = (dict(c.execute('SELECT id, collection_batch FROM raw_files')) if batch_col else {})
+    waiting = c.execute('SELECT COUNT(*) FROM raw_files r LEFT JOIN filtered_files f ON r.id = f.raw_file_id '
+                        'WHERE f.id IS NULL AND r.keyword_in_comment IS NULL').fetchone()[0]
+    if waiting:
+        print(f'WARNING: {waiting} new raw_files rows have no keyword_in_comment yet and are not processed: run '
+              f'verify_comment_location.py (batch 1) or verify_comment_location.py --batch2 first.')
     print(f'Running Stage 1 filter on {len(rows)} files...')
+    per_batch = {}
     print(f'Using DB: {DB_PATH}')
 
     # Hashes of files that passed in earlier runs, so a new file cannot duplicate them.
@@ -197,10 +208,16 @@ def run_stage1_filter():
             passed += 1
         else:
             rejected += 1
+        b = per_batch.setdefault(batch_of.get(row_id) or 1, {})
+        b[reason or 'PASSED'] = b.get(reason or 'PASSED', 0) + 1
 
     conn.commit()
 
     print(f'Stage 1 complete: {passed} passed, {rejected} rejected')
+    for batch in sorted(per_batch):
+        b = per_batch[batch]
+        print(f'  collection batch {batch}: ' + ', '.join(f'{k} {v}' for k, v in sorted(b.items()))
+              + f'; KEYWORD_NOT_IN_COMMENT {b.get("KEYWORD_NOT_IN_COMMENT", 0)} of {sum(b.values())}')
     print('Breakdown:')
     for row in c.execute(
         'SELECT stage1, stage1_reason, COUNT(*) FROM filtered_files '

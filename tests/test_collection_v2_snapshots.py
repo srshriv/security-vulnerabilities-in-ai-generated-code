@@ -51,7 +51,7 @@ def test_small_repository_is_stored_whole_at_the_recorded_commit(db, tmp_path):
     fake = FakeGitHub(repos=[FakeRepo("o/small", size_kb=500, tree=TREE, tarball=b"GZIP-BYTES")])
     st = go(db, tmp_path, fake)
     f = files(st)
-    assert set(f) == {"src/credited.c", "lib/x.c"}                         # C only
+    assert set(f) == {"src/credited.c", "lib/x.c", "p.py"}                 # C and Python (decision G)
     assert {v[:4] for v in f.values()} == {("FULL", "RECORDED_COMMIT", None, SHA)}
     assert len({v[4] for v in f.values()}) == 1                              # one archive per repository + commit
     path, size, digest, kind = st.execute("SELECT archive_path, archive_bytes, archive_sha256, snapshot_type "

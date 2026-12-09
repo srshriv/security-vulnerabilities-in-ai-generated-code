@@ -44,20 +44,21 @@ def test_readme_order_end_to_end(tmp_path, db):
     assert rep["totals"]["C"]["found"] == 3 and rep["totals"]["C"]["passed"] == 2
     # 7-9 fresh backup, dry run, import
     bk = backup_of(db, tmp_path / "bk.sqlite3")
-    assert import_v2.main(["--db", str(db), "--staging", sp, "--backup", bk, "--dry-run"]) == (4, 0)
-    assert import_v2.main(["--db", str(db), "--staging", sp, "--backup", bk, "--run", str(run_id)]) == (4, 0)
+    assert import_v2.main(["--db", str(db), "--staging", sp, "--backup", bk, "--dry-run"])[:2] == (4, 0)
+    assert import_v2.main(["--db", str(db), "--staging", sp, "--backup", bk, "--run", str(run_id)])[:2] == (4, 0)
     c = sqlite3.connect(str(db))
     new = c.execute("SELECT repo_name, file_path, ai_tool, phrase_group FROM raw_files WHERE collection_batch=2 "
                     "ORDER BY id").fetchall()
     assert new == [("acme/fw", "src/old.c", "chatgpt", "TOOL"), ("acme/fw", "src/uart.c", "claude", "TOOL"),
                    ("j/web", "a.js", "copilot", "TOOL"), ("p/tool", "t.py", "unspecified", "GENERIC")]
     c.close()
-    # 10 snapshots of every C file, old (fixture rows 1-3) and new
+    # 10 snapshots of every C and Python file (Python: Phase 10 decision G), old and new
     assert snapshot_projects.main(["--db", str(db), "--staging", sp, "--snapshot-dir", snaps], api=api) == 0
     st = sqlite3.connect(sp)
     types = dict(st.execute("SELECT file_path || '@' || repo_name, snapshot_type FROM snapshot_files"))
     assert types["src/uart.c@acme/fw"] == "FULL" and types["src/old.c@acme/fw"] == "FULL"
-    c_rows = sqlite3.connect(str(db)).execute("SELECT COUNT(*) FROM raw_files WHERE language='C'").fetchone()[0]
+    c_rows = sqlite3.connect(str(db)).execute("SELECT COUNT(*) FROM raw_files WHERE language IN ('C', 'Python') "
+                                              "AND repo_name != 'SYNTHETIC'").fetchone()[0]
     assert len(types) == c_rows
     assert st.execute("SELECT COUNT(*) FROM snapshots WHERE repo_name='acme/fw'").fetchone()[0] == 1
     # staging and snapshots live where config says, outside the repository

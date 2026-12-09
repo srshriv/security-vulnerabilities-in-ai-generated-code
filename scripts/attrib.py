@@ -16,6 +16,7 @@ migrated (scripts/migrate.py).
   python3 scripts/attrib.py finalize --resolved disagreements.csv
   python3 scripts/attrib.py exclude --csv exclude_ids.csv
   python3 scripts/attrib.py summary --partial partial_ids.txt
+  python3 scripts/attrib.py scope --rater rater_A [--ids ids.txt] [--all-batches]
 
 Collection v2 (FIX_PLAN Phase 10): for a file with raw_files.collection_batch = 2, a Y
 decision also records credit_scope (whole_file, functions, part, unclear) and, for
@@ -24,6 +25,12 @@ import reads them when present (CSV files without them still import; their field
 NULL). Decisions made before Phase 10 keep NULL in both fields and stay valid. The
 exclusion reason "dataset" (EXCLUSION_REASONS) marks files of repositories that are
 datasets or benchmarks of AI-generated programs.
+
+scope (Phase 10 decision E): asks ONLY credit_scope and credited_functions for files the rater
+has already rated Y (current decisions, credit_scope still empty), by default files of the
+first collection (collection_batch NULL; --all-batches includes batch 2). It changes nothing
+else: decision, note and timestamp stay as they are, and no recheck_log row is written. Q
+stops (everything answered before is saved); S skips a file.
 """
 import argparse, csv, os, sqlite3, sys
 from datetime import datetime
@@ -253,6 +260,57 @@ def cmd_rate(a):
     print(f"\nSaved {session} decisions this session.")
 
 
+def scope_todo(c, rater, ids=None, all_batches=False):
+    """[file_id] of the rater's current Y decisions without credit_scope (batch 1 unless
+    all_batches), in file_id order; restricted to ids when given."""
+    batch = ("" if all_batches or "collection_batch" not in {r[1] for r in c.execute("PRAGMA table_info(raw_files)")}
+             else " AND r.collection_batch IS NULL")
+    rows = [r[0] for r in c.execute(
+        "SELECT d.file_id FROM rater_decisions d JOIN raw_files r ON r.id = d.file_id WHERE d.rater_id=? "
+        f"AND d.superseded IS NULL AND d.decision='Y' AND d.credit_scope IS NULL{batch} ORDER BY d.file_id",
+        (rater,))]
+    if ids is not None:
+        keep = set(ids)
+        rows = [i for i in rows if i in keep]
+    return rows
+
+
+def save_scope(c, file_id, rater, scope, names):
+    """Write credit_scope / credited_functions of the rater's current Y decision; nothing else."""
+    check_credit("Y", scope, names)
+    n = c.execute("UPDATE rater_decisions SET credit_scope=?, credited_functions=? WHERE file_id=? AND rater_id=? "
+                  "AND superseded IS NULL AND decision='Y'", (scope, names or None, file_id, rater)).rowcount
+    if n != 1:
+        raise RuntimeError(f"file {file_id}: expected one current Y decision of {rater}, found {n}")
+
+
+def cmd_scope(a):
+    c = connect()
+    require_tables(c, "rater_decisions")
+    if not has_credit_columns(c):
+        sys.exit("ERROR: rater_decisions has no credit_scope column. Run scripts/migrate.py on this database first.")
+    todo = scope_todo(c, a.rater, read_ids(a.ids) if a.ids else None, a.all_batches)
+    print(f"Rater: {a.rater} | Y decisions without credit scope: {len(todo)}"
+          f"{' (all batches)' if a.all_batches else ' (first collection)'}")
+    saved = 0
+    for k, fid in enumerate(todo, 1):
+        row = c.execute("SELECT id, repo_name, file_path, language, ai_tool, search_keyword, file_content "
+                        "FROM raw_files WHERE id=?", (fid,)).fetchone()
+        show(row, "Y", f"[{k}/{len(todo)}] credit scope only; the decision is not changed")
+        ch = input("Enter = answer, S = skip, Q = quit: ").strip().upper()
+        if ch == "Q":
+            break
+        if ch == "S":
+            continue
+        got = ask_credit()
+        if got is None:
+            break
+        save_scope(c, fid, a.rater, *got)
+        c.commit()
+        saved += 1
+    print(f"\nSaved the credit scope of {saved} file(s); no decision was changed.")
+
+
 def cmd_sample(a):
     import random
     c = connect()
@@ -456,6 +514,7 @@ def main():
     r = s.add_parser("finalize"); r.add_argument("--resolved"); r.set_defaults(f=cmd_finalize)
     r = s.add_parser("exclude"); r.add_argument("--csv", required=True); r.set_defaults(f=cmd_exclude)
     r = s.add_parser("summary"); r.add_argument("--partial"); r.set_defaults(f=cmd_summary)
+    r = s.add_parser("scope"); r.add_argument("--rater", required=True); r.add_argument("--ids"); r.add_argument("--all-batches", action="store_true"); r.set_defaults(f=cmd_scope)
     a = p.parse_args(); a.f(a)
 
 

@@ -52,6 +52,7 @@ class FakeRepo:
     symlinks: list = field(default_factory=list)
     missing_commits: list = field(default_factory=list)
     submodules: list = field(default_factory=list)
+    tarball_redirect: bool = False      # reply as gh does after following GitHub's 302 to codeload
 
 
 def reply(status, body, headers=None):
@@ -143,6 +144,9 @@ class FakeGitHub:
         if rest.startswith("tarball/"):
             if rest.split("/", 1)[1] in repo.missing_commits:
                 return reply(404, {"message": "Not Found"})
+            if repo.tarball_redirect:
+                return reply(302, b"", {"Location": f"https://codeload.github.com/{name}/legacy.tar.gz/x"}) \
+                    + reply(200, repo.tarball, {"Content-Type": "application/x-gzip"})
             return reply(200, repo.tarball)
         return reply(404, {"message": "Not Found"})
 

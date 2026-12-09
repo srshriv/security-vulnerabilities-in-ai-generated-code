@@ -63,6 +63,47 @@ def keyword_in_c_comment(content, keyword):
     return False
 
 
+def keyword_in_comment(language, content, keyword):
+    """The batch-1 rule: 1 when keyword is inside a comment of the file, else 0 (also for no
+    content or another language)."""
+    if content is None:
+        return 0
+    if language == 'Python':
+        return int(keyword_in_python_comment(content, keyword))
+    if language in ('C', 'JavaScript'):
+        return int(keyword_in_c_comment(content, keyword))
+    return 0
+
+
+def phrase_in_comment(language, content, phrase, group):
+    """Batch 2 (Phase 10 decision A): the batch-1 rule applied to the attribution phrase as
+    written in the file (content_check.match_texts: the same words with the spacing and case
+    found there). 1 when any such text is inside a comment, else 0."""
+    import content_check
+    if content is None:
+        return 0
+    return int(any(keyword_in_comment(language, content, t)
+                   for t in content_check.match_texts(content, phrase, group)))
+
+
+def verify_batch2():
+    """Set keyword_in_comment of batch-2 rows where it is NULL (rows imported before
+    import_v2.py set it). Prints how many fail."""
+    conn = connect()
+    rows = conn.execute("SELECT id, language, file_content, search_keyword, phrase_group FROM raw_files "
+                        "WHERE collection_batch = 2 AND keyword_in_comment IS NULL").fetchall()
+    fail = {}
+    for rid, lang, content, phrase, group in rows:
+        v = phrase_in_comment(lang, content, phrase, group)
+        conn.execute('UPDATE raw_files SET keyword_in_comment = ? WHERE id = ?', (v, rid))
+        if not v:
+            fail[lang] = fail.get(lang, 0) + 1
+    conn.commit()
+    conn.close()
+    print(f'Batch 2: keyword_in_comment set on {len(rows)} rows; phrase not inside a comment: '
+          f'{sum(fail.values())} ({", ".join(f"{k} {v}" for k, v in sorted(fail.items())) or "none"})')
+
+
 def verify_all_files(lang_filter=None):
     conn = connect()
     conn.execute('PRAGMA journal_mode=WAL')   # allow concurrent readers during UPDATE
@@ -70,10 +111,12 @@ def verify_all_files(lang_filter=None):
 
     # Process rows where keyword_in_comment is still the placeholder (0 or NULL).
     # Rows already set to 1 (e.g. future SYNTHETIC rows) are left untouched.
+    batch2 = 'collection_batch' in {r[1] for r in c.execute('PRAGMA table_info(raw_files)')}
     query = (
         'SELECT id, language, file_content, search_keyword '
         'FROM raw_files '
         'WHERE (keyword_in_comment = 0 OR keyword_in_comment IS NULL)'
+        + (' AND collection_batch IS NULL' if batch2 else '')     # batch 2: verify_batch2()
     )
     if lang_filter:
         query += f" AND language = '{lang_filter}'"
@@ -162,6 +205,9 @@ if __name__ == '__main__':
     print('This script writes UPDATE statements to corpus.db.')
     print('Run verify_comment_location_dryrun.py first to preview.')
     print()
+    if len(sys.argv) > 1 and sys.argv[1] == '--batch2':
+        verify_batch2()
+        sys.exit(0)
     lang = None
     if len(sys.argv) > 1 and sys.argv[1] == '--python-only':
         lang = 'Python'
