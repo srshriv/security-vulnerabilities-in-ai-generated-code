@@ -76,6 +76,7 @@ config.SANDBOX_ERROR_MAX_SHARE (each such program is stored as SANDBOX_ERROR);
 import argparse
 import json
 import os
+import posixpath
 import re
 import shlex
 import sys
@@ -589,11 +590,14 @@ def python_wall_timeout(n_inputs):
     return n_inputs * (config.DYNAMIC_EXEC_TIMEOUT_SECONDS + 3) + 2 * 120 + 30
 
 
-def python_driver(n_inputs):
+def python_driver(n_inputs, extra_path=()):
+    """extra_path: directories added to PYTHONPATH after the excepthook's (11.5c: the program's
+    folder in the read-only project snapshot, then the project root)."""
     t = config.DYNAMIC_EXEC_TIMEOUT_SECONDS
+    pythonpath = ":".join(["/work/in/.sbsite"] + [q(p) for p in extra_path])
     runs = "".join(f"""s=$(date +%s%N)
 o=$(sb_oom)
-SB_EXC_FILE=/work/in/$R/exc_{i} PYTHONPATH=/work/in/.sbsite timeout -k 2 {t} python3 -m coverage run --rcfile=.covrc prog.py <inputs/in_{i} >$R/.out 2>$R/.err
+SB_EXC_FILE=/work/in/$R/exc_{i} PYTHONPATH={pythonpath} timeout -k 2 {t} python3 -m coverage run --rcfile=.covrc prog.py <inputs/in_{i} >$R/.out 2>$R/.err
 echo $? >$R/rc_{i}
 echo $(( ($(date +%s%N) - s) / 1000000 )) >$R/ms_{i}
 echo "$o $(sb_oom)" >$R/oom_{i}
@@ -677,8 +681,7 @@ def env_error_subtype(detail, message, modinfo=None, local_names=None, local_che
             return "OTHER", dict(ev, evidence="import_error_without_module_name")
         top = mod.split(".")[0]
         if (modinfo or {}).get("project_hits"):
-            return "MISSING_LOCAL", dict(ev, evidence="snapshot_file", local_check="snapshot",
-                                         hits=modinfo["project_hits"])
+            return "MISSING_LOCAL", dict(ev, evidence="snapshot_file", hits=modinfo["project_hits"])
         if local_names and top in local_names:
             return "MISSING_LOCAL", dict(ev, evidence="corpus_file")
         if (modinfo or {}).get("stdlib"):
@@ -853,10 +856,57 @@ def python_context(db_path, pids):
                                        f"({','.join('?' * len(chunk))})", chunk):
             paths.setdefault(repo, []).append(path)
     conn.close()
-    return {pid: {"repo_name": repo, "file_path": path, "raw_file_id": rid,
-                  "local_names": local_module_names(repo, paths.get(repo, [])),
-                  "local_check": "none" if repo in (None, "SYNTHETIC") else "corpus_files"}
-            for pid, repo, path, rid in rows}
+    snaps = project_snapshots([r[3] for r in rows])
+    out = {}
+    for pid, repo, path, rid in rows:
+        ctx = {"repo_name": repo, "file_path": path, "raw_file_id": rid,
+               "local_names": local_module_names(repo, paths.get(repo, [])),
+               "local_check": "none" if repo in (None, "SYNTHETIC") else "corpus_files", "snapshot": snaps.get(rid)}
+        if ctx["snapshot"]:
+            ctx["local_check"] = "snapshot_" + ctx["snapshot"]["snapshot_type"].lower()
+        out[pid] = ctx
+    return out
+
+
+def project_snapshots(raw_file_ids, staging_path=None, snapshot_dir=None):
+    """{raw_file_id: {"snapshot_type", "archive", "sha256", "file_path"}} from the Phase 10
+    staging database (snapshot_files joined to snapshots; FULL and PARTIAL only). Empty when
+    no staging database exists. Exits when a recorded archive is missing or its SHA-256 differs."""
+    import staging
+    staging_path = staging_path or config.COLLECTION_STAGING_DB
+    snapshot_dir = snapshot_dir or config.SNAPSHOT_DIR
+    if not raw_file_ids or not os.path.exists(staging_path):
+        return {}
+    st = staging.connect_read_only(staging_path)
+    if not st.execute("SELECT name FROM sqlite_master WHERE name='snapshot_files'").fetchone():
+        st.close()
+        return {}
+    out = {}
+    ids = sorted(set(raw_file_ids))
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        for rid, stype, rel, sha, fpath in st.execute(
+                "SELECT sf.raw_file_id, s.snapshot_type, s.archive_path, s.archive_sha256, sf.file_path "
+                "FROM snapshot_files sf JOIN snapshots s ON s.id = sf.snapshot_id "
+                f"WHERE sf.snapshot_type IN ('FULL', 'PARTIAL') AND sf.raw_file_id IN ({','.join('?' * len(chunk))})",
+                chunk):
+            out[rid] = {"snapshot_type": stype, "archive": os.path.join(snapshot_dir, rel), "sha256": sha,
+                        "file_path": fpath}
+    st.close()
+    for rid, snap in out.items():
+        if not os.path.isfile(snap["archive"]):
+            sys.exit(f"ERROR: snapshot archive of raw file {rid} missing: {snap['archive']}")
+    return out
+
+
+def read_snapshot(snap):
+    """Archive bytes after checking the recorded SHA-256 (never unpacked here)."""
+    import hashlib
+    with open(snap["archive"], "rb") as f:
+        data = f.read()
+    if hashlib.sha256(data).hexdigest() != snap["sha256"]:
+        raise RuntimeError(f"snapshot archive {snap['archive']} does not match its recorded SHA-256")
+    return data
 
 
 def analyse_python(pid, source, row, run_dir, image=None, context=None):
@@ -865,9 +915,29 @@ def analyse_python(pid, source, row, run_dir, image=None, context=None):
     for i, data in enumerate(inputs):
         files[f"inputs/in_{i}"] = data
     row["exec_method"] = "scripted_execution"
-    r = sandbox.run_script(image or config.DYNAMIC_SANDBOX_IMAGE, python_driver(len(inputs)), files,
-                           timeout=python_wall_timeout(len(inputs)), outputs=("res",),
-                           env=config.PYTHON_HEADLESS_ENV)
+    ctx = context or {}
+    snap = ctx.get("snapshot")
+    image = image or config.DYNAMIC_SANDBOX_IMAGE
+    row["project_context"] = f"SNAPSHOT_{snap['snapshot_type']}" if snap else "NONE"
+    if snap:
+        # Phase 11.5c: the program's project folder importable, read-only, at sandbox.PROJECT_MOUNT
+        root = sandbox.PROJECT_MOUNT
+        folder = posixpath.dirname(posixpath.normpath(snap["file_path"]))
+        extra = ([posixpath.join(root, folder)] if folder not in ("", ".") else []) + [root]
+        try:
+            archive = read_snapshot(snap)
+            with sandbox.project_volume(archive, 1 if snap["snapshot_type"] == "FULL" else 0, image) as vol:
+                r = sandbox.run_script(image, python_driver(len(inputs), extra), files,
+                                       timeout=python_wall_timeout(len(inputs)), outputs=("res",),
+                                       env=dict(config.PYTHON_HEADLESS_ENV, SB_PROJECT_ROOT=root),
+                                       volumes=[(vol, root)])
+        except (RuntimeError, OSError) as e:
+            row.update(exec_status="SANDBOX_ERROR", exec_error=f"project snapshot: {e}"[:4000])
+            return row
+    else:
+        r = sandbox.run_script(image, python_driver(len(inputs)), files,
+                               timeout=python_wall_timeout(len(inputs)), outputs=("res",),
+                               env=config.PYTHON_HEADLESS_ENV)
     if r.error or r.timed_out:
         row.update(exec_status="SANDBOX_ERROR", exec_error=f"sandbox: {r.error or 'driver exceeded its time limit'}")
         return row
@@ -1043,6 +1113,11 @@ def main(argv=None):
         "started_at": started.isoformat(), "finished_at": finished.isoformat(),
         "languages": list(languages), "limit": a.limit, "complete": bool(complete),
         "seed_run": a.seed_run, "tools": tools, "status_counts": by_lang, "sandbox_errors": sandbox_errors,
+        # Phase 11.5c: Python programs run with their project snapshot importable (read-only)
+        "python_project_snapshots": {"staging_db": config.COLLECTION_STAGING_DB,
+                                     "staging_db_found": os.path.exists(config.COLLECTION_STAGING_DB),
+                                     "programs_with_snapshot": sum(1 for c in py_context.values() if c["snapshot"]),
+                                     "programs": len(py_context)},
         "sandbox": budget,
         # Phase 9 decision: not executed (dynamic pillar NOT_RUN), counted on its own
         "unexplained_signal_not_executed": by_lang.get("C", {}).get("UNEXPLAINED_SIGNAL", 0),

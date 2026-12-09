@@ -31,8 +31,9 @@ def test_missing_modules():
                                  {"app"}, "corpus_files")
     assert local[0] == "MISSING_LOCAL" and local[1]["evidence"] == "corpus_file"
     snap = rd.env_error_subtype(env(MNF), "No module named 'mb_misc'",
-                                {"name": "mb_misc", "stdlib": False, "project_hits": ["lib/mb_misc.py"]}, set())
-    assert snap[0] == "MISSING_LOCAL" and snap[1]["local_check"] == "snapshot"
+                                {"name": "mb_misc", "stdlib": False, "project_hits": ["lib/mb_misc.py"]}, set(),
+                                "snapshot_full")
+    assert snap[0] == "MISSING_LOCAL" and snap[1]["local_check"] == "snapshot_full"
     rel = rd.env_error_subtype(env(MNF[1:]), "attempted relative import with no known parent package",
                                {"name": None}, set())
     assert rel[0] == "MISSING_LOCAL" and rel[1]["evidence"] == "relative_import"

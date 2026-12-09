@@ -49,6 +49,7 @@ import tarfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 import config
@@ -213,7 +214,9 @@ def _input_tar(files, executables=()):
     return buf.getvalue()
 
 
-def docker_command(image, name, timeout, outputs=(), stdin_name=None, env=None, argv=(), limits=None):
+def docker_command(image, name, timeout, outputs=(), stdin_name=None, env=None, argv=(), limits=None,
+                   volumes=()):
+    """volumes: [(docker volume name, mount point)], each mounted read-only (project_volume)."""
     lim = dict(config.SANDBOX_LIMITS, **(limits or {}))
     cmd = [shutil.which("docker") or "docker", "run", "--rm", "-i", "--name", name,
            "--network", "none",
@@ -234,11 +237,58 @@ def docker_command(image, name, timeout, outputs=(), stdin_name=None, env=None, 
            "-e", "SB_OUTPUTS=" + " ".join(_safe_rel(o) for o in outputs)]
     for k, v in sorted((env or {}).items()):
         cmd += ["-e", f"{k}={v}"]
+    for vol, dst in volumes or ():
+        if not vol.startswith(PROJECT_VOLUME_PREFIX) or not dst.startswith("/") or "," in dst:
+            raise ValueError(f"refused volume mount {vol}:{dst}")
+        cmd += ["--mount", f"type=volume,src={vol},dst={dst},readonly"]
     cmd += ["--entrypoint", "/bin/sh", image, "-c", _SCRIPT, "sandbox"] + list(argv)
     return cmd
 
 
-def run(image, argv, files, timeout, outputs=(), stdin_name=None, env=None, executables=(), limits=None):
+PROJECT_VOLUME_PREFIX = "sbproj-"
+PROJECT_MOUNT = "/proj"
+
+
+@contextmanager
+def project_volume(archive, strip_components, image=None):
+    """A Docker volume holding a project snapshot (tar.gz bytes), unpacked by a separate
+    container (no network, all capabilities dropped, read-only root, archive on stdin, GNU tar
+    refusing absolute and '..' member names) and removed afterwards. Mount it read-only with
+    run(..., volumes=[(name, PROJECT_MOUNT)]). The archive is never unpacked on the host.
+    Raises RuntimeError when the volume cannot be made or the archive does not unpack."""
+    docker = shutil.which("docker") or "docker"
+    image = image or config.DYNAMIC_SANDBOX_IMAGE
+    lim = config.SANDBOX_LIMITS
+    vol = f"{PROJECT_VOLUME_PREFIX}{uuid.uuid4().hex[:16]}"
+    try:
+        r = subprocess.run([docker, "volume", "create", vol], capture_output=True, text=True, timeout=120)
+    except subprocess.SubprocessError as e:
+        raise RuntimeError(f"docker volume create failed: {e}")
+    if r.returncode != 0:
+        raise RuntimeError(f"docker volume create failed: {r.stderr.strip()[:500]}")
+    try:
+        unpack = (f"tar -xzf - -C /proj --no-same-owner --no-same-permissions "
+                  f"--strip-components={int(strip_components)} && chmod -R a+rX,go-w /proj")
+        cmd = [docker, "run", "--rm", "-i", "--network", "none", "--read-only", "--user", "0:0",
+               # root owns what it unpacks; DAC_OVERRIDE only for archives with read-only directories
+               "--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE",
+               "--security-opt", "no-new-privileges", "--pids-limit", str(lim["pids"]),
+               "--memory", lim["memory"], "--memory-swap", lim["memory"], "--cpus", str(lim["cpus"]),
+               "--mount", f"type=volume,src={vol},dst=/proj", "--entrypoint", "/bin/sh", image, "-c", unpack]
+        try:
+            p = subprocess.run(cmd, input=archive, capture_output=True, timeout=600)
+        except subprocess.SubprocessError as e:
+            raise RuntimeError(f"project snapshot did not unpack: {e}")
+        if p.returncode != 0:
+            raise RuntimeError(f"project snapshot did not unpack (exit {p.returncode}): "
+                               f"{p.stderr.decode('utf-8', 'replace').strip()[-500:]}")
+        yield vol
+    finally:
+        subprocess.run([docker, "volume", "rm", "-f", vol], capture_output=True, timeout=120)
+
+
+def run(image, argv, files, timeout, outputs=(), stdin_name=None, env=None, executables=(), limits=None,
+        volumes=()):
     """Run argv in /work/in of a fresh container holding `files` ({relative path: bytes|str}).
 
     outputs: relative paths (files or directories) to copy back after the command.
@@ -248,12 +298,13 @@ def run(image, argv, files, timeout, outputs=(), stdin_name=None, env=None, exec
     limits: overrides of config.SANDBOX_LIMITS for this call (diagnostics only, e.g.
     diagnose_kills.py; pipeline steps always run with the configured limits).
     """
-    res = _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables, limits)
+    extra = {"volumes": volumes} if volumes else {}
+    res = _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables, limits, **extra)
     first_error = None
     if res.error:
         # Phase 9 decision (Linux fix 7): a failed sandbox call is retried once.
         first_error = res.error
-        res = _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables, limits)
+        res = _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables, limits, **extra)
         res.attempts = 2
     if res.error and not res.error_kind:
         res.error_kind = "SANDBOX"
@@ -315,9 +366,9 @@ def report_budget(step):
     return b
 
 
-def _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables, limits=None):
+def _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables, limits=None, volumes=()):
     name = f"sandbox-{uuid.uuid4().hex[:16]}"
-    cmd = docker_command(image, name, timeout, outputs, stdin_name, env, argv, limits)
+    cmd = docker_command(image, name, timeout, outputs, stdin_name, env, argv, limits, volumes)
     data = _input_tar(files, executables)
     start = time.monotonic()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -436,13 +487,14 @@ def work_full_message(work):
             f"{size} KiB free, config.SANDBOX_LIMITS['work_tmpfs']); output files may be incomplete")
 
 
-def run_script(image, script, files, timeout, outputs=(), env=None, executables=()):
+def run_script(image, script, files, timeout, outputs=(), env=None, executables=(), volumes=()):
     """Run a driver shell script (text written by the pipeline, not corpus code) with
     /bin/sh in /work/in, next to `files`. Same limits and return value as run()."""
     if DRIVER_NAME in files:
         raise ValueError(f"{DRIVER_NAME} is reserved for the driver script")
+    extra = {"volumes": volumes} if volumes else {}
     return run(image, ["/bin/sh", DRIVER_NAME], dict(files, **{DRIVER_NAME: script}), timeout,
-               outputs=outputs, env=env, executables=executables)
+               outputs=outputs, env=env, executables=executables, **extra)
 
 
 def write_outputs(result, dest_dir, prefix=""):
