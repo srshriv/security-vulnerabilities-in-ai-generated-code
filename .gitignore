@@ -35,3 +35,4 @@ results/static/
 results/formal/
 results/calibration/
 .venv/
+results/collection_v2/
