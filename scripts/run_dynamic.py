@@ -10,9 +10,9 @@ programs. Every compile and execute step runs in the Docker sandbox
 
 Programs: every program of analysis_set in the chosen languages.
   C, in analysis_set_c_runnable, one container per program:
-    1. afl-clang-fast <config.DYNAMIC_C_CFLAGS> -c prog.c; the build log gives the number
-       of instrumented locations (edges_total). A failed build is BUILD_FAILED and
-       nothing runs (no build without sanitizers).
+    1. afl-clang-fast <config.DYNAMIC_C_CFLAGS> -c prog.c. A failed build is BUILD_FAILED
+       and nothing runs (no build without sanitizers). (The compiler pass prints no
+       instrumentation count without a terminal, so the build log is not read for it.)
     2. No `main` symbol in the object (nm): NO_ENTRY_POINT. Nothing runs; never clean.
     3. Link, then afl-fuzz -i seeds -o afl -V <fuzz seconds> -t <ms> -m none, input on
        stdin. Seeds: KLEE seeds of --seed-run (klee_seed_prep.py output, seed_type
@@ -24,9 +24,12 @@ Programs: every program of analysis_set in the chosen languages.
        deduplicate_crashes.py reads each report: CWE from the sanitizer error type
        only, crashes grouped by the top program frames. An AFL++ crash input that does
        not crash again is counted, not reported as a crash.
-    5. afl-showmap -C over the AFL++ queue: edges hit. edge_coverage_pct =
-       edges hit / instrumented locations; NULL (with coverage_status) when either is
-       unknown.
+    5. afl-showmap -C over the AFL++ queue: edges hit (tuples in the map).
+       edges_total = the binary's edge map size: "total_edges" of afl-fuzz's
+       fuzzer_stats, else "map size N" of the afl-showmap log (never the rounded
+       "out of N existing" figure). When both are present they must agree, else
+       coverage_status EDGES_TOTAL_MISMATCH. edge_coverage_pct = edges hit /
+       edges_total; NULL (with coverage_status) when either is unknown.
     Status: CRASH, else TIMEOUT (a replay exceeded the limit), else FUZZ_ERROR
     (afl-fuzz failed), else NO_CRASH.
   C not in analysis_set_c_runnable: NOT_RUNNABLE.
@@ -71,7 +74,7 @@ import klee_seed_prep
 import sandbox
 
 LANGUAGES = ("C", "Python", "JavaScript")
-INSTRUMENTED_RE = re.compile(r"Instrumented (\d+) locations")
+SHOWMAP_MAP_SIZE_RE = re.compile(r"Captured \d+ tuples \(map size (\d+)")
 CRASH_TIME_RE = re.compile(r"time:(\d+)")
 MAP_LINE_RE = re.compile(r"^\d+:\d+$")
 TRACEBACK = "Traceback (most recent call last):"
@@ -261,12 +264,14 @@ def interpret_c(files, row):
     except ValueError:
         execs = None
 
-    totals = [int(x) for x in INSTRUMENTED_RE.findall(build_log)]
-    edges_total = sum(totals) if totals else None
+    edges_total, total_source, map_sizes = edge_map_size(stats, _text(files, "showmap.log"))
     edges_hit, cov_status = None, None
     if "cov.map" in files and _int(files, "showmap.rc") == 0:
         edges_hit = sum(1 for ln in _text(files, "cov.map").splitlines() if MAP_LINE_RE.match(ln.strip()))
-        cov_status = "MEASURED" if edges_total else "EDGES_ONLY"
+        if total_source == "mismatch":
+            cov_status = "EDGES_TOTAL_MISMATCH"
+        else:
+            cov_status = "MEASURED" if edges_total else "EDGES_ONLY"
     elif "showmap.rc" in files:
         cov_status = "SHOWMAP_ERROR"
     else:
@@ -290,6 +295,7 @@ def interpret_c(files, row):
         "hang_inputs_replayed": sum(1 for n, _ in reports if n.startswith("hang_")),
         "hang_inputs_timed_out": sum(1 for n in timeouts if n.startswith("hang_")),
         "replay_timeouts": sorted(timeouts),
+        "edges_total_source": total_source, "edge_map_sizes": map_sizes,
         "unmapped_error_types": sorted({et for s in stacks for et in s["error_types"]
                                         if config.UNMAPPED_CWE in s["cwes"]}),
     }
@@ -305,6 +311,29 @@ def interpret_c(files, row):
         afl_execs=execs, edges_hit=edges_hit, edges_total=edges_total, edge_coverage_pct=pct,
         coverage_status=cov_status, exec_details=details)
     return row
+
+
+def edge_map_size(stats, showmap_log):
+    """(edges_total, source, {source: value}) of the fuzzed binary. Sources, both written by
+    every real run: fuzzer_stats "total_edges" (afl-fuzz) and "Captured N tuples (map size M"
+    of the afl-showmap log. source is 'fuzzer_stats', 'afl-showmap', 'mismatch' (both present,
+    different: edges_total None) or None (neither)."""
+    sizes = {}
+    try:
+        if "total_edges" in stats:
+            sizes["fuzzer_stats"] = int(stats["total_edges"])
+    except ValueError:
+        pass
+    m = SHOWMAP_MAP_SIZE_RE.search(showmap_log or "")
+    if m:
+        sizes["afl-showmap"] = int(m.group(1))
+    sizes = {k: v for k, v in sizes.items() if v > 0}
+    if not sizes:
+        return None, None, sizes
+    if len(set(sizes.values())) > 1:
+        return None, "mismatch", sizes
+    source = "fuzzer_stats" if "fuzzer_stats" in sizes else "afl-showmap"
+    return sizes[source], source, sizes
 
 
 def load_seeds(seed_run, pid):

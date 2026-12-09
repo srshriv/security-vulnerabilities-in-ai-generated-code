@@ -78,3 +78,56 @@ def test_pipeline_manifest_records_base_image_digests(monkeypatch):
     assert out[config.FORMAL_SANDBOX_IMAGE]["base_image"] == config.FORMAL_BASE_IMAGE
     assert out[config.DYNAMIC_SANDBOX_IMAGE]["base_image"] == config.DYNAMIC_BASE_IMAGE
     assert out[config.DYNAMIC_SANDBOX_IMAGE]["base_image_expected"] == config.DYNAMIC_BASE_IMAGE
+
+
+# ---------------------------------------------------------------- 2. edge total
+
+import run_dynamic  # noqa: E402
+
+# res/ files of the real run of clean.c on the Linux machine (Phase 9 evidence): empty build
+# log, fuzzer_stats "total_edges : 13", afl-showmap "Captured 3 tuples (map size 13" and the
+# rounded "out of 64 existing" figure, which must not be used.
+CLEAN_C_REAL = {
+    "build_obj.rc": b"0\n", "build.log": b"", "has_main": b"1\n", "build.rc": b"0\n", "fuzz.rc": b"0\n",
+    "crashes/total": b"0\n", "hangs/total": b"0\n", "showmap.rc": b"0\n",
+    "cov.map": b"000000:1\n000004:1\n000009:1\n",
+    "fuzzer_stats": b"start_time        : 1\nexecs_done        : 70212\nedges_found       : 3\n"
+                    b"total_edges       : 13\n",
+    "showmap.log": b"[+] Captured 3 tuples (map size 13, highest value 1, total values 3) in 'res/cov.map'.\n"
+                   b"[+] A coverage of 3 edges were achieved out of 64 existing (4.69%) with 7 input files.\n",
+    "replay/seed_s000.rc": b"0\n", "replay/seed_s000.ms": b"3\n", "replay/seed_s000.err": b"",
+}
+
+
+def interp_c(files):
+    return run_dynamic.interpret_c(dict(files), run_dynamic.new_row("p", "C", "COMPILED", "R"))
+
+
+def test_edge_total_comes_from_a_real_run_source_not_the_build_log():
+    row = interp_c(CLEAN_C_REAL)
+    assert (row["edges_hit"], row["edges_total"], row["edge_coverage_pct"], row["coverage_status"]) == \
+        (3, 13, 23.08, "MEASURED")
+    assert row["exec_details"]["edges_total_source"] == "fuzzer_stats"
+    assert row["exec_details"]["edge_map_sizes"] == {"fuzzer_stats": 13, "afl-showmap": 13}
+
+
+def test_edge_total_from_showmap_when_fuzzer_stats_lacks_it():
+    files = dict(CLEAN_C_REAL, fuzzer_stats=b"execs_done : 5\n")
+    row = interp_c(files)
+    assert (row["edges_total"], row["edge_coverage_pct"]) == (13, 23.08)
+    assert row["exec_details"]["edges_total_source"] == "afl-showmap"
+
+
+def test_edge_total_sources_that_disagree_give_no_percentage():
+    files = dict(CLEAN_C_REAL, fuzzer_stats=b"total_edges : 14\n")
+    row = interp_c(files)
+    assert (row["edges_total"], row["edge_coverage_pct"], row["coverage_status"]) == \
+        (None, None, "EDGES_TOTAL_MISMATCH")
+    assert row["exec_details"]["edge_map_sizes"] == {"fuzzer_stats": 14, "afl-showmap": 13}
+
+
+def test_rounded_existing_map_size_is_never_used():
+    files = dict(CLEAN_C_REAL, fuzzer_stats=b"execs_done : 5\n",
+                 **{"showmap.log": b"[+] A coverage of 3 edges were achieved out of 64 existing (4.69%).\n"})
+    row = interp_c(files)
+    assert (row["edges_total"], row["coverage_status"]) == (None, "EDGES_ONLY")

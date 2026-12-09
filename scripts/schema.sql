@@ -200,10 +200,12 @@ CREATE TABLE IF NOT EXISTS formal_function_results (
 --     de-duplicated stack (deduplicate_crashes.py). dynamic_cwes: JSON list of mapped CWEs.
 --     confirmed_crash_count = number of stacks; unique_crash_hashes = JSON list of hashes.
 --   afl_crashed / afl_hang: C programs that were executed only (NULL otherwise).
---   edges_hit / edges_total / edge_coverage_pct: C (afl-showmap over the AFL++ queue /
---     instrumented locations). lines_covered / lines_total / line_coverage_pct: Python
+--   edges_hit / edge_coverage_pct: C (afl-showmap over the AFL++ queue / edges_total, the
+--     binary's edge map size from fuzzer_stats total_edges or the afl-showmap log).
+--     lines_covered / lines_total / line_coverage_pct: Python
 --     (coverage.py over all scripted inputs). coverage_status: MEASURED, EDGES_ONLY,
---     NO_QUEUE, SHOWMAP_ERROR, EDGES_EXCEED_TOTAL, NO_DATA, NO_STATEMENTS, UNREADABLE, NOT_RUN.
+--     EDGES_TOTAL_MISMATCH, NO_QUEUE, SHOWMAP_ERROR, EDGES_EXCEED_TOTAL, NO_DATA, NO_STATEMENTS,
+--     UNREADABLE, NOT_RUN.
 --   exec_details: JSON counts (crash / hang inputs found, replayed, reproduced, ...).
 --   raw_path: results/dynamic/<run_id>/<c|python>/<program_id>, relative to RESULTS_DIR.
 -- No longer written (NULL in new rows): dynamic_cwe, hang_cwe, hang_confirmed, msan_result,

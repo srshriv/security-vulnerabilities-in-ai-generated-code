@@ -339,10 +339,16 @@ def test_python_status_precedence():
 # ---------------------------------------------------------------- C driver results
 
 def c_files(**over):
-    files = {"build_obj.rc": b"0\n", "build.log": b"[+] Instrumented 40 locations with no collisions\n",
+    # The shape of a real run's res/ files (Linux test, Phase 9): the AFL++ compiler pass
+    # prints nothing without a terminal; the edge map size is in fuzzer_stats and the
+    # afl-showmap log.
+    files = {"build_obj.rc": b"0\n", "build.log": b"",
              "has_main": b"1\n", "build.rc": b"0\n", "fuzz.rc": b"0\n", "crashes/total": b"0\n",
              "hangs/total": b"0\n", "showmap.rc": b"0\n", "cov.map": b"000001:1\n000007:2\n000009:1\n000011:4\n",
-             "fuzzer_stats": b"start_time : 1\nexecs_done : 12345\n",
+             "fuzzer_stats": b"start_time : 1\nexecs_done : 12345\nedges_found : 4\ntotal_edges : 40\n",
+             "showmap.log": b"[*] Reading from directory 'afl/default/queue'...\n"
+                            b"[+] Captured 4 tuples (map size 40, highest value 4, total values 8) in "
+                            b"'res/cov.map'.\n",
              "replay/seed_s000.rc": b"0\n", "replay/seed_s000.ms": b"4\n", "replay/seed_s000.err": b""}
     for k, v in over.items():
         k = k.replace("__", "/").replace("_DOT_", ".")
@@ -365,8 +371,8 @@ def test_c_no_crash_with_edge_coverage():
     assert row["crash_stacks"] == [] and row["confirmed_crash_count"] == 0
 
 
-def test_c_coverage_without_instrumentation_count_is_absolute_only():
-    row = interp(c_files(build_DOT_log="no count printed"))
+def test_c_coverage_without_edge_map_size_is_absolute_only():
+    row = interp(c_files(fuzzer_stats="execs_done : 12345\n", showmap_DOT_log="no size printed"))
     assert (row["edges_hit"], row["edges_total"], row["edge_coverage_pct"], row["coverage_status"]) == \
         (4, None, None, "EDGES_ONLY")
 
