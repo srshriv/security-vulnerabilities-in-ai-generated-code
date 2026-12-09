@@ -404,6 +404,65 @@ Built and tested with fixtures and mocked GitHub replies only (`tests/fake_githu
   passed count a file under every phrase it matched; new / limited / selected under its
   primary phrase only.
 
+## Phase 11: Fixes from the first trial on real data
+
+Evidence: run 20261209T131643Z, real database copy, `--limit 30`, Ubuntu 24.04 on WSL2, both
+images built from `0da61c9`. Built and tested on macOS (Docker Desktop, arm64) with the fixture
+database. **None of these fixes has run on the real database or on Linux.**
+
+| # | Item | Implementation | Commit | Not checked on this machine |
+|---|------|----------------|--------|-----------------------------|
+| 11.1 | KLEE seeds | `config.klee_tests_dir` (= `<klee dir>/klee-out`, where `klee_runner.py` writes); `klee_seed_prep.py` globs there, records `ktests_read` per program and in total, a count that differs from `formal_results.klee_test_cases` is a problem | `0c05227` | Real KLEE output (no formal image here) |
+| 11.2 | CBMC TOOL_ERROR | Sandbox reads the container's `memory.events` (`oom_kill`), `memory.peak`, `memory.max` before/after; `OUT_OF_MEMORY` status for CBMC, KLEE, replays, compile check, dynamic; CBMC stores exit code, stderr tail, elapsed seconds, kills, peak; `diagnose_kills.py` reruns killed programs with the configured and doubled memory and gives a verdict | `d15a49b` | The cause of exit 137 on prog_000084/096/111 (needs Linux: run `diagnose_kills.py`); cgroup v1 path |
+| 11.3 | Replay | Stdin bytes from scanf / getchar / fgets / read values in the trace, argv from argc'/argv'; functions without a body linked from libc, CONFIRMED only with the same failure class at the same line; `FILE_INPUT` reason; `replay_klee.py` replays KLEE error tests; `confirmation_source` in the matrix | `47f8272` | Real CBMC traces (shapes are hand-written from CBMC's XML writer; real-CBMC test skips) |
+| 11.4 | Interpreters | Dynamic image: Python 3.12.16, Node 22.24.0, coverage 7.18.0 (pinned with SHA-256); version check in every step that uses them; JS checked as `.cjs` then `.mjs` (`js_source_type`); `compile_check.py --recompute`, README step 5 | `4ec7a35` | The image build (DNS failures here); the real-image test skips |
+| 11.5a | ENV_ERROR subtypes | `MISSING_THIRD_PARTY` / `MISSING_LOCAL` / `NETWORK` / `DISPLAY` / `OTHER` per run and program, evidence recorded; summary counts | `d70729d` | Checked in the current (old) dynamic image only |
+| 11.5c | Project folder importable | Programs with a Phase 10 snapshot run with it mounted read-only (Docker volume filled by a separate container; nothing unpacked on the host) | `7fac8ee` | Phase 10 makes snapshots only for C, so no Python program has one; tested with built archives |
+| 11.6 | C static pillar | cppcheck + CodeQL (cpp, build-mode none, security-extended) with Flawfinder and Semgrep, all in `docker/static_c`; cppcheck main / strict / loose rules; C tool agreement in `static_summary.py` | `665069c` | The image build (registry unreachable); the real-image test skips |
+| 11.7 | `--limit` | `run_scope.py`: first N per language of the analysis set, the same in every step | `a248d8d` | A limited pipeline run end to end with real tools |
+| 11.5b | Import list | `list_python_imports.py` (AST only). Run on the fixture database only | this commit | The list for the real database: run it on Linux and choose packages |
+
+### Phase 11: decisions made in implementation (not in the request; to confirm)
+
+- 11.5b was done last, after 11.6 and 11.7, so that stopping after it did not leave items undone.
+- OUT_OF_MEMORY is only claimed from the kill counter: a run that did not finish while
+  `oom_kill` rose. Exit 137 without a kill is reported as SIGKILL with the counter value,
+  never as memory. Python OUT_OF_MEMORY is not counted as executed (like ENV_ERROR).
+  `diagnose_kills.py` doubles the memory limit (`--memory-factor 2`).
+- Replay class match (`config.REPLAY_CLASS_MATCH`): array_bounds = ASan bounds errors or UBSan
+  out-of-bounds-index; pointer_dereference = bounds errors, use-after-free/return/scope, SEGV,
+  UBSan null-pointer-use; overflow = UBSan signed-integer-overflow; division-by-zero = UBSan
+  integer-divide-by-zero. "Same place" = the top prog.c frame (or UBSan's line) equals the
+  failure line in prog.c, or the call site when the failure is inside a library model. The
+  same match is required on the stdin and argv routes, not only for libc functions.
+- gcc's UBSan prints no SUMMARY with `-fno-sanitize-recover`: the type is read from the
+  runtime-error message (`config.UBSAN_MESSAGE_TYPES`); `REPLAY_ENV` gains `report_error_type=1`.
+- argv values are never invented: argc' > 1 needs every argv'[i] in the trace (ARGV_UNKNOWN
+  otherwise). scanf return values must equal the number of conversions; fgets adds the
+  newline only when the line is shorter than the buffer; reading after EOF is refused.
+- KLEE replay: POSIX-runtime programs (`main` entry) only, at most `KLEE_REPLAY_MAX_TESTS` = 20
+  error tests per program; TIMEOUT / UNEXPLAINED_SIGNAL / OUT_OF_MEMORY stay their own statuses.
+- Interpreters: CPython from python-build-standalone (not deadsnakes), Node from nodejs.org;
+  exact versions are required (an older image is refused with a rebuild message). A C-only
+  compile check does not require them. `--recompute` sets files without a result to NULL.
+- ENV_ERROR: a program's subtype is that of its first ENV_ERROR run. MISSING_THIRD_PARTY needs a
+  ModuleNotFoundError, a module not in the image Python's stdlib, and no local evidence; without
+  a snapshot the only local evidence is the corpus paths of the same repository (at most 10
+  files per repository), recorded as `local_check`. Without the excepthook record the subtype is
+  OTHER. TimeoutError counts as NETWORK.
+- Snapshot runs: PYTHONPATH = the program's folder in the snapshot, then the project root; the
+  working directory stays the writable `/work/in`. The unpacking container runs as root with
+  only DAC_OVERRIDE.
+- cppcheck: `--enable=warning,portability`, defaults otherwise; every finding is a security rule
+  (as for Flawfinder); the CWE requirement applies to all three settings. CodeQL C runs offline
+  from the bundle (8g memory, 3g /work, `--ram 4096`). Semgrep in the image is pinned to
+  1.188.0 (build-arg to match the host); image and host CodeQL versions are recorded, not
+  forced equal. Kappa is None when undefined.
+- `--limit 0` is refused. The LLM review in a limited run asks only its sampled programs inside
+  the scope.
+- The import list counts programs, not import statements; it gives import names, not PyPI
+  distributions, and uses the host Python's `sys.stdlib_module_names` (version recorded).
+
 ---
 
 ## Not fixable in code (authors must do these)
@@ -415,4 +474,5 @@ Built and tested with fixtures and mocked GitHub replies only (`tests/fake_githu
 - **Not done.** Set the final reviewer models in `config.REVIEWER_MODELS` (the shipped entry is a placeholder; the pipeline refuses to start until it is replaced).
 - **Not done.** Run the fixed pipeline once on the real database on the Linux machine (order in `README.md`), then replace every number in the paper from that run's files.
 - **Not done.** Run collection v2 (Phase 10; order in `README.md`, "Collection v2") and check the report's CAPPED / SHORT / INCOMPLETE queries.
+- **Not done.** Phase 11 on Linux: rebuild the dynamic image and build `docker/static_c`, run `diagnose_kills.py` on prog_000084, prog_000096, prog_000111, run `compile_check.py --recompute`, and run `list_python_imports.py` on the real database, then choose the packages to install.
 - **Not decided.** How batch-2 rows enter stage 1 (`filter_stage1.py` needs `keyword_in_comment`, which nothing sets for batch 2).
