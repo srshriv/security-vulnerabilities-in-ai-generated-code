@@ -119,6 +119,8 @@ CREATE TABLE IF NOT EXISTS fetch_samples (
     target INTEGER NOT NULL,
     min_per_tool INTEGER NOT NULL,
     seed INTEGER NOT NULL,
+    -- the generator's seed: random.Random(seed_string), "<seed>:<language>" (C-first collection)
+    seed_string TEXT,
     drawn_at TEXT NOT NULL,
     UNIQUE(language, stratum_tool)
 );

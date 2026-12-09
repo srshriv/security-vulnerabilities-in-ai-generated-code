@@ -92,15 +92,26 @@ class GhApi:
 
     def _rate_limit_wait(self, status, headers, body):
         """Seconds to wait if this reply is a rate-limit refusal, else None."""
+        got = self.rate_limit_reason(status, headers, body)
+        return got[0] if got else None
+
+    def rate_limit_reason(self, status, headers, body):
+        """(seconds, what set them) for a rate-limit refusal, else None. "what" names the
+        response header used (Retry-After, or X-RateLimit-Reset with the resource), or says that
+        only the message said "rate limit"."""
         if status not in (403, 429):
             return None
         text = body[:2000].decode("utf-8", "replace").lower()
+        res = headers.get("x-ratelimit-resource")
+        res = f", resource {res}" if res else ""
         if headers.get("retry-after"):
-            return int(headers["retry-after"]) + 2
+            return int(headers["retry-after"]) + 2, f"HTTP {status} Retry-After: {headers['retry-after']}{res}"
         if headers.get("x-ratelimit-remaining") == "0" and headers.get("x-ratelimit-reset"):
-            return max(int(headers["x-ratelimit-reset"]) - int(self._clock()) + 5, 5)
+            return (max(int(headers["x-ratelimit-reset"]) - int(self._clock()) + 5, 5),
+                    f"HTTP {status} X-RateLimit-Remaining: 0, X-RateLimit-Reset: {headers['x-ratelimit-reset']}{res}")
         if "rate limit" in text:
-            return config.GH_SECONDARY_LIMIT_WAIT_SECONDS
+            return (config.GH_SECONDARY_LIMIT_WAIT_SECONDS,
+                    f"HTTP {status} message 'rate limit', no wait header{res} (fixed wait)")
         return None
 
     def get(self, path, params=None, accept=None, kind="core"):
@@ -120,12 +131,13 @@ class GhApi:
             parsed = parse_include_output(out or b"")
             if parsed is not None:
                 status, headers, body = parsed
-                wait = self._rate_limit_wait(status, headers, body)
-                if wait is not None:
+                got = self.rate_limit_reason(status, headers, body)
+                if got is not None:
+                    wait, why = got
                     waits += 1
                     if waits > config.GH_MAX_RATE_LIMIT_WAITS:
                         raise GhError(f"{path}: still rate limited after {waits - 1} waits")
-                    self._log(f"[rate limit] {path}: waiting {wait}s")
+                    self._log(f"[rate limit] {path}: waiting {wait}s ({why})")
                     self._sleep(wait)
                     continue
                 if status < 500:

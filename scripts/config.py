@@ -1005,7 +1005,25 @@ COLLECTION_SEARCH_SIZE_MAX = 384 * 1024
 
 # GitHub API through the authenticated gh CLI (gh api). Code search allows 10 requests per
 # minute; other REST calls 5,000 per hour.
-GH_MIN_INTERVAL_SECONDS = {"search": 7.0, "core": 0.75}
+# The search interval can be overridden with GH_SEARCH_INTERVAL_SECONDS (a number > 0); the
+# default stays 7 s.
+GH_SEARCH_INTERVAL_DEFAULT_SECONDS = 7.0
+
+
+def _search_interval():
+    raw = os.environ.get("GH_SEARCH_INTERVAL_SECONDS")
+    if raw is None:
+        return GH_SEARCH_INTERVAL_DEFAULT_SECONDS
+    try:
+        v = float(raw)
+    except ValueError:
+        v = 0
+    if not v > 0:
+        sys.exit(f"ERROR: GH_SEARCH_INTERVAL_SECONDS must be a number > 0, got {raw!r}")
+    return v
+
+
+GH_MIN_INTERVAL_SECONDS = {"search": _search_interval(), "core": 0.75}
 GH_CALL_TIMEOUT_SECONDS = 120
 # Network errors, gh failures without an HTTP reply and HTTP 5xx are retried this many times
 # in all, waiting GH_RETRY_BACKOFF_SECONDS * 2**(attempt-1) between tries; then the step

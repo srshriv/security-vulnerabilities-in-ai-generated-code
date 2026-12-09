@@ -24,6 +24,11 @@ Steps (each resumable: re-running continues where a stopped run left off):
           (1,500, at least 150 per tool), stratified by the tool of the file's first phrase
           (TOOL before GENERIC, then phrase order); listing and sample sizes go to
           fetch_samples, the other listed files become NOT_SAMPLED and are never downloaded.
+          --languages (C-first collection): only those languages are planned, sampled and
+          downloaded, and only their search queries must be finished. Each language draws
+          from its own generator, random.Random("<COLLECTION_FETCH_SAMPLE_SEED>:<Language>")
+          (e.g. "20261210:Python"), so a language's sample does not depend on which other
+          languages were fetched before or with it.
           Files are downloaded as text only; nothing downloaded is ever executed. Then the content check
           (content_check.py) for every phrase whose search found the file: the phrase must
           appear in the file as written, and for the GENERIC group "AI" must be a
@@ -52,7 +57,7 @@ rate limits and retries.
 
 Usage:
   python3 scripts/collect_github.py search [--languages C Python JavaScript] [--staging PATH]
-  python3 scripts/collect_github.py fetch  [--staging PATH]
+  python3 scripts/collect_github.py fetch  [--languages C] [--staging PATH]
   python3 scripts/collect_github.py status [--staging PATH]
   python3 scripts/collect_github.py --smoke
 """
@@ -200,13 +205,16 @@ def run_search(conn, api, languages, log=print):
 RAW_ACCEPT = "application/vnd.github.raw"
 
 
-def plan_candidates(conn):
-    """One candidate per distinct (repository, path, commit) listed by a DONE or CAPPED query."""
+def plan_candidates(conn, languages=None):
+    """One candidate per distinct (repository, path, commit) listed by a DONE or CAPPED query
+    (of the given languages; default every language)."""
+    langs = tuple(languages or config.COLLECTION_LANGUAGES)
     conn.execute(
         "INSERT OR IGNORE INTO candidates (repo_name, file_path, commit_sha, language) "
         "SELECT h.repo_name, h.file_path, h.commit_sha, q.language FROM search_hits h "
         "JOIN search_queries q ON q.id=h.query_id WHERE q.status IN ('DONE','CAPPED') "
-        "ORDER BY h.repo_name, h.file_path, h.commit_sha")
+        f"AND q.language IN ({','.join('?' * len(langs))}) "
+        "ORDER BY h.repo_name, h.file_path, h.commit_sha", langs)
     conn.commit()
 
 
@@ -307,18 +315,24 @@ def listing(conn, language):
     return [{"id": cid, "tool": tool} for cid, (_, tool) in sorted(best.items())]
 
 
-def draw_fetch_samples(conn, seed=None, log=print):
+def language_seed(seed, language):
+    """The seed string of one language's generator: "<seed>:<Language>" (C-first collection)."""
+    return f"{seed}:{language}"
+
+
+def draw_fetch_samples(conn, seed=None, log=print, languages=None):
     """Phase 10 decision D: the seeded oversample of Python and JavaScript, drawn once per
-    language from the complete listing; the rest becomes NOT_SAMPLED. Returns {language: drawn}."""
+    language from the complete listing; the rest becomes NOT_SAMPLED. One generator per
+    language, random.Random(language_seed(seed, language)). Returns {language: drawn}."""
     from select_v2 import sample_language
     seed = config.COLLECTION_FETCH_SAMPLE_SEED if seed is None else seed
     k = config.COLLECTION_FETCH_OVERSAMPLE
-    rng = random.Random(seed)
     out = {}
     for lang in sorted(config.COLLECTION_SAMPLE_SIZE):
         size = config.COLLECTION_SAMPLE_SIZE[lang]
-        if size is None:
+        if size is None or (languages is not None and lang not in languages):
             continue
+        rng = random.Random(language_seed(seed, lang))
         files = listing(conn, lang)
         drawn = conn.execute("SELECT COUNT(*) FROM fetch_samples WHERE language=?", (lang,)).fetchone()[0]
         if drawn:
@@ -339,8 +353,9 @@ def draw_fetch_samples(conn, seed=None, log=print):
         when = now()
         for tool, (n, m) in sorted(by_tool.items()):
             conn.execute("INSERT INTO fetch_samples (language, stratum_tool, listing_size, sampled, "
-                         "language_listing_size, target, min_per_tool, seed, drawn_at) VALUES (?,?,?,?,?,?,?,?,?)",
-                         (lang, tool, n, m, len(files), target, minimum, seed, when))
+                         "language_listing_size, target, min_per_tool, seed, seed_string, drawn_at) "
+                         "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                         (lang, tool, n, m, len(files), target, minimum, seed, language_seed(seed, lang), when))
         conn.executemany("UPDATE candidates SET fetch_sampled=? WHERE id=?",
                          [(int(f["id"] in chosen), f["id"]) for f in files])
         conn.executemany("UPDATE candidates SET status='NOT_SAMPLED' WHERE id=? AND status='PENDING'",
@@ -348,19 +363,25 @@ def draw_fetch_samples(conn, seed=None, log=print):
         conn.commit()
         out[lang] = len(chosen)
         log(f"fetch sample {lang}: {len(chosen)} of {len(files)} listed files (target {target}, "
-            f">= {minimum} per tool, seed {seed})")
+            f">= {minimum} per tool, seed {language_seed(seed, lang)!r})")
     return out
 
 
-def run_fetch(conn, api, log=print):
-    pending_queries = conn.execute("SELECT COUNT(*) FROM search_queries WHERE status='PENDING'").fetchone()[0]
+def run_fetch(conn, api, log=print, languages=None):
+    """Download the listed files of the given languages (default every language). Only the
+    search queries of those languages must be finished."""
+    langs = tuple(languages or config.COLLECTION_LANGUAGES)
+    marks = ",".join("?" * len(langs))
+    pending_queries = conn.execute(f"SELECT COUNT(*) FROM search_queries WHERE status='PENDING' "
+                                   f"AND language IN ({marks})", langs).fetchone()[0]
     if pending_queries:
-        sys.exit(f"ERROR: {pending_queries} search queries are not finished; run the search step first.")
-    plan_candidates(conn)
-    draw_fetch_samples(conn, log=log)
+        sys.exit(f"ERROR: {pending_queries} search queries of {', '.join(langs)} are not finished; run the search "
+                 f"step first (or fetch only languages whose search is finished, --languages).")
+    plan_candidates(conn, langs)
+    draw_fetch_samples(conn, log=log, languages=langs)
     todo = conn.execute("SELECT id, repo_name, file_path, commit_sha FROM candidates WHERE status='PENDING' "
-                        "ORDER BY id").fetchall()
-    log(f"fetch: {len(todo)} files to download")
+                        f"AND language IN ({marks}) ORDER BY id", langs).fetchall()
+    log(f"fetch ({', '.join(langs)}): {len(todo)} files to download")
     for k, (cid, repo, path, sha) in enumerate(todo, 1):
         result = fetch_one(conn, api, cid, repo, path, sha)
         if k % 100 == 0 or result != "FETCHED":
@@ -481,7 +502,7 @@ def main(argv=None, api=None):
     api = api or GhApi()
     if a.step == "fetch":
         try:
-            run_fetch(conn, api)
+            run_fetch(conn, api, languages=a.languages)
         except GhError as e:
             sys.exit(f"ERROR: {e}\nNothing is lost: run the same command again to resume.")
         finally:

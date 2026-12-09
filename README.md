@@ -350,6 +350,14 @@ python3 scripts/attrib.py scope --rater rater_A
 python3 scripts/attrib.py scope --rater rater_B
 ```
 
+Languages one at a time (C-first collection): `collect_github.py fetch --languages C` needs
+only the C search to be finished, and `select_v2.py --languages C` selects only C; Python and
+JavaScript follow later with `--languages Python JavaScript`. Each language has its own
+generator (`"<seed>:<Language>"`), so the samples equal those of a run over all languages,
+and a language already imported is refused. `GH_SEARCH_INTERVAL_SECONDS=20` slows the search
+(default 7 s). Fetch and search must not run at the same time (the search holds the staging
+database's write lock for each query).
+
 Batch-2 rows imported before `import_v2.py` set `keyword_in_comment` get it with
 `python3 scripts/verify_comment_location.py --batch2` (only rows where it is NULL).
 

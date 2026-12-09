@@ -365,6 +365,50 @@ batch-2 comment check uses the passing texts of the phrase, not `search_keyword`
 JavaScript uses the C comment rule (batch 1 had no JavaScript); Python PARTIAL takes every
 Python file of the tree (imports can be anywhere); smoke snapshots the smallest repository.
 
+### Phase 10: C-first collection
+
+The real search ran out of order with Python and JavaScript: C finished first (33 queries,
+all DONE), while Python and JavaScript kept hitting GitHub's secondary rate limits. To handle C
+without waiting, commit "Phase 10: C-first collection" adds:
+
+- `collect_github.py fetch --languages C`: only the search queries of the given languages
+  must be finished; only they are planned, sampled and downloaded.
+- `select_v2.py --languages C`: selects only those languages; refuses a language whose search
+  is unfinished, whose listed files were never planned or are not all downloaded, or that
+  already has batch-2 rows in the corpus (so each language is selected for import once and
+  the per-repository limit cannot be applied twice). `import_v2.py` and
+  `collection_report.py` are unchanged (they work per selection run).
+- **One generator per language replaces the decision "one `random.Random(seed)` draws in a
+  fixed order"** (Phase 10 decisions, list below), for both random draws:
+  - fetch oversample: `random.Random("20261210:JavaScript")`, `random.Random("20261210:Python")`
+    (`COLLECTION_FETCH_SAMPLE_SEED` + `":<Language>"`; stored in `fetch_samples.seed_string`);
+  - selection: `random.Random("20261209:C")`, `"20261209:JavaScript"`, `"20261209:Python"`
+    (`COLLECTION_SELECTION_SEED` + `":<Language>"`; stored in `selection_runs.params`, keys
+    `languages`, `seed_strings`). C draws only for the per-repository limit.
+  - Why: with one shared generator, the Python / JavaScript draws depend on how many draws
+    came before them (the C per-repository limit, and which languages are in the same run),
+    so selecting C first and Python / JavaScript later would give a different sample than one
+    run over all three. With one generator per language, a language's sample depends only on
+    its own files and the seed: C-first and all-at-once give the same samples (test
+    `test_c_first_gives_the_same_samples_as_all_at_once`; it fails with the shared generator).
+    Nothing had been drawn on real data before this change. Python seeds a string
+    deterministically (SHA-512), so no `hash()` is involved and no new seed number is added.
+  - Remaining difference (accepted): a Python or JavaScript file whose normalised content
+    equals a C file imported first is skipped as already in the corpus, where one run over
+    all languages would keep the copy with the smallest (repository, path).
+- `GH_SEARCH_INTERVAL_SECONDS` overrides the 7 s search interval (must be > 0). Each
+  rate-limit wait now logs the reply that set it (`Retry-After`, or `X-RateLimit-Reset` with
+  `X-RateLimit-Resource`, or only a "rate limit" message).
+
+Code versions of the real collection:
+- search (until it was stopped on 2026-12-10 at 137 DONE, 50 SPLIT, 25 PENDING; JavaScript 5
+  and Python 20 pending): commit `127b420`;
+- C fetch, C selection, report and import, and the resumed search: this commit
+  ("Phase 10: C-first collection"; hash given in its push and in the session report).
+The staging database does **not** store the code version of any stage (no column in
+`search_queries`, `candidates`, `fetch_samples` or `selection_runs`); this list is the
+record.
+
 #### Original list (accepted except where marked)
 
 - Commits are named `Phase 10.N: ...`, one per item (rule 7 names one commit per phase).
@@ -400,7 +444,8 @@ Python file of the tree (imports can be anywhere); smoke snapshots the smallest 
   GENERIC, then the earliest line, then list order. Every check is kept in staging.
 - The same path at several commits: the latest download is kept. Duplicates: the copy with the
   smallest (repository, path) is kept. Neither choice is random.
-- Seed `20261209`. One `random.Random(seed)` draws in a fixed order: first the per-repository
+- **Changed (C-first collection): one generator per language, see above.**
+  Seed `20261209`. One `random.Random(seed)` draws in a fixed order: first the per-repository
   limit (per repository and language, after de-duplication), then each language's sample. The
   per-tool minimum is drawn first and the rest is filled after; a language with <= 300 files
   keeps all of them.

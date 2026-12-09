@@ -24,12 +24,21 @@ Steps, in this order, each recorded per file:
      JavaScript a random sample (300) with at least config.COLLECTION_MIN_PER_TOOL (30)
      files of every attributed tool that has that many.
 
-Randomness: one random.Random(seed) (config.COLLECTION_SELECTION_SEED unless --seed),
-drawn in a fixed order (repositories and languages sorted, files sorted by id), so the same
-inputs and seed give the same selection. The seed and limits are stored in selection_runs.
+Randomness (C-first collection): one generator per language,
+random.Random("<seed>:<Language>") with seed = config.COLLECTION_SELECTION_SEED unless --seed
+(e.g. "20261209:Python"); steps 4 and 5 of a language draw from its own generator in a fixed
+order (repositories sorted, files sorted by id). A language's selection therefore does not
+depend on which other languages are selected in the same run or earlier. The seed, the seed
+strings, the languages and the limits are stored in selection_runs.
+
+--languages (default every language) selects only those languages. Each language is
+selected for import once: a language is refused while its search or download is
+unfinished, and when the corpus already holds batch-2 rows of it (imported from an earlier
+run). Steps 1-3 compare only files of the languages of this run with each other (and with
+everything already in raw_files).
 
 Usage:
-  python3 scripts/select_v2.py [--db CORPUS_DB] [--staging PATH] [--seed N]
+  python3 scripts/select_v2.py [--languages C] [--db CORPUS_DB] [--staging PATH] [--seed N]
 """
 import argparse
 import json
@@ -92,13 +101,52 @@ def sample_language(rng, files, size, min_per_tool):
     return set(taken)
 
 
-def select(st, corpus, corpus_path, seed):
-    files = eligible_files(st)
+def language_seed(seed, language):
+    return f"{seed}:{language}"
+
+
+def check_ready(st, corpus, langs):
+    """Exit unless every language in langs may be selected now (see the module doc)."""
+    problems = []
+    batch2 = "collection_batch" in {r[1] for r in corpus.execute("PRAGMA table_info(raw_files)")}
+    for lang in langs:
+        q = st.execute("SELECT COUNT(*) FROM search_queries WHERE status='PENDING' AND language=?", (lang,)).fetchone()[0]
+        if q:
+            problems.append(f"{lang}: {q} search queries are not finished")
+        unplanned = st.execute(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT h.repo_name, h.file_path, h.commit_sha FROM search_hits h "
+            "JOIN search_queries s ON s.id=h.query_id WHERE s.language=? AND s.status IN ('DONE','CAPPED')) x "
+            "WHERE NOT EXISTS (SELECT 1 FROM candidates c WHERE c.repo_name=x.repo_name AND c.file_path=x.file_path "
+            "AND c.commit_sha=x.commit_sha)", (lang,)).fetchone()[0]
+        if unplanned:
+            problems.append(f"{lang}: {unplanned} listed files were never planned for download (run fetch)")
+        pending = st.execute("SELECT COUNT(*) FROM candidates WHERE status='PENDING' AND language=?",
+                             (lang,)).fetchone()[0]
+        if pending:
+            problems.append(f"{lang}: {pending} files are not downloaded yet; finish 'collect_github.py fetch'")
+        if batch2:
+            done = corpus.execute("SELECT COUNT(*) FROM raw_files WHERE collection_batch=2 AND language=?",
+                                  (lang,)).fetchone()[0]
+            if done:
+                problems.append(f"{lang}: the corpus already holds {done} batch-2 rows (selected and imported before)")
+    if problems:
+        sys.exit("ERROR: cannot select:\n  " + "\n  ".join(problems))
+
+
+def select(st, corpus, corpus_path, seed, languages=None):
+    langs = tuple(sorted(languages or config.COLLECTION_SAMPLE_SIZE))
+    unknown = [lang for lang in langs if lang not in config.COLLECTION_SAMPLE_SIZE]
+    if unknown:
+        sys.exit(f"ERROR: unknown language(s): {', '.join(unknown)}")
+    check_ready(st, corpus, langs)
+    files = {i: f for i, f in eligible_files(st).items() if f["language"] in langs}
     paths, digests = corpus_keys(corpus)
     n_raw, max_id = corpus.execute("SELECT COUNT(*), MAX(id) FROM raw_files").fetchone()
     params = {"max_files_per_repo": config.COLLECTION_MAX_FILES_PER_REPO,
               "sample_size": config.COLLECTION_SAMPLE_SIZE, "min_per_tool": config.COLLECTION_MIN_PER_TOOL,
-              "duplicate_key": "filter_stage1.content_digest (SHA-256 of whitespace-normalised text)"}
+              "duplicate_key": "filter_stage1.content_digest (SHA-256 of whitespace-normalised text)",
+              "languages": list(langs), "seed_strings": {lang: language_seed(seed, lang) for lang in langs},
+              "generator": "one random.Random(seed_string) per language"}
     cur = st.execute("INSERT INTO selection_runs (seed, params, corpus_db, corpus_raw_files, corpus_max_id, created_at) "
                      "VALUES (?,?,?,?,?,?)", (seed, json.dumps(params, sort_keys=True), corpus_path, n_raw, max_id,
                                               datetime.now(timezone.utc).isoformat()))
@@ -132,20 +180,20 @@ def select(st, corpus, corpus_path, seed):
             if f is not keep:
                 skip[f["id"]], dup_of[f["id"]] = "DUPLICATE_CONTENT", keep["id"]
 
-    rng = random.Random(seed)
-    # 4. per-repository limit
     new = [f for f in sorted(files.values(), key=lambda f: f["id"]) if f["id"] not in skip]
-    by_repo = defaultdict(list)
-    for f in new:
-        by_repo[(f["repo"], f["language"])].append(f["id"])
-    kept = set()
-    for key in sorted(by_repo):
-        ids = by_repo[key]
-        kept |= set(ids) if len(ids) <= config.COLLECTION_MAX_FILES_PER_REPO else \
-            set(rng.sample(ids, config.COLLECTION_MAX_FILES_PER_REPO))
-    # 5. per-language sample
-    selected = set()
-    for lang in sorted(config.COLLECTION_SAMPLE_SIZE):
+    kept, selected = set(), set()
+    for lang in langs:
+        rng = random.Random(language_seed(seed, lang))
+        # 4. per-repository limit
+        by_repo = defaultdict(list)
+        for f in new:
+            if f["language"] == lang:
+                by_repo[f["repo"]].append(f["id"])
+        for repo in sorted(by_repo):
+            ids = by_repo[repo]
+            kept |= set(ids) if len(ids) <= config.COLLECTION_MAX_FILES_PER_REPO else \
+                set(rng.sample(ids, config.COLLECTION_MAX_FILES_PER_REPO))
+        # 5. the language's sample
         pool = [f for f in new if f["language"] == lang and f["id"] in kept]
         selected |= sample_language(rng, pool, config.COLLECTION_SAMPLE_SIZE[lang], config.COLLECTION_MIN_PER_TOOL)
 
@@ -179,13 +227,12 @@ def main(argv=None):
     p.add_argument("--db", default=config.CORPUS_DB, help="corpus database, read only (default: CORPUS_DB)")
     p.add_argument("--staging", default=None, help="staging database (default: COLLECTION_STAGING_DB)")
     p.add_argument("--seed", type=int, default=config.COLLECTION_SELECTION_SEED)
+    p.add_argument("--languages", nargs="+", default=None, choices=sorted(config.COLLECTION_SAMPLE_SIZE),
+                   help="select only these languages (default: every language)")
     a = p.parse_args(argv)
     st = staging.connect(a.staging)
-    pending = st.execute("SELECT COUNT(*) FROM candidates WHERE status='PENDING'").fetchone()[0]
-    if pending:
-        sys.exit(f"ERROR: {pending} files are not downloaded yet; finish 'collect_github.py fetch' first.")
     corpus = config.connect(a.db, read_only=True)
-    run_id = select(st, corpus, a.db, a.seed)
+    run_id = select(st, corpus, a.db, a.seed, a.languages)
     corpus.close()
     for line in summary(st, run_id):
         print(line)
