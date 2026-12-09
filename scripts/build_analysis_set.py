@@ -11,6 +11,10 @@ Creates two views (replacing earlier versions of them; no table is touched):
       attributed_tool = filtered_files.model (a product/tool name such as copilot or
       chatgpt, not necessarily a model).
 
+  Rule-based exclusions (config.ANALYSIS_RULE_EXCLUSIONS, Phase 11 trial 2), applied next
+  to corpus_exclusions (a human table, never written here): JavaScript-labelled files with
+  a TypeScript ending (.ts, .tsx, .mts, .cts). Each rule's count and reason are printed.
+
   Source (author decision, Phase 8): only programs of one source, config.ANALYSIS_SOURCE
   (GITHUB or SYNTHETIC; --source overrides): GitHub and synthetic rows are never pooled. A row
   is SYNTHETIC when raw_files.repo_name = 'SYNTHETIC'; a filtered_files.source that disagrees
@@ -65,8 +69,13 @@ JOIN final_labels fl ON fl.file_id = f.raw_file_id
 WHERE f.stage1 = 'PASSED'
   AND fl.label = 'Y'
   AND f.raw_file_id NOT IN (SELECT file_id FROM corpus_exclusions WHERE file_id IS NOT NULL)
+  {{rule_exclusions}}
   AND (CASE WHEN r.repo_name = 'SYNTHETIC' THEN 'SYNTHETIC' ELSE 'GITHUB' END) = '{{source}}'
 """
+
+
+def rule_exclusions_sql():
+    return "\n  ".join(f"AND NOT ({cond})" for _, _, cond in config.ANALYSIS_RULE_EXCLUSIONS)
 
 C_RUNNABLE_SQL = f"""
 CREATE VIEW {config.ANALYSIS_SET_C_RUNNABLE} AS
@@ -109,7 +118,7 @@ def build(db_path, source=None):
     conn.execute("BEGIN IMMEDIATE")
     conn.execute(f"DROP VIEW IF EXISTS {config.ANALYSIS_SET_C_RUNNABLE}")
     conn.execute(f"DROP VIEW IF EXISTS {config.ANALYSIS_SET}")
-    conn.execute(ANALYSIS_SET_SQL.replace("{source}", source))
+    conn.execute(ANALYSIS_SET_SQL.replace("{source}", source).replace("{rule_exclusions}", rule_exclusions_sql()))
     conn.execute(C_RUNNABLE_SQL)
     unrepaired = conn.execute(
         f"SELECT COUNT(*) FROM {config.ANALYSIS_SET} f JOIN filtered_files ff ON ff.id = f.id "
@@ -128,9 +137,19 @@ def build(db_path, source=None):
         "JOIN final_labels fl ON fl.file_id = f.raw_file_id "
         "WHERE f.stage1 = 'PASSED' AND fl.label = 'Y' "
         "AND f.raw_file_id NOT IN (SELECT file_id FROM corpus_exclusions WHERE file_id IS NOT NULL) "
-        "GROUP BY 1").fetchall()
+        + " ".join(f"AND NOT ({cond}) " for _, _, cond in config.ANALYSIS_RULE_EXCLUSIONS)
+        + "GROUP BY 1").fetchall()
+    rule_excluded = {name: {"reason": reason, "programs": conn.execute(
+        "SELECT COUNT(*) FROM filtered_files f JOIN raw_files r ON r.id = f.raw_file_id "
+        "JOIN final_labels fl ON fl.file_id = f.raw_file_id "
+        "WHERE f.stage1 = 'PASSED' AND fl.label = 'Y' "
+        "AND f.raw_file_id NOT IN (SELECT file_id FROM corpus_exclusions WHERE file_id IS NOT NULL) "
+        "AND (CASE WHEN r.repo_name = 'SYNTHETIC' THEN 'SYNTHETIC' ELSE 'GITHUB' END) = ? "
+        f"AND ({cond})", (source,)).fetchone()[0]}
+        for name, reason, cond in config.ANALYSIS_RULE_EXCLUSIONS}
     stats = {
         "source": source,
+        "rule_excluded": rule_excluded,
         "left_out_other_source": {k: n for k, n in other if k != source},
         "model_unverified": conn.execute(f"SELECT COUNT(*) FROM {config.ANALYSIS_SET} "
                                          f"WHERE model_verified = 0").fetchone()[0],
@@ -160,6 +179,8 @@ def main():
     if s["model_unverified"]:
         print(f"Model unverified        : {s['model_unverified']} synthetic program(s) without a recorded "
               f"model ID; left out of every per-model number")
+    for name, x in s["rule_excluded"].items():
+        print(f"Left out ({name}): {x['programs']} labelled-Y program(s); {x['reason']}")
     print(f"Stage-1 passed          : {s['stage1_passed']}")
     print(f"analysis_set            : {s['analysis_set']}")
     print(f"analysis_set_c_runnable : {s['analysis_set_c_runnable']}")

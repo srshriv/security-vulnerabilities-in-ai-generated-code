@@ -138,6 +138,38 @@ CPPCHECK_IGNORED_IDS = frozenset({"missingInclude", "missingIncludeSystem", "che
 
 # ESLint flat config that enables eslint-plugin-security (resolved from <repo>/node_modules).
 ESLINT_CONFIG = os.path.join(SCRIPTS_DIR, "eslint.config.mjs")
+# JavaScript parse modes (Phase 11, trial 2): a JavaScript file is read first as an ES module
+# with JSX, then as a script with JSX, by ESLint (run_static.py) and by compile_check.py's
+# syntax check (js_syntax_check.mjs, ESLint's parser espree). The order and options live in
+# js_parse.mjs; this tuple must match it (tests check). ESLint ERROR / SYNTAX_FAIL only when
+# every mode fails; the mode that parsed is stored as js_source_type
+# (static_tool_runs.js_source_type for ESLint, filtered_files.js_source_type for compile_check).
+JS_SOURCE_TYPES = ("module", "script")
+# Third-party packages of the dynamic sandbox's Python (Phase 11, trial 2): exact pins with
+# hashes. run_dynamic.py records `pip freeze` of the image in its manifest and refuses an
+# image whose installed versions differ from this file (sandbox.require_python_packages).
+DYNAMIC_PYTHON_REQUIREMENTS = os.path.join(REPO_ROOT, "docker", "dynamic", "requirements-sandbox.txt")
+# Never installed: they need model files or network access the sandbox does not have.
+DYNAMIC_PYTHON_NOT_INSTALLED = ("torch", "torchvision", "tensorflow", "transformers")
+# Rule-based exclusions from analysis_set (build_analysis_set.py), applied next to the human
+# corpus_exclusions table, which stays read-only: (name, reason, SQL condition on
+# filtered_files f and raw_files r). Each is counted and printed by build_analysis_set.py.
+TYPESCRIPT_SUFFIXES = (".ts", ".tsx", ".mts", ".cts")
+ANALYSIS_RULE_EXCLUSIONS = (
+    ("TYPESCRIPT_FILE_LABELLED_JAVASCRIPT",
+     "file ending " + "/".join(TYPESCRIPT_SUFFIXES) + " labelled JavaScript: TypeScript, which the "
+     "JavaScript static tools (ESLint with espree, Semgrep and CodeQL in JavaScript mode) do not read "
+     "as JavaScript (Phase 11, trial 2)",
+     # NULL-safe (a NULL path must not drop the row): the filtered_files path, else raw_files r's
+     "f.language = 'JavaScript' AND (" + " OR ".join(
+         f"lower(COALESCE(f.file_path, r.file_path, '')) LIKE '%{s}'" for s in TYPESCRIPT_SUFFIXES) + ")"),
+)
+JS_SOURCE_TYPE_ENV = "VULN_STUDY_JS_SOURCE_TYPE"
+JS_PARSE_FILE = os.path.join(SCRIPTS_DIR, "js_parse.mjs")
+JS_SYNTAX_CHECK_FILE = os.path.join(SCRIPTS_DIR, "js_syntax_check.mjs")
+# espree and the packages it imports, copied from <repo>/node_modules into the sandbox for
+# compile_check.py, so the sandbox runs the same parser files as ESLint on the host.
+JS_PARSER_PACKAGES = ("espree", "acorn", "acorn-jsx", "eslint-visitor-keys")
 
 # Wall-clock limits. A tool that exceeds its limit gets status TIMEOUT.
 STATIC_FILE_TIMEOUT_SECONDS = 120          # one tool on one program
@@ -561,6 +593,10 @@ PYTHON_STATUS_PRECEDENCE = ("CRASH", "TIMEOUT", "OUT_OF_MEMORY", "ENV_ERROR", "I
 #   display    a class in its MRO is in PYTHON_DISPLAY_ERROR_CLASSES (tkinter.TclError,
 #              python-xlib display errors), or its message contains one of
 #              PYTHON_DISPLAY_ERROR_MESSAGES (case-insensitive): a "no display" error
+#   framework  (Phase 11, trial 2) a framework file run outside its project: a class in its
+#              MRO is in PYTHON_FRAMEWORK_CONTEXT_CLASSES, or its type is a key of
+#              PYTHON_FRAMEWORK_CONTEXT_MESSAGES and its message starts with one of that
+#              key's messages. Never a crash of the program.
 # The MRO is written by an excepthook installed in the sandbox (sitecustomize). When
 # it is missing (the program replaced sys.excepthook), the type name from the
 # traceback is checked against PYTHON_ENV_ERROR_NAMES and the same package / display
@@ -576,6 +612,19 @@ PYTHON_DISPLAY_ERROR_MESSAGES = ("no display name", "couldn't connect to display
                                  "$display environment variable")
 # Environment of every Python run in the sandbox, so GUI programs start without a
 # display (Qt offscreen platform, SDL dummy video driver, matplotlib Agg backend).
+# Exact class names and messages, from real runs in the dynamic sandbox (Phase 11, trial 2):
+#   Django / Django REST framework without a project: "Requested setting X, but settings are
+#   not configured" (ImproperlyConfigured) and "Apps aren't loaded yet." (AppRegistryNotReady)
+#   Flask outside an application or request (request, session, g, current_app, url_for):
+#   RuntimeError "Working outside of application context." / "... request context."
+# FastAPI showed none of this kind (an app file defines the app and exits; uvicorn.run needs
+# uvicorn, which is not installed: MISSING_THIRD_PARTY). SQLAlchemy's OperationalError ("no
+# such table", "unable to open database file") is not listed: it can also be a bug of the
+# program, so it stays CRASH until the authors decide.
+PYTHON_FRAMEWORK_CONTEXT_CLASSES = frozenset({"django.core.exceptions.ImproperlyConfigured",
+                                              "django.core.exceptions.AppRegistryNotReady"})
+PYTHON_FRAMEWORK_CONTEXT_MESSAGES = {"RuntimeError": ("Working outside of application context",
+                                                      "Working outside of request context")}
 PYTHON_HEADLESS_ENV = {"QT_QPA_PLATFORM": "offscreen", "SDL_VIDEODRIVER": "dummy", "MPLBACKEND": "Agg"}
 # A Python run killed by a signal is ENV_ERROR (rule 'qt_display') instead of CRASH when
 # its stderr contains one of these Qt messages (case-insensitive): Qt aborts when it
@@ -615,10 +664,12 @@ PYTHON_INPUT_ERRORS = frozenset({"EOFError", "KeyboardInterrupt"})
 #   NETWORK              a class in the MRO is in PYTHON_NETWORK_ERROR_CLASSES, or rule package
 #                        (requests / httpx / aiohttp), or the message contains one of
 #                        PYTHON_NETWORK_ERROR_MESSAGES (case-insensitive)
+#   FRAMEWORK_CONTEXT    rule framework (Phase 11, trial 2): a Django / Flask file run outside
+#                        its project (PYTHON_FRAMEWORK_CONTEXT_*)
 #   OTHER                anything else (file system, permissions, a standard-library module
 #                        missing from the image, "cannot import name ..." from an installed
 #                        module)
-ENV_ERROR_SUBTYPES = ("MISSING_THIRD_PARTY", "MISSING_LOCAL", "NETWORK", "DISPLAY", "OTHER")
+ENV_ERROR_SUBTYPES = ("MISSING_THIRD_PARTY", "MISSING_LOCAL", "NETWORK", "DISPLAY", "FRAMEWORK_CONTEXT", "OTHER")
 PYTHON_NETWORK_ERROR_CLASSES = frozenset("""
 ConnectionError BrokenPipeError ConnectionAbortedError ConnectionRefusedError ConnectionResetError TimeoutError
 socket.error socket.gaierror socket.herror socket.timeout

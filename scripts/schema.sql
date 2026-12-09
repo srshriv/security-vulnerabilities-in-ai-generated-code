@@ -105,7 +105,9 @@ CREATE TABLE IF NOT EXISTS static_program_flags (
 );
 
 -- One row per program per tool per run: did the tool run on it?
--- status: OK, ERROR, TIMEOUT. error_text holds the tool's message for ERROR/TIMEOUT.
+-- status: OK, ERROR, TIMEOUT. error_text holds the tool's message for ERROR/TIMEOUT; it is never
+-- empty (run_static.ensure_error_text: else the end of the tool's output). js_source_type:
+-- ESLint only, the parse mode that worked ('module' or 'script', config.JS_SOURCE_TYPES).
 CREATE TABLE IF NOT EXISTS static_tool_runs (
     run_id TEXT NOT NULL,
     program_id TEXT NOT NULL REFERENCES filtered_files(program_id),
@@ -115,7 +117,8 @@ CREATE TABLE IF NOT EXISTS static_tool_runs (
     status TEXT NOT NULL,
     finding_count INTEGER,
     error_text TEXT,
-    raw_path TEXT
+    raw_path TEXT,
+    js_source_type TEXT
 );
 
 -- One row per C program of analysis_set for the latest formal run (run_id), written by

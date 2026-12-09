@@ -13,10 +13,14 @@ writes nothing.
               in filtered_files.repaired_content; analysis_set exposes it as
               file_content); else COMPILE_FAIL.
   Python      python3 -m py_compile (config.DYNAMIC_PYTHON_VERSION): SYNTAX_OK / SYNTAX_FAIL.
-  JavaScript  node --check (config.DYNAMIC_NODE_VERSION), first as a CommonJS script (the file
-              as .cjs), then, if that fails, as an ES module (.mjs): SYNTAX_OK when either
-              passes, filtered_files.js_source_type 'script' or 'module'; SYNTAX_FAIL when both
-              fail (Phase 11.4: node --check of a .js file rejected import / export).
+  JavaScript  ESLint's parser (espree) in the same modes and order as run_static.py runs ESLint
+              (Phase 11, trial 2; config.JS_SOURCE_TYPES, js_parse.mjs): an ES module with JSX,
+              then a script with JSX. SYNTAX_OK when either parses (filtered_files.js_source_type
+              'module' or 'script'); SYNTAX_FAIL when both fail. JavaScript has only the static
+              pillar, so the question is whether the static tools can read the file, not whether
+              Node can run it (node --check rejected JSX). js_syntax_check.mjs runs under the
+              image's node; espree and its imports are copied from <repo>/node_modules (npm ci)
+              into each container, so it is the parser ESLint uses.
   A file with no content is COMPILE_FAIL. A check that times out, or whose result
   the sandbox did not return, leaves compile_status NULL and makes the script exit 1.
   A batch whose sandbox call fails (after one retry, sandbox.run) leaves its files NULL,
@@ -64,11 +68,36 @@ EXT = {"C": ".c", "Python": ".py", "JavaScript": ".js"}
 COMMANDS = {
     "C": ["gcc", "-Wall", "-Wno-unused", "-fsyntax-only"],
     "Python": ["python3", "-m", "py_compile"],
-    "JavaScript": ["node", "--check"],
+    "JavaScript": ["node", "tools/js_syntax_check.mjs"],
 }
-# JavaScript is checked as a CommonJS script first, then as an ES module (file extensions
-# force node's choice): (js_source_type, extension).
-JS_MODES = (("script", ".cjs"), ("module", ".mjs"))
+JS_PARSER_SUFFIXES = (".js", ".cjs", ".mjs", ".json")
+
+
+def js_parser_files():
+    """{sandbox path: bytes}: js_syntax_check.mjs, js_parse.mjs and the parser packages
+    (config.JS_PARSER_PACKAGES) from <repo>/node_modules. Exits when a package is missing."""
+    out = {}
+    for src, name in ((config.JS_SYNTAX_CHECK_FILE, "js_syntax_check.mjs"), (config.JS_PARSE_FILE, "js_parse.mjs")):
+        with open(src, "rb") as f:
+            out[f"tools/{name}"] = f.read()
+    for pkg in config.JS_PARSER_PACKAGES:
+        root = os.path.join(config.REPO_ROOT, "node_modules", pkg)
+        if not os.path.isfile(os.path.join(root, "package.json")):
+            sys.exit(f"ERROR: {root} missing: the JavaScript syntax check uses ESLint's parser from "
+                     f"node_modules. Run 'npm ci' in the repository; nothing was checked.")
+        for d, _, files in os.walk(root):
+            for name in files:
+                if name.endswith(JS_PARSER_SUFFIXES):
+                    path = os.path.join(d, name)
+                    with open(path, "rb") as f:
+                        out["tools/node_modules/" + os.path.relpath(path, os.path.join(config.REPO_ROOT, "node_modules"))
+                            .replace(os.sep, "/")] = f.read()
+    return out
+
+
+def js_parser_version():
+    with open(os.path.join(config.REPO_ROOT, "node_modules", "espree", "package.json"), encoding="utf-8") as f:
+        return json.load(f)["version"]
 
 
 def repaired_source(content):
@@ -79,19 +108,18 @@ def check_batch(items, image=None):
     """items: [(key, language, source)]. Returns {key: exit code or None (no result /
     timed out)} and {key: tool output}. Runs one sandbox container."""
     files, lines = {}, ["set -u", "mkdir -p res"]
+    if any(lang == "JavaScript" for _, lang, _ in items):
+        files.update(js_parser_files())
     for i, (key, lang, src) in enumerate(items):
         if lang == "JavaScript":
-            (m1, e1), (m2, e2) = JS_MODES
-            files[f"src/f{i:05d}{e1}"] = src
-            files[f"src/f{i:05d}{e2}"] = src
-            node = " ".join(shlex.quote(c) for c in COMMANDS[lang])
-            lines.append(f"timeout -k 2 {CHECK_TIMEOUT_SECONDS} {node} src/f{i:05d}{e1} >res/.log 2>&1; rc=$?; "
-                         f"echo {m1} >res/f{i:05d}.mode; "
-                         f"if [ $rc != 0 ] && [ $rc != 124 ] && [ $rc != 137 ]; then "
-                         f"timeout -k 2 {CHECK_TIMEOUT_SECONDS} {node} src/f{i:05d}{e2} >res/.log2 2>&1; rc2=$?; "
-                         f"if [ $rc2 = 0 ] || [ $rc2 = 124 ] || [ $rc2 = 137 ]; then rc=$rc2; echo {m2} >res/f{i:05d}.mode; "
-                         f"cp res/.log2 res/.log; fi; fi; "
-                         f"echo $rc >res/f{i:05d}.rc; head -c 4000 res/.log >res/f{i:05d}.log")
+            # js_syntax_check.mjs prints one JSON line (source_type, errors); exit 0 parsed, 1 not,
+            # 2 unreadable (no result)
+            name = f"src/f{i:05d}.js"
+            files[name] = src
+            node = " ".join(shlex.quote(c) for c in COMMANDS[lang] + [name])
+            lines.append(f"timeout -k 2 {CHECK_TIMEOUT_SECONDS} {node} >res/f{i:05d}.js.json 2>res/.log; rc=$?; "
+                         f"if [ $rc = 2 ]; then rc=125; fi; echo $rc >res/f{i:05d}.rc; "
+                         f"cat res/f{i:05d}.js.json res/.log | head -c 4000 >res/f{i:05d}.log")
             continue
         name = f"src/f{i:05d}{EXT[lang]}"
         files[name] = src
@@ -118,11 +146,18 @@ def check_batch(items, image=None):
             rc = int(raw.decode().strip()) if raw is not None else None
         except ValueError:
             rc = None
-        codes[key] = None if rc in (None, 124, 137) else rc
+        codes[key] = None if rc in (None, 124, 125, 137) else rc
         logs[key] = (r.files.get(f"res/f{i:05d}.log") or b"").decode("utf-8", "replace")
-        mode = r.files.get(f"res/f{i:05d}.mode")
-        if mode is not None and codes[key] == 0:
-            JS_SOURCE_TYPE[key] = mode.decode().strip()
+        js = r.files.get(f"res/f{i:05d}.js.json")
+        if js is not None and codes[key] is not None:
+            try:
+                st = json.loads(js.decode("utf-8", "replace").strip().splitlines()[-1]).get("source_type")
+            except (ValueError, IndexError, AttributeError):
+                st = None
+            if codes[key] == 0 and st not in config.JS_SOURCE_TYPES:
+                codes[key] = None          # "parsed" without a mode: no result, never a guess
+            elif codes[key] == 0:
+                JS_SOURCE_TYPE[key] = st
     return codes, logs
 
 
@@ -183,6 +218,9 @@ def preflight(image=None, interpreters=True):
         return
     for tool, version in sandbox.require_dynamic_versions(image).items():
         print(f"  {tool}: {version}")
+    js_parser_files()           # exits when npm ci has not been run
+    print(f"  espree (ESLint's parser, JavaScript check): {js_parser_version()}; modes "
+          f"{' then '.join(config.JS_SOURCE_TYPES)}, with JSX")
 
 
 def run_compile_checks(db_path, recompute=False):
@@ -223,7 +261,8 @@ def run_compile_checks(db_path, recompute=False):
         os.makedirs(out_dir, exist_ok=True)
         with open(os.path.join(out_dir, "recompute.json"), "w") as f:
             json.dump({"database": os.path.abspath(db_path), "files": len(rows),
-                       "versions": {"python3": config.DYNAMIC_PYTHON_VERSION, "node": config.DYNAMIC_NODE_VERSION},
+                       "versions": {"python3": config.DYNAMIC_PYTHON_VERSION, "node": config.DYNAMIC_NODE_VERSION,
+                                    "espree": js_parser_version(), "js_source_types": list(config.JS_SOURCE_TYPES)},
                        "changes": changes, "no_result": no_result,
                        "per_file": {pid: {"old": old[pid], "new": result.get(pid, (None,))[0],
                                           "js_source_type": result.get(pid, (None, None, None))[2]}

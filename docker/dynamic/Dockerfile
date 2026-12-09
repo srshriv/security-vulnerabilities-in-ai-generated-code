@@ -2,7 +2,9 @@
 #   AFL++ (afl-clang-fast, afl-fuzz, afl-showmap) with clang / LLVM, llvm-symbolizer,
 #   llvm-profdata and llvm-cov (source-based coverage),
 #   gcc (compile_check.py C syntax check), python3 + coverage (scripted Python
-#   execution, line coverage, py_compile), node (JavaScript syntax check), nm.
+#   execution, line coverage, py_compile) with the pinned third-party packages of
+#   requirements-sandbox.txt, node (JavaScript syntax check with ESLint's parser, which
+#   compile_check.py copies in from node_modules), nm.
 #
 # Interpreters (Phase 11.4; the base image's Ubuntu 22.04 has Python 3.10, Node 12 and
 # coverage 6.2, too old for current corpus code): CPython from python-build-standalone,
@@ -61,6 +63,23 @@ RUN set -eu; \
     /opt/python/bin/python3 -m pip install --no-cache-dir --no-deps --require-hashes -r /root/req.txt; \
     rm /root/req.txt; \
     chmod -R a+rX /opt/python /opt/node
+
+# Third-party Python packages (Phase 11, trial 2): exact pins with hashes, wheels only.
+# torch, torchvision, tensorflow and transformers are deliberately not installed: they need
+# model files or network access that the sandbox does not have (requirements-sandbox.in).
+# run_dynamic.py records `pip freeze` of this Python in its manifest and refuses an image
+# whose packages differ from requirements-sandbox.txt.
+COPY requirements-sandbox.txt /opt/requirements-sandbox.txt
+RUN /opt/python/bin/python3 -m pip install --no-cache-dir --require-hashes --only-binary=:all: \
+      -r /opt/requirements-sandbox.txt \
+ && chmod -R a+rX /opt/python /opt/requirements-sandbox.txt \
+ && /opt/python/bin/python3 -c "import django, rest_framework, numpy, pandas, matplotlib, seaborn, scipy, sklearn, PIL, cv2, requests, httpx, aiohttp, tqdm, yaml, dotenv, sqlalchemy, pydantic, fastapi, flask, bs4, networkx, nltk, pytest, openai, faker, typer" \
+ && for m in torch torchvision tensorflow transformers; do \
+      if /opt/python/bin/python3 -c "import $m" 2>/dev/null; then echo "$m must not be installed" >&2; exit 1; fi; \
+    done
+
+# Every process in the image draws with matplotlib's non-interactive backend (no display).
+ENV MPLBACKEND=Agg
 
 # ASan / UBSan look for llvm-symbolizer on PATH to print function names and lines.
 RUN command -v llvm-symbolizer \

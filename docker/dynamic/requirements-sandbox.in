@@ -1,0 +1,37 @@
+# Third-party packages for the dynamic sandbox's Python (Phase 11, trial 2: 25 of 30 Python
+# programs ended ENV_ERROR, 20 of them MISSING_THIRD_PARTY). requirements-sandbox.txt is the
+# exact, hashed resolution of this list for the image's CPython (pip-compile 7.7.0
+# --generate-hashes, run with the image's own python3); the Dockerfile installs that file
+# with --require-hashes --only-binary=:all:.
+#
+# Deliberately NOT installed: torch, torchvision, tensorflow, transformers. Programs that use
+# them need model weights or network access (downloads from model hubs), which the sandbox
+# (--network none, read-only root) does not have; such programs stay ENV_ERROR
+# MISSING_THIRD_PARTY instead of failing later in a misleading way.
+django
+djangorestframework
+numpy
+pandas
+matplotlib
+seaborn
+scipy
+scikit-learn
+Pillow
+opencv-python-headless
+requests
+httpx
+aiohttp
+tqdm
+PyYAML
+python-dotenv
+SQLAlchemy
+pydantic
+fastapi
+flask
+beautifulsoup4
+networkx
+nltk
+pytest
+openai
+faker
+typer

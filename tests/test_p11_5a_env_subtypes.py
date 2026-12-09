@@ -111,7 +111,8 @@ def test_summary_counts_subtypes(monkeypatch):
     rows = [r("MISSING_THIRD_PARTY", ["django"]), r("MISSING_THIRD_PARTY", ["django.conf"], "none"),
             r("MISSING_LOCAL", ["app"]), r("NETWORK", [])]
     out = dynamic_summary.block(rows, "Python")
+    # FRAMEWORK_CONTEXT: new subtype (Phase 11, trial 2), counted like the others
     assert out["env_error_subtype_programs"] == {"MISSING_THIRD_PARTY": 2, "MISSING_LOCAL": 1, "NETWORK": 1,
-                                                 "DISPLAY": 0, "OTHER": 0}
+                                                 "DISPLAY": 0, "FRAMEWORK_CONTEXT": 0, "OTHER": 0}
     assert out["missing_third_party_local_check"] == {"corpus_files": 1, "none": 1}
     assert out["missing_module_programs"] == {"MISSING_LOCAL": {"app": 1}, "MISSING_THIRD_PARTY": {"django": 2}}

@@ -650,7 +650,19 @@ def env_error_rule(exc, mro, message):
     low = (message or "").lower()
     if any(p in low for p in config.PYTHON_DISPLAY_ERROR_MESSAGES):
         return "display"
+    if framework_context(names, message):
+        return "framework"
     return None
+
+
+def framework_context(names, message):
+    """True for a framework file run outside its project (config.PYTHON_FRAMEWORK_CONTEXT_*):
+    a listed class in the MRO (or the traceback name), or a listed type with a listed message."""
+    if any(n in config.PYTHON_FRAMEWORK_CONTEXT_CLASSES for n in names):
+        return True
+    msg = (message or "").strip()
+    return any(n in config.PYTHON_FRAMEWORK_CONTEXT_MESSAGES
+               and msg.startswith(config.PYTHON_FRAMEWORK_CONTEXT_MESSAGES[n]) for n in names)
 
 
 NO_MODULE_RE = re.compile(r"No module named '([^']+)'")
@@ -667,6 +679,8 @@ def env_error_subtype(detail, message, modinfo=None, local_names=None, local_che
         return None, None
     if detail.get("env_rule") in ("display", "qt_display"):
         return "DISPLAY", {"rule": detail["env_rule"]}
+    if detail.get("env_rule") == "framework":
+        return "FRAMEWORK_CONTEXT", {"type": detail.get("type"), "message": (message or "")[:300]}
     names = list(detail.get("mro") or [detail.get("type") or ""])
     short = {n.rsplit(".", 1)[-1] if n.startswith("builtins.") else n for n in names}
     msg = message or ""
@@ -1025,6 +1039,10 @@ def preflight(languages, image=None, self_test=True):
     if "Python" in languages:
         got = sandbox.require_dynamic_versions(image)        # Phase 11.4: exactly config's versions
         tools["python3"], tools["coverage"] = got["python3"], got["coverage"]
+        # Phase 11, trial 2: the packages the sandbox provides (pip freeze), checked against the pins
+        tools["python_packages"] = sandbox.require_python_packages(image)
+        tools["python_requirements_file"] = os.path.relpath(config.DYNAMIC_PYTHON_REQUIREMENTS, config.REPO_ROOT)
+        tools["python_not_installed"] = list(config.DYNAMIC_PYTHON_NOT_INSTALLED)
     return tools
 
 

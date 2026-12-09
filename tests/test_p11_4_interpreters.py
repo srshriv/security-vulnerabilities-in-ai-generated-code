@@ -40,19 +40,25 @@ def test_dockerfile_pins_the_config_versions_with_checksums():
     assert "python3-coverage" not in text and " nodejs " not in text      # no Ubuntu 22.04 interpreters
 
 
-def test_javascript_is_checked_as_script_then_module(monkeypatch):
+def test_javascript_is_checked_as_module_then_script(monkeypatch):
+    # Phase 11, trial 2 decision: ESLint's parser, module (with JSX) first, then script (with
+    # JSX), the order ESLint uses; it replaces node --check (script first), which rejected JSX.
     seen = {}
 
     def fake(image, script, files, timeout, outputs=(), **kw):
         seen["script"], seen["files"] = script, files
-        return sandbox.Result(0, "", "", False, 0.1, {"res/f00000.rc": b"0\n", "res/f00000.mode": b"module\n",
-                                                       "res/f00001.rc": b"1\n", "res/f00001.mode": b"script\n"})
+        return sandbox.Result(0, "", "", False, 0.1, {
+            "res/f00000.rc": b"0\n", "res/f00000.js.json": b'{"source_type": "module", "errors": {}}\n',
+            "res/f00001.rc": b"1\n", "res/f00001.js.json": b'{"source_type": null, "errors": {"module": "x"}}\n'})
     monkeypatch.setattr(sandbox, "run_script", fake)
     compile_check.JS_SOURCE_TYPE.clear()
     got = compile_check.statuses([("m", "JavaScript", "export const a = 1;\n"), ("bad", "JavaScript", "let = ;\n")])
     assert got == {"m": ("SYNTAX_OK", None, "module"), "bad": (config.SYNTAX_FAIL, None, None)}
-    assert {"src/f00000.cjs", "src/f00000.mjs"} <= set(seen["files"])
-    assert seen["script"].index("f00000.cjs") < seen["script"].index("f00000.mjs")
+    assert {"src/f00000.js", "src/f00001.js", "tools/js_syntax_check.mjs", "tools/js_parse.mjs",
+            "tools/node_modules/espree/package.json"} <= set(seen["files"])
+    assert "node tools/js_syntax_check.mjs src/f00000.js" in seen["script"]
+    assert config.JS_SOURCE_TYPES == ("module", "script")
+    assert "node --check" not in seen["script"]
 
 
 @pytest.mark.skipif(not DYN_OK, reason=f"dynamic sandbox unavailable: {DYN_REASON}")
@@ -64,7 +70,9 @@ def test_real_javascript_script_and_module(tmp_path):
         ("with", "JavaScript", "with (Math) { x = PI; }\n"),           # sloppy-mode only: script
         ("bad", "JavaScript", "function (\n"),
     ])
-    assert got["cjs"] == ("SYNTAX_OK", None, "script")
+    # a CommonJS file (require / module.exports) also parses as a module; module is tried first
+    # (Phase 11, trial 2 decision), so it is 'module' now
+    assert got["cjs"] == ("SYNTAX_OK", None, "module")
     assert got["esm"] == ("SYNTAX_OK", None, "module")
     assert got["with"] == ("SYNTAX_OK", None, "script")
     assert got["bad"] == (config.SYNTAX_FAIL, None, None)

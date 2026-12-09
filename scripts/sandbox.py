@@ -43,6 +43,7 @@ corpus program writes in /work are untrusted output and are parsed as data only.
 """
 import io
 import os
+import re
 import posixpath
 import shutil
 import subprocess
@@ -639,6 +640,59 @@ def require_dynamic_versions(image=None):
               f"Nothing was run.", file=sys.stderr)
         sys.exit(2)
     return got
+
+
+def _canon(name):
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def pinned_requirements(path=None):
+    """{canonical name: version} of the '==' pins in config.DYNAMIC_PYTHON_REQUIREMENTS."""
+    out = {}
+    with open(path or config.DYNAMIC_PYTHON_REQUIREMENTS, encoding="utf-8") as f:
+        for line in f:
+            m = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)", line)
+            if m:
+                out[_canon(m.group(1))] = m.group(2)
+    return out
+
+
+def parse_freeze(text):
+    """{canonical name: version} of `pip freeze --all` output ('name==version' lines)."""
+    out = {}
+    for line in (text or "").splitlines():
+        if "==" in line and not line.startswith("#"):
+            name, _, ver = line.strip().partition("==")
+            out[_canon(name)] = ver
+    return out
+
+
+def package_problems(pinned, frozen):
+    """Differences between the pinned requirements and the image's installed packages, and
+    any of config.DYNAMIC_PYTHON_NOT_INSTALLED that is installed."""
+    bad = [f"{n}: pinned {v}, installed {frozen.get(n, 'nothing')}" for n, v in sorted(pinned.items())
+           if frozen.get(n) != v]
+    bad += [f"{n} is installed but must not be" for n in config.DYNAMIC_PYTHON_NOT_INSTALLED if _canon(n) in frozen]
+    return bad
+
+
+def require_python_packages(image=None):
+    """`pip freeze --all` of the image's python3 ({name: version}), or exit 2 when it differs
+    from config.DYNAMIC_PYTHON_REQUIREMENTS (an image built from another Dockerfile)."""
+    image = image or config.DYNAMIC_SANDBOX_IMAGE
+    r = run(image, ["python3", "-m", "pip", "freeze", "--all", "--disable-pip-version-check"],
+            {".keep": ""}, timeout=120)
+    if r.error or r.returncode != 0:
+        sys.exit(f"ERROR: 'pip freeze' failed in sandbox image {image}: {failure_text(r)}")
+    frozen = parse_freeze(r.stdout)
+    bad = package_problems(pinned_requirements(), frozen)
+    if bad:
+        print(f"ERROR: sandbox image {image} does not hold the pinned Python packages of "
+              f"{os.path.relpath(config.DYNAMIC_PYTHON_REQUIREMENTS, config.REPO_ROOT)}: {'; '.join(bad[:10])}"
+              f"{' ...' if len(bad) > 10 else ''}. Rebuild it with 'docker build -t {image} docker/dynamic'. "
+              f"Nothing was run.", file=sys.stderr)
+        sys.exit(2)
+    return dict(sorted(frozen.items()))
 
 
 def last_lines(text, n=12, limit=2000):

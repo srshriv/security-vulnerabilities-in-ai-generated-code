@@ -242,13 +242,18 @@ python3 scripts/attrib.py finalize --resolved disagreements.csv
 # 5. Recompute EVERY file's compile_status in the dynamic sandbox (Phase 11.4: the image
 #    now holds Python 3.12.16, Node 22.24.0 and coverage 7.18.0; statuses from the old
 #    Python 3.10 / Node 12 are not valid, e.g. prog_000372 was SYNTAX_OK but fails under
-#    3.10). JavaScript passes as a CommonJS script or as an ES module (js_source_type).
+#    3.10). JavaScript is parsed with ESLint's parser (espree, from node_modules: run npm ci
+#    first) as an ES module with JSX, then as a script with JSX, the order ESLint uses
+#    (js_source_type); Node is not asked, since JavaScript has only the static pillar.
+#    Rebuild the dynamic image first (pinned Python packages, Phase 11 trial 2).
 #    Old -> new per file: results/compile_check/<time>/recompute.json. Exit 1 lists files
 #    without a result: run python3 scripts/compile_check.py again for those.
 #    This also stores repaired_content, so --backfill-repaired is no longer needed here.
 python3 scripts/compile_check.py --recompute
 
-# 6. Define the analysis set (views analysis_set, analysis_set_c_runnable)
+# 6. Define the analysis set (views analysis_set, analysis_set_c_runnable). JavaScript-
+#    labelled files ending .ts/.tsx/.mts/.cts are left out by a rule exclusion
+#    (config.ANALYSIS_RULE_EXCLUSIONS; corpus_exclusions is not written); the count is printed.
 python3 scripts/build_analysis_set.py
 
 # 7. The pipeline (hours to days: AFL++ runs 60 s per C program, the LLM review asks
@@ -482,8 +487,12 @@ region and function coverage of prog.c only; CLEARED uses line coverage. AFL++ e
 (`afl-showmap` over `total_edges` of `fuzzer_stats`) are kept as a secondary column,
 "fuzzer map entries". Python (`SYNTAX_OK`): each of five fixed stdin inputs,
 10 s each, under coverage.py; statuses `CRASH`, `TIMEOUT`, `ENV_ERROR` (caused by the
-sandbox: `OSError` / `ImportError` subclasses, network-library and no-display errors; not
-counted as executed), `INPUT_ERROR`, `EXIT_NONZERO`, `NO_CRASH`; line coverage over all
+sandbox: `OSError` / `ImportError` subclasses, network-library and no-display errors, and
+Django / Flask files run outside their project, subtype `FRAMEWORK_CONTEXT`; not counted as
+executed). The sandbox's Python holds the pinned packages of
+`docker/dynamic/requirements-sandbox.txt` (not torch, torchvision, tensorflow or
+transformers: they need model files or network access); the run manifest records `pip
+freeze` and a run refuses an image that differs, `INPUT_ERROR`, `EXIT_NONZERO`, `NO_CRASH`; line coverage over all
 inputs. JavaScript has no dynamic step (`NOT_SUPPORTED`). `dynamic_results` holds one row
 per program per run; readers use the newest complete run.
 

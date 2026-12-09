@@ -116,18 +116,35 @@ def load_bandit_corrections(path=CORRECTIONS_FILE):
     return {k: v["correct_cwe"] for k, v in raw.items() if k != "_note"}
 
 
-def run_tool(cmd, timeout, ok_codes=(0,), cwd=None):
+def run_tool(cmd, timeout, ok_codes=(0,), cwd=None, env=None):
     """Run a command. Returns (status, stdout, error_text)."""
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, cwd=cwd,
-                           errors="replace")
+                           errors="replace", env=env)
     except subprocess.TimeoutExpired:
         return "TIMEOUT", "", f"exceeded {timeout} s"
     except OSError as e:
         return "ERROR", "", f"{e.__class__.__name__}: {e}"
     if r.returncode not in ok_codes:
-        return "ERROR", r.stdout, f"exit {r.returncode}: {(r.stderr or r.stdout).strip()[-2000:]}"
+        tail = (r.stderr or "").strip() or (r.stdout or "").strip()
+        return "ERROR", r.stdout, f"exit {r.returncode}: {tail[-2000:] or 'no output on stderr or stdout'}"
     return "OK", r.stdout, None
+
+
+def ensure_error_text(tool, rec):
+    """A tool ERROR / TIMEOUT / OUT_OF_MEMORY record never has an empty error_text (Phase 11,
+    trial 2: one ESLint ERROR was stored with only its raw path): fall back to the end of the
+    tool's raw output, else a sentence saying there was none."""
+    if rec.get("status") == "OK" or (rec.get("error") or "").strip():
+        return rec
+    tail = ""
+    raw = rec.get("raw_path")
+    if raw and os.path.isfile(raw):
+        with open(raw, encoding="utf-8", errors="replace") as f:
+            tail = f.read().strip()[-1500:]
+    rec["error"] = (f"{tool} {rec.get('status')} without a message; end of its output: {tail}" if tail
+                    else f"{tool} {rec.get('status')} without a message and without output")
+    return rec
 
 
 # ---------------------------------------------------------------------------
@@ -172,6 +189,15 @@ def parse_flawfinder(text, pid):
                            r.get("Name"), cwe, r.get("Level"), r.get("Warning"), cwe_native=cwe,
                            security_rule=1))
     return "OK", out, None
+
+
+def eslint_parse_failed(text):
+    """True when ESLint's JSON output holds a fatal message (ESLint marks parse errors fatal)."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    return any(m.get("fatal") for fr in data if isinstance(fr, dict) for m in fr.get("messages", []))
 
 
 def parse_eslint(text, pid, cwe_map=None):
@@ -418,9 +444,13 @@ def preflight(languages):
         with tempfile.TemporaryDirectory() as d:
             probe = os.path.join(d, "probe.js")
             open(probe, "w").close()
-            status, _, err = run_tool([found["ESLint"]["path"], "--config", config.ESLINT_CONFIG,
-                                       "--format", "json", "probe.js"], 120, ok_codes=(0, 1),
-                                      cwd=os.path.realpath(d))
+            for mode in config.JS_SOURCE_TYPES:
+                status, _, err = run_tool([found["ESLint"]["path"], "--config", config.ESLINT_CONFIG,
+                                           "--format", "json", "probe.js"], 120, ok_codes=(0, 1),
+                                          cwd=os.path.realpath(d),
+                                          env=dict(os.environ, **{config.JS_SOURCE_TYPE_ENV: mode}))
+                if status != "OK":
+                    break
         if status != "OK":
             problems.append(f"ESLint: config {config.ESLINT_CONFIG} with eslint-plugin-security failed "
                             f"to load (run 'npm ci' in the repository): {err}")
@@ -459,9 +489,7 @@ def run_per_file(tool, tools, pid, src, raw_dir, corrections):
     elif tool == "Flawfinder":
         cmd, ok, ext = [path, "--csv", src], (0,), "csv"
     elif tool == "ESLint":
-        # ESLint ignores files outside its working directory: run it in the file's (resolved) directory.
-        cmd, ok, ext = ([path, "--config", config.ESLINT_CONFIG, "--format", "json", os.path.basename(src)],
-                        (0, 1), "json")
+        return run_eslint(path, pid, src, raw_dir, t)
     else:
         raise ValueError(tool)
     status, out, err = run_tool(cmd, t, ok_codes=ok,
@@ -478,6 +506,35 @@ def run_per_file(tool, tools, pid, src, raw_dir, corrections):
     else:
         status, found, err = parse_eslint(out, pid)
     return {"status": status, "findings": found, "error": err, "raw_path": raw}
+
+
+def run_eslint(path, pid, src, raw_dir, timeout):
+    """ESLint on one JavaScript file, first as an ES module with JSX, then (only when that does
+    not parse) as a script with JSX (config.JS_SOURCE_TYPES, js_parse.mjs). ERROR only when no
+    mode parses. The record's js_source_type is the mode that parsed. Raw output: <pid>.json
+    (the mode used, or the last one tried), plus <pid>.<mode>.json for a mode that failed."""
+    errors = {}
+    raw = os.path.join(raw_dir, "ESLint", f"{pid}.json")
+    for mode in config.JS_SOURCE_TYPES:
+        # ESLint ignores files outside its working directory: run it in the file's (resolved) directory.
+        status, out, err = run_tool([path, "--config", config.ESLINT_CONFIG, "--format", "json",
+                                     os.path.basename(src)], timeout, ok_codes=(0, 1),
+                                    cwd=os.path.dirname(os.path.realpath(src)),
+                                    env=dict(os.environ, **{config.JS_SOURCE_TYPE_ENV: mode}))
+        with open(raw, "w", encoding="utf-8") as f:
+            f.write(out or "")
+        if status != "OK":
+            return {"status": status, "findings": [], "error": err, "raw_path": raw, "js_source_type": None}
+        if eslint_parse_failed(out):
+            st, _, err = parse_eslint(out, pid)
+            errors[mode] = err
+            if mode != config.JS_SOURCE_TYPES[-1]:
+                os.replace(raw, os.path.join(raw_dir, "ESLint", f"{pid}.{mode}.json"))
+            continue
+        status, found, err = parse_eslint(out, pid)
+        return {"status": status, "findings": found, "error": err, "raw_path": raw, "js_source_type": mode}
+    return {"status": "ERROR", "findings": [], "raw_path": raw, "js_source_type": None,
+            "error": "no parse mode worked: " + "; ".join(f"{m}: {e}" for m, e in errors.items())[:2000]}
 
 
 def _split_raw(raw_dir, tool, pids, found, problems):
@@ -725,9 +782,11 @@ def ingest(db_path, run_id, programs, records, tools, tools_c=None):
     conn = config.connect(db_path)
     have = {r[1] for r in conn.execute("PRAGMA table_info(static_results)")}
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    runs_have = {r[1] for r in conn.execute("PRAGMA table_info(static_tool_runs)")}
     if not {"run_id", "severity_native", "cwe_source", "security_rule", "security_severity"} <= have \
+            or "js_source_type" not in runs_have \
             or not {"static_tool_runs", "static_program_flags"} <= tables:
-        sys.exit("ERROR: static tables/columns missing (static_results.cwe_source, static_tool_runs, "
+        sys.exit("ERROR: static tables/columns missing (static_results.cwe_source, static_tool_runs.js_source_type, "
                  "static_program_flags ...). Run scripts/migrate.py first.")
     lang = {pid: l for pid, l, _ in programs}
     conn.isolation_level = None
@@ -746,12 +805,12 @@ def ingest(db_path, run_id, programs, records, tools, tools_c=None):
              for f in findings])
         conn.executemany(
             "INSERT INTO static_tool_runs (run_id, program_id, language, tool, tool_version, status, "
-            "finding_count, error_text, raw_path) VALUES (?,?,?,?,?,?,?,?,?)",
+            "finding_count, error_text, raw_path, js_source_type) VALUES (?,?,?,?,?,?,?,?,?,?)",
             [(run_id, pid, lang[pid], tool,
               tool_version(tools, tools_c, lang[pid], tool),
               r["status"], len(r["findings"]),
-              r["error"], os.path.relpath(r["raw_path"], config.RESULTS_DIR))
-             for (pid, tool), r in sorted(records.items())])
+              r["error"], os.path.relpath(r["raw_path"], config.RESULTS_DIR), r.get("js_source_type"))
+             for (pid, tool), r in sorted((k, ensure_error_text(k[1], v)) for k, v in records.items())])
         flag_totals = static_flag.store_flags(conn, run_id)
         conn.execute("COMMIT")
     except BaseException:

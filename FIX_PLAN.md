@@ -574,6 +574,32 @@ Decision after round 2 (empty %s): an empty %s value is delivered as the single 
 | D2 | Count adapted replays by kind | `formal_summary.py` replay `adapted_input.by_kind` (programs, result counts, functions per kind; a replay with several kinds counts under each); `replay_cbmc.py` manifest `adapted_input_status_counts_by_kind` |
 | D3 | %s only | %c and %[ unchanged. For %s, STDIN_UNCONVERTIBLE remains only for a value longer than the width and for an unreadable value (both tested) |
 
+### Phase 11: Trial 2
+
+Evidence: trial 2 on Linux at `e19787c` (30 files per language, copy of real data): pipeline
+finished, 0 sandbox errors. Done on macOS (arm64): ESLint 10.16.0 / espree 11.2.0 from
+node_modules and the dynamic image (rebuilt here) are real; Semgrep, CodeQL and the formal
+image are not available here.
+
+| # | Finding | Fix | Checked here on real tools? |
+|---|---------|-----|-----------------------------|
+| A1 | ESLint ERROR on 19 of 30 JavaScript files (18: "'import' and 'export' may appear only with 'sourceType: module'") | `js_parse.mjs` (shared modes: ES module with JSX, then script with JSX; `config.JS_SOURCE_TYPES`); `eslint.config.mjs` takes the mode from `VULN_STUDY_JS_SOURCE_TYPE` (no default: fails without it) and lints .js/.jsx/.mjs/.cjs; `run_static.run_eslint` runs module, and script only when module gives a fatal parse error; ERROR only when both fail (both messages kept); `static_tool_runs.js_source_type` (new column, migrate adds it); a failed module attempt is kept as `<pid>.module.json` | **Yes**: ES module, JSX in .js, .jsx, `with` script, broken file |
+| A2 | compile_check --recompute: 179 JavaScript files SYNTAX_OK -> SYNTAX_FAIL (JSX rejected by `node --check`) | `compile_check.py` runs `js_syntax_check.mjs` in the sandbox with espree and the same modes and order; espree, acorn, acorn-jsx and eslint-visitor-keys are copied from node_modules into each container, so the sandbox parses with ESLint's own parser files (exits when `npm ci` was not run); a "parsed" result without a readable mode is no result, never a guess; espree version in recompute.json | **Yes** (dynamic sandbox): same modes as ESLint on every fixture; empty file and BOM + shebang parse |
+| A3 | 1 .ts file labelled JavaScript | Rule exclusion `TYPESCRIPT_FILE_LABELLED_JAVASCRIPT` (`config.ANALYSIS_RULE_EXCLUSIONS`) in the analysis_set view next to `corpus_exclusions` (a human table: not written); .ts/.tsx/.mts/.cts, case-insensitive, NULL-safe (a first version dropped every JavaScript row whose `filtered_files.file_path` is NULL; caught by an existing test); count and reason printed by build_analysis_set.py | Fixture DB |
+| A4 | One ESLint ERROR stored with an empty error_text | `run_static.ensure_error_text` on every record at ingest (any tool): else the end of the raw output, else a sentence saying there was none; `run_tool` says "no output on stderr or stdout" instead of an empty tail. The exact cause of the trial case could not be reproduced without the file | Unit tests |
+| A6 | Semgrep / CodeQL with JSX or modules | No change: neither has a source-type or JSX option (Semgrep picks the parser from the .js ending; CodeQL's JavaScript extractor detects module / script and JSX itself), and in trial 2 only ESLint reported errors on these files | **No** (neither installed here) |
+| B1-3 | 25 of 30 Python programs ENV_ERROR (20 MISSING_THIRD_PARTY) | `docker/dynamic/requirements-sandbox.in` (the 27 packages) and `.txt` (pip-compile 7.7.0 with the image's Python 3.12.16: 83 exact pins with hashes); Dockerfile installs with `--require-hashes --only-binary=:all:`, imports each package and fails if torch / torchvision / tensorflow / transformers import (comment: they need model files or network access); `run_dynamic.preflight` records `pip freeze --all` (`tools.python_packages`) and refuses an image that differs from the pins (`sandbox.require_python_packages`) | **Yes** (arm64 build): every pin installed and matched; pandas + scikit-learn program runs; torch stays MISSING_THIRD_PARTY |
+| B4 | MPLBACKEND | Already in `PYTHON_HEADLESS_ENV`; now also `ENV MPLBACKEND=Agg` in the image | **Yes**: backend is Agg, a plot saves |
+| B5 | Framework files run outside their project counted as CRASH | Rule `framework`, subtype `FRAMEWORK_CONTEXT`: `django.core.exceptions.ImproperlyConfigured`, `AppRegistryNotReady` (class in MRO or traceback name); Flask `RuntimeError` "Working outside of application context." / "... request context." (type and message). Strings from real runs in the image | **Yes**: Django settings / models / apps, DRF views, Flask request / session / g / current_app / url_for |
+| B5 | Others of this kind (reported, not classified) | FastAPI: none (an app file defines the app and exits 0; `uvicorn.run` needs uvicorn, not installed: MISSING_THIRD_PARTY). SQLAlchemy: a missing driver (psycopg2, pymysql) is already MISSING_THIRD_PARTY; `OperationalError` "no such table" / "unable to open database file" stays CRASH (can be a program bug). Also seen: nltk `LookupError` (data not downloaded), openai `OpenAIError` "Missing credentials" and `APIConnectionError` (no network); all CRASH now. **Decision needed** | Yes (probes) |
+| B6 | Image size | 5.74 GB (current Dockerfile without packages, built here) -> 6.66 GB (+0.92 GB), arm64. The image that was present before (5.41 GB) was older than the Phase 11.4 Dockerfile (Node 12, Python 3.10) | Yes |
+| C | CBMC OUT_OF_MEMORY at 2 GB (prog_000084, 000096, 000111) | No code change: `run_cbmc_batch.apply_memory` stores OUT_OF_MEMORY (not TOOL_ERROR) when the memory-kill counter rose; `formal_state` gives NOT_RUN, so the cell is INCOMPLETE; `formal_summary` counts it under its own key `OUT_OF_MEMORY` in `status_counts` (printed on the status_counts line). Limit stays 2 GB. New test ties the three together | Fake sandbox (CBMC not here) |
+
+Tests: `tests/test_p11_trial2.py`, fixtures `tests/fixtures/javascript/`. Changed expectations
+(decision changed what they check): `test_p11_4_interpreters.py` (module before script,
+espree instead of node --check; a CommonJS file now parses as a module first),
+`test_p11_5a_env_subtypes.py` (FRAMEWORK_CONTEXT counted).
+
 ---
 
 ## Not fixable in code (authors must do these)
