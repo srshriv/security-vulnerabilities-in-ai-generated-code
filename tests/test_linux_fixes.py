@@ -527,3 +527,95 @@ def test_compile_check_goes_on_after_a_failed_batch(monkeypatch):
 def test_pipeline_stores_step_sandbox_counts():
     text = read("scripts", "run_pipeline.py")
     assert "config.SANDBOX_REPORT_ENV: report" in text and 'step["sandbox"] = json.load(f)' in text
+
+
+# ---------------------------------------------------------------- 8. Semgrep rules
+
+import hashlib  # noqa: E402
+
+import run_static  # noqa: E402
+import semgrep_rules  # noqa: E402
+
+RULES_YAML = b"rules:\n- id: r1\n  pattern: eval(...)\n  message: m\n  languages: [python]\n  severity: ERROR\n" \
+             b"- id: r2\n  pattern: exec(...)\n  message: m\n  languages: [python]\n  severity: ERROR\n"
+
+
+class FakeHTTP:
+    def __init__(self, data):
+        self.data = data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def read(self):
+        return self.data
+
+
+def test_unreachable_registry_gives_a_clear_error(monkeypatch):
+    monkeypatch.setattr(config, "SEMGREP_RULES_SNAPSHOT", None)
+
+    def fail(req, timeout=None):
+        raise semgrep_rules.urllib.error.URLError("[Errno 8] nodename nor servname provided")
+    monkeypatch.setattr(semgrep_rules.urllib.request, "urlopen", fail)
+    with pytest.raises(SystemExit) as e:
+        semgrep_rules.resolve()
+    msg = str(e.value.code)
+    assert "could not download the Semgrep rule set p/security-audit" in msg
+    assert "https://semgrep.dev/c/p/security-audit" in msg and "SEMGREP_RULES_SNAPSHOT" in msg
+
+
+def test_rules_are_recorded_saved_and_used_from_files(monkeypatch, tmp_path):
+    pytest.importorskip("yaml", reason="PyYAML not installed (pip install -r requirements.txt)")
+    monkeypatch.setattr(config, "SEMGREP_RULES_SNAPSHOT", None)
+    urls = []
+
+    def ok(req, timeout=None):
+        urls.append(req.full_url)
+        return FakeHTTP(RULES_YAML)
+    monkeypatch.setattr(semgrep_rules.urllib.request, "urlopen", ok)
+    rules = semgrep_rules.resolve()
+    assert urls == [config.SEMGREP_REGISTRY_URL.format(config=c) for c in config.SEMGREP_CONFIGS]
+    rec = semgrep_rules.manifest_record(rules)["p/security-audit"]
+    assert (rec["rules"], rec["sha256"], rec["source"]) == (2, hashlib.sha256(RULES_YAML).hexdigest(), "registry")
+    paths = semgrep_rules.save(rules, str(tmp_path / "rules"))
+    seen = {}
+
+    def fake_tool(cmd, timeout, ok_codes=(0,), cwd=None):
+        seen["cmd"] = cmd
+        with open(cmd[cmd.index("--output") + 1], "w") as f:
+            f.write('{"results": [], "errors": []}')
+        return "OK", "", None
+    monkeypatch.setattr(run_static, "run_tool", fake_tool)
+    tools = {"Semgrep": {"path": "semgrep", "rule_files": paths}}
+    run_static.run_semgrep(tools, "Python", str(tmp_path), [], str(tmp_path / "raw"))
+    configs = [seen["cmd"][i + 1] for i, a in enumerate(seen["cmd"]) if a == "--config"]
+    assert configs == [paths[c] for c in config.SEMGREP_CONFIGS] and all(os.path.isfile(c) for c in configs)
+    with pytest.raises(RuntimeError):
+        run_static.run_semgrep({"Semgrep": {"path": "semgrep"}}, "Python", str(tmp_path), [], str(tmp_path / "raw"))
+
+
+def test_frozen_snapshot_is_used_and_checked(monkeypatch, tmp_path):
+    pytest.importorskip("yaml", reason="PyYAML not installed (pip install -r requirements.txt)")
+    monkeypatch.setattr(semgrep_rules.urllib.request, "urlopen", lambda req, timeout=None: FakeHTTP(RULES_YAML))
+    snap = tmp_path / "snap"
+    assert semgrep_rules.snapshot(str(snap)) == 0
+    monkeypatch.setattr(config, "SEMGREP_RULES_SNAPSHOT", str(snap))
+    monkeypatch.setattr(semgrep_rules.urllib.request, "urlopen",
+                        lambda req, timeout=None: pytest.fail("downloaded although a snapshot is set"))
+    rules = semgrep_rules.resolve()
+    assert {e["source"] for e in rules.values()} == {"snapshot"} and rules["p/cwe-top-25"]["rules"] == 2
+    (snap / semgrep_rules.file_name("p/owasp-top-ten")).write_bytes(RULES_YAML + b"# edited\n")
+    with pytest.raises(SystemExit, match="does not match the SHA-256"):
+        semgrep_rules.resolve()
+
+
+def test_snapshot_without_index_or_rule_set_is_refused(monkeypatch, tmp_path):
+    monkeypatch.setattr(config, "SEMGREP_RULES_SNAPSHOT", str(tmp_path))
+    with pytest.raises(SystemExit, match="no readable snapshot.json"):
+        semgrep_rules.resolve()
+    (tmp_path / "snapshot.json").write_text('{"configs": {}}')
+    with pytest.raises(SystemExit, match="lacks the rule set p/security-audit"):
+        semgrep_rules.resolve()

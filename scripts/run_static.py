@@ -13,6 +13,10 @@ Steps
        C           Flawfinder, Semgrep
        Python      Bandit, Semgrep, CodeQL (security-extended), TaintTracker (candidates)
        JavaScript  ESLint + eslint-plugin-security, Semgrep, CodeQL (security-extended)
+     Semgrep's registry rule sets (config.SEMGREP_CONFIGS) are fetched once (or read
+     from the snapshot config.SEMGREP_RULES_SNAPSHOT; semgrep_rules.py), saved to
+     raw/Semgrep/rules/ and used from there; a rule set that cannot be fetched stops
+     the run (exit 2).
   3. Write the sources to a temporary directory (deleted afterwards; corpus code is
      never committed). Static tools only read them; nothing is compiled or run.
   4. Per-file tools (Bandit, Flawfinder, ESLint, TaintTracker) run once per program;
@@ -34,7 +38,8 @@ Steps
      of config.STATIC_FLAG_SETTINGS, with and without author-mapped findings
      (static_flag.py).
   7. results/static/<run_id>/manifest.json records tool versions, configuration,
-     program count and status counts.
+     program count, status counts and the Semgrep rules used (source, rule count and
+     SHA-256 per config).
 
 Exit status: 0 when every batch tool run succeeded; 1 when a Semgrep or CodeQL run
 failed as a whole (its programs are stored as ERROR/TIMEOUT); 2 on preflight errors.
@@ -55,6 +60,7 @@ from datetime import datetime, timezone
 
 import config
 from cwe_util import cwe_from_text, program_id_from_path, sarif_rule_cwes, semgrep_cwe
+import semgrep_rules
 import static_flag
 import taint_tracker
 
@@ -410,12 +416,17 @@ def _batch_failed(raw_dir, tool, pids, status, err, batch_raw):
 
 
 def run_semgrep(tools, lang, src_dir, pids, raw_dir):
+    """Semgrep on one language's programs, with the rule files saved for this run
+    (tools["Semgrep"]["rule_files"], semgrep_rules.py): never a registry name."""
     os.makedirs(os.path.join(raw_dir, "Semgrep"), exist_ok=True)
     batch = os.path.join(raw_dir, "Semgrep", f"_batch_{lang}.json")
     cmd = [tools["Semgrep"]["path"], "scan", "--json", "--metrics=off", "--disable-version-check",
            "--timeout", str(config.SEMGREP_RULE_TIMEOUT_SECONDS), "--output", batch]
+    rule_files = tools["Semgrep"].get("rule_files")
+    if not rule_files or set(rule_files) != set(config.SEMGREP_CONFIGS):
+        raise RuntimeError("Semgrep rule files of this run are missing (semgrep_rules.resolve)")
     for c in config.SEMGREP_CONFIGS:
-        cmd += ["--config", c]
+        cmd += ["--config", rule_files[c]]
     cmd.append(src_dir)
     status, _, err = run_tool(cmd, config.STATIC_BATCH_TIMEOUT_SECONDS, ok_codes=(0, 1))
     data = None
@@ -532,12 +543,20 @@ def main(argv=None):
     programs = load_programs(a.db, a.limit)
     languages = sorted({l for _, l, _ in programs})
     tools = preflight(languages)
+    semgrep_rule_sets = None
+    if "Semgrep" in tools:
+        semgrep_rule_sets = semgrep_rules.resolve()        # exits 2 when the rules cannot be had
 
     run_dir = os.path.join(config.STATIC_RUNS_DIR, run_id)
     if os.path.exists(run_dir):
         sys.exit(f"ERROR: {run_dir} already exists; choose another --run-id.")
     raw_dir = os.path.join(run_dir, "raw")
     os.makedirs(raw_dir)
+    if semgrep_rule_sets:
+        tools["Semgrep"]["rule_files"] = semgrep_rules.save(semgrep_rule_sets,
+                                                            os.path.join(raw_dir, "Semgrep", "rules"))
+        for name, e in sorted(semgrep_rule_sets.items()):
+            print(f"  Semgrep rules {name}: {e['rules']} rules, sha256 {e['sha256'][:16]} ({e['source']})")
     print(f"Static run {run_id}: {len(programs)} programs "
           f"({', '.join(f'{l}={sum(1 for p in programs if p[1] == l)}' for l in languages)})")
     for t, info in sorted(tools.items()):
@@ -593,10 +612,13 @@ def main(argv=None):
         "limit": a.limit, "programs": len(programs),
         "programs_per_language": {l: sum(1 for p in programs if p[1] == l) for l in languages},
         "tools": tools, "status_counts": status_counts, "batch_runs_ok": batch_ok,
+        "semgrep_rules": semgrep_rules.manifest_record(semgrep_rule_sets) if semgrep_rule_sets else None,
         "findings_stored": n,
         "flagged_programs_per_variant": flag_totals,
         "config": {
             "STATIC_TOOLS": config.STATIC_TOOLS, "SEMGREP_CONFIGS": config.SEMGREP_CONFIGS,
+            "SEMGREP_REGISTRY_URL": config.SEMGREP_REGISTRY_URL,
+            "SEMGREP_RULES_SNAPSHOT": config.SEMGREP_RULES_SNAPSHOT,
             "CODEQL_SUITES": config.CODEQL_SUITES, "SEVERITY_MAP": config.SEVERITY_MAP,
             "STATIC_AGREEMENT_LINE_WINDOW": config.STATIC_AGREEMENT_LINE_WINDOW,
             "STATIC_FILE_TIMEOUT_SECONDS": config.STATIC_FILE_TIMEOUT_SECONDS,

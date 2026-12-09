@@ -88,6 +88,14 @@ STATIC_TOOLS = {
 
 # Semgrep registry rule sets.
 SEMGREP_CONFIGS = ("p/security-audit", "p/owasp-top-ten", "p/cwe-top-25")
+# Phase 9 (Linux fix 8): the rule sets are fetched once per static run from
+# SEMGREP_REGISTRY_URL (or read from the frozen snapshot directory SEMGREP_RULES_SNAPSHOT,
+# made by 'python3 scripts/semgrep_rules.py snapshot DIR'), saved with the run's raw output
+# and recorded in the static manifest (rule count and SHA-256 per config). Semgrep runs on
+# the saved files only. A rule set that cannot be fetched stops the run (exit 2).
+SEMGREP_REGISTRY_URL = "https://semgrep.dev/c/{config}"
+SEMGREP_RULES_SNAPSHOT = os.environ.get("SEMGREP_RULES_SNAPSHOT") or None
+SEMGREP_DOWNLOAD_TIMEOUT_SECONDS = 120
 
 # CodeQL query suites: security queries only (not security-and-quality).
 CODEQL_SUITES = {
