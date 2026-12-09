@@ -381,8 +381,10 @@ REPLAY_CFLAGS = ("-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                  "-fno-omit-frame-pointer", "-g", "-O0", "-w")
 REPLAY_BUILD_TIMEOUT_SECONDS = 120
 REPLAY_TIMEOUT_SECONDS = 10
+# report_error_type=1 (Phase 11.3): UBSan's SUMMARY line names the error type, which the
+# class match of stdin / argv / libc replays needs (REPLAY_CLASS_MATCH).
 REPLAY_ENV = {"ASAN_OPTIONS": "detect_leaks=0:abort_on_error=0:symbolize=1",
-              "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1"}
+              "UBSAN_OPTIONS": "print_stacktrace=1:halt_on_error=1:report_error_type=1"}
 # A counterexample whose trace calls one of these functions takes values from
 # CBMC's nondeterministic library models (input, files, environment, time,
 # randomness). Those values cannot be fed to the real program, so the trace is not
@@ -395,6 +397,45 @@ fread read pread recv recvfrom recvmsg fopen fdopen open
 getenv secure_getenv rand random rand_r drand48 lrand48 mrand48 srand
 time clock gettimeofday clock_gettime getpid
 """.split())
+
+# KLEE error test cases replayed per program on the sanitizer build (replay_klee.py,
+# Phase 11.3d); the rest are counted (klee_replay_details.not_replayed).
+KLEE_REPLAY_MAX_TESTS = 20
+
+# Replay routes that are not an exact re-run of the trace (Phase 11.3): values read through
+# stdin functions turned into stdin bytes, argv strings from the trace, or functions without
+# a body in CBMC run as the real C library function. Their replay is CONFIRMED only when the
+# sanitizer reports an error type listed here for the CBMC failure's property class, at the
+# failure's line in prog.c (c_functions.report_matches); any other report is NOT_CONFIRMED.
+# Author mapping (decided in Phase 11): CBMC property class -> sanitizer error types
+# (UBSan types prefixed 'UBSan:', as in asan_to_cwe.json).
+_ASAN_BOUNDS = ("heap-buffer-overflow", "stack-buffer-overflow", "global-buffer-overflow",
+                "stack-buffer-underflow", "dynamic-stack-buffer-overflow")
+REPLAY_CLASS_MATCH = {
+    "array_bounds": frozenset(_ASAN_BOUNDS + ("UBSan:out-of-bounds-index",)),
+    "pointer_dereference": frozenset(_ASAN_BOUNDS + ("heap-use-after-free", "use-after-return",
+                                                     "stack-use-after-return", "stack-use-after-scope",
+                                                     "SEGV", "UBSan:null-pointer-use")),
+    "overflow": frozenset({"UBSan:signed-integer-overflow"}),
+    "division-by-zero": frozenset({"UBSan:integer-divide-by-zero"}),
+}
+
+# gcc's UBSan (the replay build, REPLAY_CC) built with -fno-sanitize-recover stops without a
+# SUMMARY line even with report_error_type=1 (checked in the sandbox, Phase 11.3), so the
+# error type is read from its "runtime error:" message: message pattern -> the type name
+# clang's UBSan prints for the same check. Used only when the report names no type.
+UBSAN_MESSAGE_TYPES = (
+    (r"index -?\d+ out of bounds for type", "out-of-bounds-index"),
+    (r"signed integer overflow", "signed-integer-overflow"),
+    (r"negation of -?\d+ cannot be represented", "signed-integer-overflow"),
+    (r"division by zero", "integer-divide-by-zero"),
+    (r"(load of|store to|member access within|reference binding to) null pointer", "null-pointer-use"),
+    (r"shift exponent -?\d+ is (negative|too large)", "invalid-shift-exponent"),
+    (r"left shift of", "invalid-shift-base"),
+    (r"(load of|store to) misaligned address", "misaligned-pointer-use"),
+    (r"applying (non-zero )?offset .* (null|overflowed) pointer|pointer index expression .* overflowed",
+     "pointer-overflow"),
+)
 
 # CBMC calibration on known-vulnerable files (run_calibration.py).
 CALIBRATION_DIR = os.environ.get("CALIBRATION_DIR", os.path.join(REPO_ROOT, "calibration_set"))

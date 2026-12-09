@@ -132,7 +132,7 @@ def test_klee_replay_and_dynamic_report_out_of_memory(tmp_path):
     assert res["status"] == "TOOL_ERROR"
 
     rfiles = {"build.rc": b"0\n", "run.rc": b"137\n", "run.err": b""}
-    st, reason, _, _ = replay_cbmc.interpret(killed(1, rc=0, stdout="", files=rfiles))
+    st, reason, _, _, _ = replay_cbmc.interpret(killed(1, rc=0, stdout="", files=rfiles))
     assert st == "OUT_OF_MEMORY" and "was TIMEOUT" in reason
 
     row = run_dynamic.new_row("p", "C", "COMPILED", "R")

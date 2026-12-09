@@ -91,6 +91,10 @@ def _section(rows, fn_rows, view):
             "harness_error_reasons": dict(reasons.most_common()),
             "function_result_counts": _counts(r[2] for r in fn_rows if r[0] == "SAT"),
         },
+        "klee_replay": {
+            "denominator": "programs of this view analysed by CBMC",
+            "result_counts": _counts(r["klee_replay_result"] for r in analysed),
+        },
     }
 
 
@@ -100,7 +104,7 @@ def compute(conn):
     rows = conn.execute(
         "SELECT program_id, cbmc_status, cbmc_entry, cbmc_unwinding_complete, property_type, cbmc_cwes, "
         "cbmc_failures, formal_flag, formal_function_flag, klee_status, klee_error, klee_test_cases, "
-        "klee_paths_explored, asan_harness_result, not_confirmed_reason "
+        "klee_paths_explored, asan_harness_result, not_confirmed_reason, klee_replay_result "
         "FROM formal_results WHERE run_id=? ORDER BY program_id", (run_id,)).fetchall()
     conn.row_factory = None
     fn_rows = conn.execute("SELECT cbmc_status, klee_status, replay_result FROM formal_function_results "
@@ -126,7 +130,8 @@ def print_summary(s):
                                         "unsat_bounded_unwinding_complete", "function_status_counts")),
                               ("klee", ("status_counts", "programs_per_error_kind", "test_cases_total",
                                         "paths_completed_total")),
-                              ("replay", ("result_counts", "harness_error_reasons"))):
+                              ("replay", ("result_counts", "harness_error_reasons")),
+                              ("klee_replay", ("result_counts",))):
             print(f"{section.upper()}")
             for k in keys:
                 print(f"  {k}: {v[section][k]}")

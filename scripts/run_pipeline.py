@@ -6,7 +6,7 @@ Stages, always run in this order (each step is a script of scripts/, run as a se
 process; the first step that exits non-zero stops the pipeline with exit status 1):
 
   static   run_static.py, static_summary.py
-  formal   run_cbmc_batch.py, klee_runner.py, replay_cbmc.py, klee_seed_prep.py,
+  formal   run_cbmc_batch.py, klee_runner.py, replay_cbmc.py, replay_klee.py, klee_seed_prep.py,
            formal_summary.py, run_calibration.py
   dynamic  run_dynamic.py (KLEE seeds of the formal run when present), dynamic_summary.py
   matrix   build_pillar_matrix.py (writes results/run_manifest.json)
@@ -81,7 +81,8 @@ def steps_for(stage, run_id, limit, seed_run=None, dynamic_run=None):
         return [("run_static.py", rid + lim), ("static_summary.py", [])]
     if stage == "formal":
         return [("run_cbmc_batch.py", rid + lim), ("klee_runner.py", lim), ("replay_cbmc.py", lim),
-                ("klee_seed_prep.py", lim), ("formal_summary.py", []), ("run_calibration.py", rid)]
+                ("replay_klee.py", lim), ("klee_seed_prep.py", lim), ("formal_summary.py", []),
+                ("run_calibration.py", rid)]
     if stage == "dynamic":
         seeds = ["--seed-run", seed_run] if seed_run else []
         return [("run_dynamic.py", rid + lim + seeds), ("dynamic_summary.py", rid)]

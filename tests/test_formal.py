@@ -347,13 +347,15 @@ def test_seed_type_klee_or_default(results_dir):
 def test_replay_plan_main():
     ce = parse_cbmc_xml.classify(SAT_XML)["counterexample"]
     assert c_functions.replay_plan("main", ce) == (True, None, None)
-    ok, why, _ = c_functions.replay_plan("main", dict(ce, inputs=[{"id": "argc'", "values": ["1"]}]))
-    assert not ok and "argc'" in why
+    # Phase 11.3: argc' = 1 needs no argument; argc' > 1 needs argv strings from the trace
+    assert c_functions.replay_plan("main", dict(ce, inputs=[{"id": "argc'", "values": ["1"]}]))[0]
+    ok, why, _ = c_functions.replay_plan("main", dict(ce, inputs=[{"id": "argc'", "values": ["2"]}]))
+    assert not ok and why.startswith("ARGV_UNKNOWN") and "argv[1]" in why
     ok, why, _ = c_functions.replay_plan("main", dict(ce, called_functions=["main", "__isoc99_scanf"]))
-    assert not ok and "scanf" in why
-    ok, why, _ = c_functions.replay_plan("main", dict(ce, called_functions=["main", "helper"]),
-                                         no_body_functions=["helper"])
-    assert not ok and "helper" in why
+    assert not ok and "scanf" in why                     # no source given: not converted
+    plan = c_functions.plan_replay("main", dict(ce, called_functions=["main", "helper"]),
+                                   no_body_functions=["helper"])
+    assert plan["ok"] and plan["routes"] == ["libc"] and plan["require_match"]
     ok, why, _ = c_functions.replay_plan("main", {"trace_missing": True})
     assert not ok
 
@@ -381,11 +383,11 @@ def test_replay_interpret():
 
     asan = ("==1==ERROR: AddressSanitizer: stack-buffer-overflow on address 0x7ff\n"
             "SUMMARY: AddressSanitizer: stack-buffer-overflow prog.c:5 in main\n")
-    st, reason, summary, sb = replay_cbmc.interpret(res({"build.rc": "0", "run.rc": "1", "run.err": asan}))
+    st, reason, summary, sb, _ = replay_cbmc.interpret(res({"build.rc": "0", "run.rc": "1", "run.err": asan}))
     assert st == "CONFIRMED" and summary.startswith("SUMMARY: AddressSanitizer") and not sb
     ub = "prog.c:4:12: runtime error: signed integer overflow: 2147483647 + 1\n"
     assert replay_cbmc.interpret(res({"build.rc": "0", "run.rc": "1", "run.err": ub}))[0] == "CONFIRMED"
-    st, reason, _, _ = replay_cbmc.interpret(res({"build.rc": "0", "run.rc": "0", "run.err": ""}))
+    st, reason, _, _, _ = replay_cbmc.interpret(res({"build.rc": "0", "run.rc": "0", "run.err": ""}))
     assert st == "NOT_CONFIRMED" and "status 0" in reason
     assert replay_cbmc.interpret(res({"build.rc": "1", "build.log": "error"}))[0] == "HARNESS_ERROR"
     assert replay_cbmc.interpret(res({"build.rc": "0", "run.rc": "124"}))[0] == "TIMEOUT"
@@ -567,9 +569,9 @@ def test_replay_load_and_store(formal_db, results_dir, monkeypatch):
     assert [p[0] for p in progs] == ["prog_000001", "prog_000002"]
     calls = []
 
-    def fake_replay(source, out_dir, harness=None, image=None):
-        calls.append(harness)
-        return "CONFIRMED", None, "SUMMARY: AddressSanitizer: stack-buffer-overflow", False
+    def fake_replay(source, out_dir, plan=None, image=None):
+        calls.append(plan["harness"])
+        return "CONFIRMED", None, "SUMMARY: AddressSanitizer: stack-buffer-overflow", False, None
 
     monkeypatch.setattr(replay_cbmc, "replay", fake_replay)
     results = [replay_cbmc.analyse_program(run_id, p) for p in progs]

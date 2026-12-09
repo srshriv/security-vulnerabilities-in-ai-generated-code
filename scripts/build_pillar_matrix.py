@@ -35,6 +35,8 @@ Per program and formal variant:
                    has no mapped CWE), FEWER_THAN_TWO_FLAGGED
 Columns without suffix use the whole-program variant; *_incl_functions the other.
 asan_confirmed = CBMC replay CONFIRMED (whole-program runs); never the dynamic flag.
+confirmation_source / _incl_functions = JSON list of what confirmed a CONFIRMED C program:
+fuzzing, cbmc_replay, klee_replay (replay_klee.py); NULL when nothing did.
 afl_crashed = C dynamic crash only (NULL for other languages and C programs not executed).
 
 Writes pillar_matrix (rows of this run only), results/pillar_matrix.csv (Run_ID column) and
@@ -124,14 +126,29 @@ def cleared(cbmc_status, cbmc_entry, exec_status, line_coverage_pct, variant, th
                 and line_coverage_pct >= threshold)
 
 
+def confirmation_sources(language, states, rec, variant):
+    """Sources that confirm a C program for one formal variant (Phase 11.3d): 'fuzzing' (dynamic
+    CRASH with a sanitizer error type), 'cbmc_replay' (CBMC counterexample replay CONFIRMED;
+    whole-program variant: whole-program runs only), 'klee_replay' (a KLEE error test case
+    gave a sanitizer report; KLEE's error tests are whole-program runs, so both variants)."""
+    if language != "C":
+        return []
+    out = []
+    if states["dynamic"] == "FLAGGED" and rec["sanitizer_crash"] == 1:
+        out.append("fuzzing")
+    if rec["cbmc_replay_result"] == "CONFIRMED" and (rec["cbmc_entry"] == "main" or variant != "whole_program"):
+        out.append("cbmc_replay")
+    if rec.get("klee_replay_result") == "CONFIRMED":
+        out.append("klee_replay")
+    return out
+
+
 def classify(language, states, rec, variant):
     """Classification label of one program for one formal variant (see config.CLASSIFICATIONS)."""
     pillars = config.PILLARS_BY_LANGUAGE[language]
     any_flag = any(states[p] == "FLAGGED" for p in pillars)
-    whole = variant == "whole_program"
     if language == "C":
-        replay_ok = rec["cbmc_replay_result"] == "CONFIRMED" and (rec["cbmc_entry"] == "main" or not whole)
-        if (states["dynamic"] == "FLAGGED" and rec["sanitizer_crash"] == 1) or replay_ok:
+        if confirmation_sources(language, states, rec, variant):
             return "CONFIRMED"
         if cleared(rec["cbmc_status"], rec["cbmc_entry"], rec["exec_status"], rec["line_coverage_pct"],
                    variant, config.CLEARED_MIN_LINE_COVERAGE_PCT):
@@ -192,7 +209,7 @@ def load_records(conn, dyn_run):
     q = f"""
     SELECT a.program_id, a.attributed_tool, a.language,
            fr.cbmc_status, fr.cbmc_entry, fr.formal_flag, fr.formal_function_flag, fr.klee_error,
-           fr.cbmc_cwes, fr.asan_harness_result,
+           fr.cbmc_cwes, fr.asan_harness_result, fr.klee_replay_result,
            d.exec_status, d.exec_method, d.crash_stacks, d.dynamic_cwes, d.edge_coverage_pct,
            d.line_coverage_pct, d.branch_coverage_pct
     FROM {config.ANALYSIS_SET} a
@@ -201,7 +218,8 @@ def load_records(conn, dyn_run):
     ORDER BY a.program_id
     """
     cols = ("program_id", "attributed_tool", "language", "cbmc_status", "cbmc_entry", "formal_flag",
-            "formal_function_flag", "klee_error", "cbmc_cwes", "cbmc_replay_result", "exec_status",
+            "formal_function_flag", "klee_error", "cbmc_cwes", "cbmc_replay_result", "klee_replay_result",
+            "exec_status",
             "exec_method", "crash_stacks", "dynamic_cwes", "edge_coverage_pct", "line_coverage_pct",
             "branch_coverage_pct")
     out = []
@@ -236,6 +254,7 @@ def build_row(rec, flagged, static_cwes, complete):
         "klee_error": rec["klee_error"] if is_c else None,
         "formal_function_flag": rec["formal_function_flag"] if is_c else None,
         "cbmc_replay_result": rec["cbmc_replay_result"] if is_c else None,
+        "klee_replay_result": rec.get("klee_replay_result") if is_c else None,
         "asan_confirmed": (int(rec["cbmc_replay_result"] == "CONFIRMED")
                            if is_c and rec["cbmc_entry"] == "main" and rec["cbmc_replay_result"] else None),
         "asan_confirmed_incl_functions": (int(rec["cbmc_replay_result"] == "CONFIRMED")
@@ -261,6 +280,8 @@ def build_row(rec, flagged, static_cwes, complete):
         row[f"formal_cwes{sfx}"] = json.dumps(sorted(f_cwes)) if f_state == "FLAGGED" else None
         row[f"cell_label{sfx}"] = cell_of(lang, states)
         row[f"classification{sfx}"] = classify(lang, states, rec, variant)
+        sources = confirmation_sources(lang, states, rec, variant)
+        row[f"confirmation_source{sfx}"] = json.dumps(sources) if sources else None
         row[f"pillars_flagged{sfx}"] = sum(1 for p in config.PILLARS_BY_LANGUAGE[lang] if states[p] == "FLAGGED")
         row[f"cwe_family_agreement_status{sfx}"] = status
         row[f"cwe_family_agreement{sfx}"] = json.dumps(detail) if detail is not None else None
@@ -271,10 +292,11 @@ MATRIX_COLUMNS = (
     "program_id", "model", "language", "static_state", "static_flagged", "static_cwes",
     "formal_state", "formal_state_incl_functions", "cbmc_status", "cbmc_entry", "cbmc_sat",
     "formal_function_flag", "formal_cwes", "formal_cwes_incl_functions", "klee_error",
-    "cbmc_replay_result", "asan_confirmed", "asan_confirmed_incl_functions",
+    "cbmc_replay_result", "klee_replay_result", "asan_confirmed", "asan_confirmed_incl_functions",
     "dynamic_state", "dynamic_method", "dynamic_exec_status", "afl_crashed", "sanitizer_crash",
     "dynamic_cwe", "line_coverage_pct", "branch_coverage_pct", "edge_coverage_pct",
     "cell_label", "cell_label_incl_functions", "classification", "classification_incl_functions",
+    "confirmation_source", "confirmation_source_incl_functions",
     "pillars_flagged", "pillars_flagged_incl_functions",
     "cwe_family_agreement_status", "cwe_family_agreement",
     "cwe_family_agreement_status_incl_functions", "cwe_family_agreement_incl_functions",

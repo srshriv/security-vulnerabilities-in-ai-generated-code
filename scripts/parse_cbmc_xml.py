@@ -122,15 +122,50 @@ def trace_summary(result_el):
                                   "value": _text(val), "binary": val.get("binary") if val is not None else None})
     called = []
     for call in trace.iter("function_call"):
-        f = call.find("function")
-        name = None
-        if f is not None:
-            name = f.get("identifier") or f.get("display_name")
-        name = name or call.get("function") or call.get("display_name")
+        name = _called_name(call)
         if name and name not in called:
             called.append(name)
     out["called_functions"] = called
+    out["steps"] = trace_steps(trace)
     return out
+
+
+def _called_name(el):
+    f = el.find("function")
+    name = None
+    if f is not None:
+        name = f.get("identifier") or f.get("display_name")
+    return name or el.get("function") or el.get("display_name")
+
+
+def trace_steps(trace):
+    """The steps replay needs, in trace order (Phase 11.3): function calls and returns with
+    the call site (the step's own <location>, a direct child; CBMC's XML trace writer puts
+    the called function's definition in <function><location>), assignments with their
+    location, lhs and value, and inputs. Kinds: call, return, assign, input."""
+    steps = []
+    for el in trace:
+        tag = el.tag
+        hidden = el.get("hidden") == "true"
+        if tag in ("function_call", "function_return"):
+            loc = _location(el)
+            steps.append({"kind": "call" if tag == "function_call" else "return", "function": _called_name(el),
+                          "file": loc.get("file"), "line": loc.get("line"), "hidden": hidden})
+        elif tag == "assignment":
+            loc = _location(el)
+            val = el.find("full_lhs_value")
+            steps.append({"kind": "assign", "identifier": el.get("identifier"),
+                          "base_name": el.get("base_name"), "lhs": (el.findtext("full_lhs") or "").strip(),
+                          "value": _text(val), "binary": val.get("binary") if val is not None else None,
+                          "assignment_type": el.get("assignment_type"),
+                          "function": loc.get("function"), "file": loc.get("file"), "line": loc.get("line"),
+                          "hidden": hidden})
+        elif tag == "input":
+            loc = _location(el)
+            steps.append({"kind": "input", "id": el.findtext("input_id"),
+                          "values": [_text(v) for v in el.findall("value")],
+                          "file": loc.get("file"), "line": loc.get("line"), "hidden": hidden})
+    return steps
 
 
 def _error_text(root, stderr_text, raw=""):

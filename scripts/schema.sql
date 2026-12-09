@@ -176,7 +176,12 @@ CREATE TABLE IF NOT EXISTS formal_results (
     cbmc_stderr_tail TEXT,
     cbmc_elapsed_seconds REAL,
     cbmc_oom_kills INTEGER,
-    cbmc_memory_peak_bytes INTEGER
+    cbmc_memory_peak_bytes INTEGER,
+    replay_details TEXT,
+    klee_replay_result TEXT,
+    klee_replay_reason TEXT,
+    klee_replay_summary TEXT,
+    klee_replay_details TEXT
 );
 
 -- Files without main: one row per defined function per formal run.
@@ -208,7 +213,8 @@ CREATE TABLE IF NOT EXISTS formal_function_results (
     cbmc_stderr_tail TEXT,
     cbmc_elapsed_seconds REAL,
     cbmc_oom_kills INTEGER,
-    cbmc_memory_peak_bytes INTEGER
+    cbmc_memory_peak_bytes INTEGER,
+    replay_details TEXT
 );
 
 -- Dynamic pillar (run_dynamic.py): one row per program per run (UPSERT on run_id,
@@ -347,6 +353,9 @@ CREATE TABLE IF NOT EXISTS pillar_matrix (
     sanitizer_crash INTEGER,
     line_coverage_pct REAL,
     classification_incl_functions TEXT,
+    klee_replay_result TEXT,
+    confirmation_source TEXT,
+    confirmation_source_incl_functions TEXT,
     pillars_flagged INTEGER,
     pillars_flagged_incl_functions INTEGER,
     cwe_family_agreement_status TEXT,

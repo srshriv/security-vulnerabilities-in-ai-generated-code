@@ -264,7 +264,7 @@ def replay_result(rc, err="", reruns=()):
     files = {"build.rc": b"0\n", "build.log": b"", "run.rc": f"{rc}\n".encode(), "run.err": err.encode()}
     for k, (rrc, rerr) in enumerate(reruns, 1):
         files.update({f"run.r{k}.rc": f"{rrc}\n".encode(), f"run.r{k}.err": rerr.encode()})
-    return replay_cbmc.interpret(sandbox.Result(0, "", "", False, 1.0, files))
+    return replay_cbmc.interpret(sandbox.Result(0, "", "", False, 1.0, files))[:4]   # Phase 11.3 added `match`
 
 
 def test_replay_bare_signal_is_never_confirmed():

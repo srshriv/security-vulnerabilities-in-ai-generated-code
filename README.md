@@ -149,7 +149,7 @@ python3 scripts/run_pipeline.py [--db PATH] [--stage all|STAGE[,STAGE...]] [--li
 | Stage   | Steps (scripts in `scripts/`) |
 |---------|-------------------------------|
 | static  | `run_static.py`, `static_summary.py` |
-| formal  | `run_cbmc_batch.py`, `klee_runner.py`, `replay_cbmc.py`, `klee_seed_prep.py`, `formal_summary.py`, `run_calibration.py` |
+| formal  | `run_cbmc_batch.py`, `klee_runner.py`, `replay_cbmc.py`, `replay_klee.py`, `klee_seed_prep.py`, `formal_summary.py`, `run_calibration.py` |
 | dynamic | `run_dynamic.py` (KLEE seeds of the formal run), `dynamic_summary.py` |
 | matrix  | `build_pillar_matrix.py` |
 | probe   | `run_llm_review.py`, `llm_review_summary.py` |
@@ -414,8 +414,19 @@ per-function harness, bounded by `--max-memory` and `--only-output-states-coveri
 (`config.KLEE_BOUND_OPTIONS`); output that fills the sandbox work directory gives
 `WORK_DIR_FULL`. SAT counterexamples are replayed with ASan/UBSan
 (`asan_harness_result`: `CONFIRMED`, `UNEXPLAINED_SIGNAL`, `NOT_CONFIRMED`, `HARNESS_ERROR`,
-`TIMEOUT`). A run killed by a signal without a sanitizer report is never `CONFIRMED`: it is
-run three more times, and a re-run's report is used, else `UNEXPLAINED_SIGNAL`. KLEE test
+`TIMEOUT`, `OUT_OF_MEMORY`). A run killed by a signal without a sanitizer report is never `CONFIRMED`: it is
+run three more times, and a re-run's report is used, else `UNEXPLAINED_SIGNAL`. Values the
+trace reads through stdin functions (scanf family, getchar / getc / fgetc, fgets / gets,
+read / fread on stdin) become stdin bytes and argv strings from the trace become arguments
+(`replay_inputs.py`); a function without a body in CBMC runs as the real C library function
+(a link failure is `HARNESS_ERROR` `NO_BODY_NOT_LIBRARY`). Such a replay is `CONFIRMED` only
+when the sanitizer reports the same failure class (`config.REPLAY_CLASS_MATCH`) at the failure's
+line in prog.c, otherwise `NOT_CONFIRMED` (`MISMATCH`). A trace that reads a file stays
+`HARNESS_ERROR` (`FILE_INPUT`); `not_confirmed_reason` starts with its reason code and
+`replay_details` records the route. `replay_klee.py` replays KLEE's error test cases (stdin and
+arguments from each `.ktest`) on the same sanitizer build: any sanitizer report is `CONFIRMED`
+(`klee_replay_result`). The matrix records what confirmed a program
+(`confirmation_source`: `fuzzing`, `cbmc_replay`, `klee_replay`). KLEE test
 cases become AFL++ seeds (`klee_seed_prep.py`, `seed_type` klee / default).
 
 ### Dynamic (`run_dynamic.py`)

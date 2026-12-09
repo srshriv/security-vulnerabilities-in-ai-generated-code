@@ -49,7 +49,8 @@ from datetime import datetime, timezone
 import config
 import formal_common as fc
 import sandbox
-from c_functions import replay_plan
+import deduplicate_crashes as dd
+from c_functions import plan_replay, report_matches
 
 _SANITIZER = re.compile(r"ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer)|runtime error:")
 _SUMMARY = re.compile(r"^(SUMMARY: .*|.*runtime error:.*)$", re.MULTILINE)
@@ -57,21 +58,29 @@ _SUMMARY = re.compile(r"^(SUMMARY: .*|.*runtime error:.*)$", re.MULTILINE)
 
 SANITIZER_MARKERS = "ERROR: (AddressSanitizer|UndefinedBehaviorSanitizer|LeakSanitizer)|runtime error:"
 RERUN_OUTPUTS = tuple(f"run.r{k}.{ext}" for k in range(1, config.SIGNAL_RERUNS + 1) for ext in ("rc", "err"))
+MAX_ARGS = 64
+UBSAN_LINE = re.compile(r"(?:^|/)prog\.c:(\d+):\d+: runtime error:", re.M)
+_UNDEFINED = re.compile(r"undefined reference to [`'\"]?([A-Za-z_][A-Za-z0-9_]*)")
 
 
-def run_script():
+def run_script(n_args=0):
+    """Driver: build, then run ./prog with stdin.bin on stdin and the arguments in
+    arg<i>.txt (read with a sentinel so trailing newlines survive)."""
     cc = " ".join([config.REPLAY_CC, *config.REPLAY_CFLAGS])
     t = config.REPLAY_TIMEOUT_SECONDS
+    load = "".join(f'a{i}=$(cat arg{i}.txt; echo x); a{i}=${{a{i}%x}}\n' for i in range(n_args))
+    argv = " ".join(f'"$a{i}"' for i in range(n_args))
     return (f"{cc} prog.c -o prog >build.log 2>&1\n"
             "echo $? >build.rc\n"
             "if [ \"$(cat build.rc)\" = 0 ]; then\n"
-            f"  timeout --kill-after=2 {t} ./prog </dev/null >run.out 2>run.err\n"
+            f"{load}"
+            f"  timeout --kill-after=2 {t} ./prog {argv} <stdin.bin >run.out 2>run.err\n"
             "  rc=$?\n"
             "  echo $rc >run.rc\n"
             "  # killed by a signal without a sanitizer report: run again (Linux fix 4b)\n"
             f"  if [ $rc -gt 128 ] && [ $rc -le 192 ] && ! grep -qE '{SANITIZER_MARKERS}' run.err; then\n"
             f"    for k in $(seq 1 {config.SIGNAL_RERUNS}); do\n"
-            f"      timeout --kill-after=2 {t} ./prog </dev/null >/dev/null 2>run.r$k.err\n"
+            f"      timeout --kill-after=2 {t} ./prog {argv} <stdin.bin >/dev/null 2>run.r$k.err\n"
             "      echo $? >run.r$k.rc\n"
             "    done\n"
             "  fi\n"
@@ -85,31 +94,63 @@ def _is_signal(rc):
         return False
 
 
-def interpret(result):
-    """(status, reason, sanitizer summary, sandbox_failed) from a sandbox Result. A replay
+def sanitizer_report(err, rc):
+    """deduplicate_crashes.parse_report of a replay's stderr, plus UBSan's prog.c line."""
+    try:
+        code = int(rc)
+    except (TypeError, ValueError):
+        code = None
+    rep = dd.parse_report(err, code, False)
+    m = UBSAN_LINE.search(err or "")
+    rep["ubsan_line"] = int(m.group(1)) if m else None
+    if rep["sanitizer"] == "UBSan" and not rep["error_type"]:
+        msg = re.search(r"runtime error: (.*)", err or "")
+        for pattern, kind in config.UBSAN_MESSAGE_TYPES:
+            if msg and re.search(pattern, msg.group(1)):
+                rep["error_type"], rep["error_type_from"] = kind, "message"
+                break
+    return rep
+
+
+def interpret(result, plan=None):
+    """(status, reason, sanitizer summary, sandbox_failed, match) from a sandbox Result. A replay
     without a sanitizer report that did not exit normally (TIMEOUT, UNEXPLAINED_SIGNAL, a
-    failed build) while the container's memory-kill counter rose is OUT_OF_MEMORY."""
-    status, reason, summary, sb = _interpret(result)
+    failed build) while the container's memory-kill counter rose is OUT_OF_MEMORY. With
+    plan["require_match"] (stdin / argv / libc routes) a sanitizer report gives CONFIRMED only
+    when c_functions.report_matches; otherwise NOT_CONFIRMED with the reason."""
+    status, reason, summary, sb, report = _interpret(result, plan or {})
+    match = None
+    if status == "CONFIRMED" and (plan or {}).get("require_match"):
+        ok, why = report_matches(plan, report)
+        match = {"matched": ok, "detail": why}
+        if not ok:
+            status, reason = "NOT_CONFIRMED", f"MISMATCH: sanitizer report does not reproduce the CBMC failure: {why}"
     if result.out_of_memory and status in ("TIMEOUT", "UNEXPLAINED_SIGNAL", "HARNESS_ERROR") and not sb:
-        return config.OUT_OF_MEMORY, f"{sandbox.memory_note(result)}; was {status}: {reason or ''}"[:4000], None, sb
-    return status, reason, summary, sb
+        return (config.OUT_OF_MEMORY, f"{sandbox.memory_note(result)}; was {status}: {reason or ''}"[:4000], None,
+                sb, match)
+    return status, reason, summary, sb, match
 
 
-def _interpret(result):
+def _interpret(result, plan):
     if result.error and not result.timed_out:
-        return "HARNESS_ERROR", f"sandbox: {result.error}", None, True
+        return "HARNESS_ERROR", f"SANDBOX: {result.error}", None, True, None
     if result.timed_out:
-        return "TIMEOUT", "build and run exceeded the sandbox limit", None, False
+        return "TIMEOUT", "build and run exceeded the sandbox limit", None, False, None
     f = {k: v.decode("utf-8", "replace") for k, v in result.files.items()}
     build_rc = f.get("build.rc", "").strip()
     if build_rc != "0":
-        return "HARNESS_ERROR", f"replay build failed (exit {build_rc or '?'}): {f.get('build.log', '')[-1500:]}", \
-            None, False
+        log = f.get("build.log", "")
+        missing = sorted(set(_UNDEFINED.findall(log)) & set(plan.get("libc_functions") or ()))
+        if missing:
+            return ("HARNESS_ERROR", f"NO_BODY_NOT_LIBRARY: {', '.join(missing)} has no body in the program and "
+                    f"is not in the C library (link failed): {log[-1000:]}", None, False, None)
+        return "HARNESS_ERROR", f"BUILD_FAILED: replay build failed (exit {build_rc or '?'}): {log[-1500:]}", \
+            None, False, None
     run_rc = f.get("run.rc", "").strip()
     err = f.get("run.err", "")
     if _SANITIZER.search(err):
         m = _SUMMARY.search(err)
-        return "CONFIRMED", None, (m.group(1).strip()[:500] if m else None), False
+        return "CONFIRMED", None, (m.group(1).strip()[:500] if m else None), False, sanitizer_report(err, run_rc)
     if _is_signal(run_rc) and run_rc != "137":
         counts = {f"exit {run_rc}": 1}
         for k in range(1, config.SIGNAL_RERUNS + 1):
@@ -117,18 +158,28 @@ def _interpret(result):
             if _SANITIZER.search(rerr):
                 m = _SUMMARY.search(rerr)
                 note = f"[re-run {k} after exit {run_rc}]"
-                return "CONFIRMED", None, (f"{m.group(1).strip()[:450]} {note}" if m else note), False
+                return ("CONFIRMED", None, (f"{m.group(1).strip()[:450]} {note}" if m else note), False,
+                        sanitizer_report(rerr, rrc))
             key = f"exit {rrc or '?'}"
             counts[key] = counts.get(key, 0) + 1
         return ("UNEXPLAINED_SIGNAL", f"killed by signal {int(run_rc) - 128} without a sanitizer report; outcomes "
-                f"of {1 + config.SIGNAL_RERUNS} runs: {json.dumps(counts, sort_keys=True)}", None, False)
+                f"of {1 + config.SIGNAL_RERUNS} runs: {json.dumps(counts, sort_keys=True)}", None, False, None)
     if run_rc in ("124", "137"):
-        return "TIMEOUT", f"run exceeded {config.REPLAY_TIMEOUT_SECONDS} s", None, False
-    return "NOT_CONFIRMED", f"program exited with status {run_rc or '?'} without a sanitizer report", None, False
+        return "TIMEOUT", f"run exceeded {config.REPLAY_TIMEOUT_SECONDS} s", None, False, None
+    return ("NOT_CONFIRMED", f"NO_REPORT: program exited with status {run_rc or '?'} without a sanitizer report",
+            None, False, None)
 
 
-def replay(source, out_dir, harness=None, image=None):
-    files = {"prog.c": source + ("\n" + harness if harness else ""), "run.sh": run_script()}
+def replay(source, out_dir, plan=None, image=None):
+    plan = plan or {}
+    harness = plan.get("harness")
+    args = list(plan.get("args") or [])
+    if len(args) > MAX_ARGS:
+        return "HARNESS_ERROR", f"ARGV_UNKNOWN: {len(args)} arguments (limit {MAX_ARGS})", None, False, None
+    files = {"prog.c": source + ("\n" + harness if harness else ""), "run.sh": run_script(len(args)),
+             "stdin.bin": plan.get("stdin") or b""}
+    for i, a in enumerate(args):
+        files[f"arg{i}.txt"] = a
     r = sandbox.run(image or config.FORMAL_SANDBOX_IMAGE, ["sh", "run.sh"], files,
                     timeout=(config.REPLAY_BUILD_TIMEOUT_SECONDS
                              + (1 + config.SIGNAL_RERUNS) * (config.REPLAY_TIMEOUT_SECONDS + 3) + 10),
@@ -139,7 +190,21 @@ def replay(source, out_dir, harness=None, image=None):
     if harness:
         with open(os.path.join(out_dir, "harness_main.c"), "w") as fh:
             fh.write(harness)
-    return interpret(r)
+    if plan.get("stdin"):
+        with open(os.path.join(out_dir, "stdin.bin"), "wb") as fh:
+            fh.write(plan["stdin"])
+    return interpret(r, plan)
+
+
+def details_of(plan, match):
+    """formal_results.replay_details: how the counterexample was replayed (JSON)."""
+    if not plan:
+        return None
+    return {"code": plan.get("code"), "routes": plan.get("routes"), "require_match": plan.get("require_match"),
+            "stdin_bytes": len(plan.get("stdin") or b""), "stdin_reads": plan.get("stdin_reads"),
+            "args": [a.decode("latin-1") for a in plan.get("args") or []], "argc": plan.get("argc"),
+            "libc_functions": plan.get("libc_functions"), "place": plan.get("place"),
+            "property_class": plan.get("property_class"), "match": match}
 
 
 def combine(results):
@@ -155,26 +220,27 @@ def analyse_program(run_id, prog, image=None):
     pid, source, entry, ce, nobody, functions = prog
     base = os.path.join(config.formal_run_dir(run_id), "replay", pid)
     if entry != "functions":
-        ok, reason, _ = replay_plan("main", ce, no_body_functions=nobody)
-        if not ok:
-            return {"program_id": pid, "status": "HARNESS_ERROR", "reason": reason, "summary": None,
-                    "functions": [], "sandbox_errors": 0}
-        status, reason, summary, sb = replay(source, base, image=image)
+        plan = plan_replay("main", ce, no_body_functions=nobody, source=source)
+        if not plan["ok"]:
+            return {"program_id": pid, "status": "HARNESS_ERROR", "reason": plan["reason"], "summary": None,
+                    "details": details_of(plan, None), "functions": [], "sandbox_errors": 0}
+        status, reason, summary, sb, match = replay(source, base, plan, image=image)
         return {"program_id": pid, "status": status, "reason": reason, "summary": summary,
-                "functions": [], "sandbox_errors": int(sb)}
+                "details": details_of(plan, match), "functions": [], "sandbox_errors": int(sb)}
     per_fn, sb_errors = [], 0
     for fname, params, fce, fnobody in functions:
-        ok, reason, harness = replay_plan("function", fce, {"name": fname, "params": params},
-                                          no_body_functions=fnobody)
-        if not ok:
-            per_fn.append((fname, "HARNESS_ERROR", f"{fname}: {reason}", None))
+        plan = plan_replay("function", fce, {"name": fname, "params": params}, no_body_functions=fnobody,
+                           source=source)
+        if not plan["ok"]:
+            per_fn.append((fname, "HARNESS_ERROR", f"{fname}: {plan['reason']}", None, details_of(plan, None)))
             continue
-        status, reason, summary, sb = replay(source, os.path.join(base, fname), harness, image=image)
+        status, reason, summary, sb, match = replay(source, os.path.join(base, fname), plan, image=image)
         sb_errors += int(sb)
-        per_fn.append((fname, status, f"{fname}: {reason}" if reason else None, summary))
-    status, reason, summary = combine([r[1:] for r in per_fn])
+        per_fn.append((fname, status, f"{fname}: {reason}" if reason else None, summary, details_of(plan, match)))
+    status, reason, summary = combine([r[1:4] for r in per_fn])
     return {"program_id": pid, "status": status, "reason": reason, "summary": summary,
-            "functions": per_fn, "sandbox_errors": sb_errors}
+            "details": {"functions": {r[0]: r[4] for r in per_fn}}, "functions": per_fn,
+            "sandbox_errors": sb_errors}
 
 
 def load(db_path, limit):
@@ -205,17 +271,18 @@ def store(db_path, run_id, results, reset):
     try:
         if reset:
             conn.execute("UPDATE formal_results SET asan_harness_result=NULL, not_confirmed_reason=NULL, "
-                         "replay_sanitizer_summary=NULL WHERE run_id=?", (run_id,))
-            conn.execute("UPDATE formal_function_results SET replay_result=NULL, replay_reason=NULL WHERE run_id=?",
-                         (run_id,))
+                         "replay_sanitizer_summary=NULL, replay_details=NULL WHERE run_id=?", (run_id,))
+            conn.execute("UPDATE formal_function_results SET replay_result=NULL, replay_reason=NULL, "
+                         "replay_details=NULL WHERE run_id=?", (run_id,))
         for r in results:
             conn.execute("UPDATE formal_results SET asan_harness_result=?, not_confirmed_reason=?, "
-                         "replay_sanitizer_summary=? WHERE run_id=? AND program_id=?",
-                         (r["status"], r["reason"], r["summary"], run_id, r["program_id"]))
-            for fname, status, reason, _ in r["functions"]:
-                conn.execute("UPDATE formal_function_results SET replay_result=?, replay_reason=? "
+                         "replay_sanitizer_summary=?, replay_details=? WHERE run_id=? AND program_id=?",
+                         (r["status"], r["reason"], r["summary"], fc.dumps(r.get("details")), run_id,
+                          r["program_id"]))
+            for fname, status, reason, _, details in r["functions"]:
+                conn.execute("UPDATE formal_function_results SET replay_result=?, replay_reason=?, replay_details=? "
                              "WHERE run_id=? AND program_id=? AND function=?",
-                             (status, reason, run_id, r["program_id"], fname))
+                             (status, reason, fc.dumps(details), run_id, r["program_id"], fname))
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")
