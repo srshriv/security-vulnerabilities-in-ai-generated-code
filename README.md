@@ -230,10 +230,14 @@ python3 scripts/migrate.py
 #    disagreements file has a final_label in every row; see "Attribution ratings" below)
 python3 scripts/attrib.py finalize --resolved disagreements.csv
 
-# 5. Store the repaired source of C files that compile only with standard headers added
-#    (in the dynamic sandbox). If the pipeline later reports programs without
-#    compile_status, also run: python3 scripts/compile_check.py
-python3 scripts/compile_check.py --backfill-repaired
+# 5. Recompute EVERY file's compile_status in the dynamic sandbox (Phase 11.4: the image
+#    now holds Python 3.12.16, Node 22.24.0 and coverage 7.18.0; statuses from the old
+#    Python 3.10 / Node 12 are not valid, e.g. prog_000372 was SYNTAX_OK but fails under
+#    3.10). JavaScript passes as a CommonJS script or as an ES module (js_source_type).
+#    Old -> new per file: results/compile_check/<time>/recompute.json. Exit 1 lists files
+#    without a result: run python3 scripts/compile_check.py again for those.
+#    This also stores repaired_content, so --backfill-repaired is no longer needed here.
+python3 scripts/compile_check.py --recompute
 
 # 6. Define the analysis set (views analysis_set, analysis_set_c_runnable)
 python3 scripts/build_analysis_set.py

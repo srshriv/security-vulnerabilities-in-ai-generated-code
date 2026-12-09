@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS filtered_files (
     compile_status TEXT,
     loc INTEGER,
     content_path TEXT,
-    repaired_content TEXT
+    repaired_content TEXT,
+    js_source_type TEXT
 );
 
 -- One row per finding of the latest run of scripts/run_static.py (run_id).

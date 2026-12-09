@@ -543,6 +543,37 @@ def require_sanitizer_self_test(stage, source=None, starts=None):
     return res
 
 
+def dynamic_versions(image=None):
+    """{"python3", "node", "coverage"} version strings read in the dynamic image (each the
+    first output line), and a list of mismatches against config.DYNAMIC_*_VERSION."""
+    import re
+    image = image or config.DYNAMIC_SANDBOX_IMAGE
+    got = {"python3": tool_version(image, ["python3", "--version"]),
+           "node": tool_version(image, ["node", "--version"]),
+           "coverage": tool_version(image, ["python3", "-m", "coverage", "--version"])}
+    want = {"python3": config.DYNAMIC_PYTHON_VERSION, "node": config.DYNAMIC_NODE_VERSION,
+            "coverage": config.DYNAMIC_COVERAGE_VERSION}
+    bad = []
+    for tool, text in got.items():
+        m = re.search(r"(\d+\.\d+\.\d+)", text)
+        if not m or m.group(1) != want[tool]:
+            bad.append(f"{tool}: '{text}' (need {want[tool]})")
+    return got, bad
+
+
+def require_dynamic_versions(image=None):
+    """dynamic_versions(), or exit 2 when the image holds other interpreter versions (an image
+    built from an older docker/dynamic/Dockerfile)."""
+    image = image or config.DYNAMIC_SANDBOX_IMAGE
+    got, bad = dynamic_versions(image)
+    if bad:
+        print(f"ERROR: sandbox image {image} has other interpreter versions than config.py: {'; '.join(bad)}. "
+              f"Rebuild it with 'docker build -t {image} {IMAGE_DOCKERFILES.get(image, 'docker/dynamic')}'. "
+              f"Nothing was run.", file=sys.stderr)
+        sys.exit(2)
+    return got
+
+
 def tool_version(image, argv):
     """First output line of a version command run in the sandbox, or exit non-zero."""
     r = run(image, argv, {".keep": ""}, timeout=60)

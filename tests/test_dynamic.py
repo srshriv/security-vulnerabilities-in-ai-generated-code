@@ -677,11 +677,11 @@ def test_compile_check_statuses_with_fake_sandbox(monkeypatch):
         ("py_hang", "Python", "# HANG\n"),
         ("none", "C", None),
     ])
-    assert got["c_ok"] == ("COMPILED", None)
+    assert got["c_ok"] == ("COMPILED", None, None)
     assert got["c_rep"][0] == "REPAIR_COMPILED" and got["c_rep"][1].startswith("#include <stdio.h>")
-    assert got["py_bad"] == (config.SYNTAX_FAIL, None) and got["py_ok"] == ("SYNTAX_OK", None)
+    assert got["py_bad"] == (config.SYNTAX_FAIL, None, None) and got["py_ok"] == ("SYNTAX_OK", None, None)
     assert "py_hang" not in got               # no result: left NULL, never guessed
-    assert got["none"] == ("COMPILE_FAIL", None)
+    assert got["none"] == ("COMPILE_FAIL", None, None)
 
 
 def test_dynamic_scripts_never_run_corpus_code_on_the_host():

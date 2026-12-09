@@ -831,8 +831,8 @@ def preflight(languages, image=None, self_test=True):
         if self_test:
             tools["sanitizer_self_test"] = sandbox.require_sanitizer_self_test("dynamic")
     if "Python" in languages:
-        tools["python3"] = sandbox.tool_version(image, ["python3", "--version"])
-        tools["coverage"] = sandbox.tool_version(image, ["python3", "-m", "coverage", "--version"])
+        got = sandbox.require_dynamic_versions(image)        # Phase 11.4: exactly config's versions
+        tools["python3"], tools["coverage"] = got["python3"], got["coverage"]
     return tools
 
 

@@ -519,7 +519,7 @@ def test_compile_check_goes_on_after_a_failed_batch(monkeypatch):
     monkeypatch.setattr(sandbox, "_run_once", fake)
     out = compile_check.statuses([("p1", "Python", "x=1\n"), ("p2", "Python", "y=1\n"),
                                   ("p3", "Python", "z=1\n"), ("p4", "Python", "w=1\n")])
-    assert out == {"p3": ("SYNTAX_OK", None), "p4": ("SYNTAX_OK", None)}
+    assert out == {"p3": ("SYNTAX_OK", None, None), "p4": ("SYNTAX_OK", None, None)}
     assert compile_check.SANDBOX_FAILED == {"p1", "p2"}
     assert sandbox.error_budget()["errors"] == 1
 

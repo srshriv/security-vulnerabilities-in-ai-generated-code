@@ -448,6 +448,13 @@ CALIBRATION_MANIFEST = "manifest.csv"   # columns: file, cve, cwe
 # docker/dynamic/Dockerfile.
 # ---------------------------------------------------------------------------
 DYNAMIC_SANDBOX_IMAGE = os.environ.get("DYNAMIC_SANDBOX_IMAGE", "vuln-study-dynamic:latest")
+# Interpreters of the dynamic image (Phase 11.4; the base image's Python 3.10 / Node 12 /
+# coverage 6.2 rejected current code: prog_000372 is SYNTAX_OK yet a SyntaxError under 3.10).
+# docker/dynamic/Dockerfile installs exactly these (its ARGs must equal them; tests check),
+# and every step that uses the image refuses another version (sandbox.require_dynamic_versions).
+DYNAMIC_PYTHON_VERSION = "3.12.16"
+DYNAMIC_NODE_VERSION = "22.24.0"
+DYNAMIC_COVERAGE_VERSION = "7.18.0"
 # Base image of docker/dynamic/Dockerfile, pinned by digest (multi-arch index digest; see
 # FORMAL_BASE_IMAGE).
 DYNAMIC_BASE_IMAGE = ("aflplusplus/aflplusplus:v4.21c@sha256:"
