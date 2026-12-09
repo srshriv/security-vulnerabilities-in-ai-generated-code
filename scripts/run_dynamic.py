@@ -27,12 +27,21 @@ Programs: every program of analysis_set in the chosen languages.
        deduplicate_crashes.py reads each report: CWE from the sanitizer error type
        only, crashes grouped by the top program frames. An AFL++ crash input that does
        not crash again is counted, not reported as a crash.
-    5. afl-showmap -C over the AFL++ queue: edges hit (tuples in the map).
-       edges_total = the binary's edge map size: "total_edges" of afl-fuzz's
-       fuzzer_stats, else "map size N" of the afl-showmap log (never the rounded
-       "out of N existing" figure). When both are present they must agree, else
-       coverage_status EDGES_TOTAL_MISMATCH. edge_coverage_pct = edges hit /
-       edges_total; NULL (with coverage_status) when either is unknown.
+    5. Secondary, "fuzzer map entries": afl-showmap -C over the AFL++ queue: edges hit
+       (tuples in the map). edges_total = the binary's edge map size: "total_edges" of
+       afl-fuzz's fuzzer_stats, else "map size N" of the afl-showmap log (never the
+       rounded "out of N existing" figure). When both are present they must agree, else
+       exec_details.fuzzer_map_status EDGES_TOTAL_MISMATCH. edge_coverage_pct = edges
+       hit / edges_total; NULL when either is unknown. Never the coverage measure.
+    6. Coverage (Phase 9 decision): a third build of prog.c with clang
+       -fprofile-instr-generate -fcoverage-mapping, no sanitizers, no AFL++
+       instrumentation, replays every input of the final AFL++ queue
+       (config.DYNAMIC_COV_*). An input that crashes (signal) or times out is skipped
+       and counted (exec_details.coverage_replay), never failing the measurement.
+       llvm-profdata merge + llvm-cov export: line, branch, region and function
+       coverage of prog.c only (lines_* / branches_* / regions_* / functions_*).
+       coverage_status: MEASURED, NO_QUEUE, COV_BUILD_FAILED, NO_PROFILE (every input
+       skipped), COV_TOOL_ERROR, COV_REPLAY_INCOMPLETE (replay budget exceeded).
     Status: CRASH, else UNEXPLAINED_SIGNAL (an input gave only bare signals), else
     TIMEOUT (a replay exceeded the limit), else FUZZ_ERROR (afl-fuzz failed), else
     NO_CRASH.
@@ -94,7 +103,10 @@ COLUMNS = ("program_id", "run_id", "language", "compile_status", "exec_method", 
            "inputs_run", "outcome_counts", "exception_types", "crash_stacks", "dynamic_cwes",
            "confirmed_crash_count", "unique_crash_hashes", "afl_crashed", "afl_hang",
            "time_to_first_crash_seconds", "seed_type", "afl_execs", "edges_hit", "edges_total",
-           "edge_coverage_pct", "lines_covered", "lines_total", "line_coverage_pct", "coverage_status",
+           "edge_coverage_pct", "lines_covered", "lines_total", "line_coverage_pct",
+           "branches_covered", "branches_total", "branch_coverage_pct", "regions_covered", "regions_total",
+           "region_coverage_pct", "functions_covered", "functions_total", "function_coverage_pct",
+           "coverage_status",
            "exec_details", "raw_path")
 # Columns of earlier versions that are no longer written: always NULL in new rows
 # (several have DEFAULT 0 in schema.sql, which would read as "measured, negative").
@@ -121,7 +133,8 @@ def new_row(pid, language, compile_status, run_id):
 
 def c_wall_timeout(n_seeds, fuzz_seconds):
     replays = n_seeds + config.DYNAMIC_MAX_REPLAY_CRASHES + config.DYNAMIC_MAX_REPLAY_HANGS
-    return (3 * config.DYNAMIC_BUILD_TIMEOUT_SECONDS + fuzz_seconds + config.DYNAMIC_AFL_GRACE_SECONDS
+    return (6 * config.DYNAMIC_BUILD_TIMEOUT_SECONDS + fuzz_seconds + config.DYNAMIC_AFL_GRACE_SECONDS
+            + config.DYNAMIC_COV_REPLAY_BUDGET_SECONDS + config.DYNAMIC_COV_EXEC_TIMEOUT_SECONDS + 5
             + replays * (1 + config.SIGNAL_RERUNS) * (config.DYNAMIC_EXEC_TIMEOUT_SECONDS + 3))
 
 
@@ -136,6 +149,10 @@ def c_driver(fuzz_seconds):
     t = config.DYNAMIC_EXEC_TIMEOUT_SECONDS
     tms = config.DYNAMIC_AFL_EXEC_TIMEOUT_MS
     fuzz_wall = int(fuzz_seconds) + config.DYNAMIC_AFL_GRACE_SECONDS
+    cov_cc = q(config.DYNAMIC_COV_CC)
+    cov_cflags = " ".join(q(f) for f in config.DYNAMIC_COV_CFLAGS)
+    cov_t = config.DYNAMIC_COV_EXEC_TIMEOUT_SECONDS
+    cov_budget = config.DYNAMIC_COV_REPLAY_BUDGET_SECONDS
     return f"""set -u
 R=res
 mkdir -p $R/replay $R/crashes $R/hangs
@@ -207,6 +224,36 @@ if ls afl/default/queue/id:* >/dev/null 2>&1; then
   env {afl_env} timeout -k 5 {b} afl-showmap -C -i afl/default/queue -o $R/cov.map -t {tms} -m none -- ./prog >$R/.showmap 2>&1
   echo $? >$R/showmap.rc
   tail -c 20000 $R/.showmap >$R/showmap.log; rm -f $R/.showmap
+  # Source-based coverage on a third build: no sanitizers, no AFL++ instrumentation.
+  timeout -k 5 {b} {cov_cc} {cov_cflags} prog.c -o prog_cov {libs} >$R/.covbuild 2>&1
+  echo $? >$R/cov_build.rc
+  cap $R/.covbuild $R/cov_build.log
+  if [ "$(cat $R/cov_build.rc)" = 0 ]; then
+    mkdir -p prof
+    : >$R/cov_replay.tsv
+    end=$(( $(date +%s) + {cov_budget} ))
+    k=0
+    for f in afl/default/queue/id:*; do
+      [ -f "$f" ] || continue
+      if [ $(date +%s) -ge $end ]; then echo budget >$R/cov_replay_incomplete; break; fi
+      k=$((k+1))
+      LLVM_PROFILE_FILE=prof/q$k.profraw timeout -k 1 {cov_t} ./prog_cov <"$f" >/dev/null 2>&1
+      rc=$?
+      echo "$k $rc" >>$R/cov_replay.tsv
+      # crashed (signal) or timed out: skipped, its profile (if any) dropped
+      if [ $rc -gt 128 ] || [ $rc = 124 ]; then rm -f prof/q$k.profraw; fi
+    done
+    if ls prof/*.profraw >/dev/null 2>&1; then
+      timeout -k 5 {b} llvm-profdata merge -sparse prof/*.profraw -o cov.profdata >$R/.prof 2>&1
+      echo $? >$R/profdata.rc
+      cap $R/.prof $R/profdata.log
+      if [ "$(cat $R/profdata.rc)" = 0 ]; then
+        timeout -k 5 {b} llvm-cov export -summary-only -instr-profile=cov.profdata ./prog_cov >$R/llvm_cov.json 2>$R/.llvmcov
+        echo $? >$R/llvm_cov.rc
+        cap $R/.llvmcov $R/llvm_cov.log
+      fi
+    fi
+  fi
 fi
 exit 0
 """
@@ -296,24 +343,26 @@ def interpret_c(files, row):
     except ValueError:
         execs = None
 
+    # Secondary measure: AFL++ fuzzer map entries (not the coverage denominator).
     edges_total, total_source, map_sizes = edge_map_size(stats, _text(files, "showmap.log"))
-    edges_hit, cov_status = None, None
+    edges_hit, map_status = None, None
     if "cov.map" in files and _int(files, "showmap.rc") == 0:
         edges_hit = sum(1 for ln in _text(files, "cov.map").splitlines() if MAP_LINE_RE.match(ln.strip()))
         if total_source == "mismatch":
-            cov_status = "EDGES_TOTAL_MISMATCH"
+            map_status = "EDGES_TOTAL_MISMATCH"
         else:
-            cov_status = "MEASURED" if edges_total else "EDGES_ONLY"
+            map_status = "MEASURED" if edges_total else "EDGES_ONLY"
     elif "showmap.rc" in files:
-        cov_status = "SHOWMAP_ERROR"
+        map_status = "SHOWMAP_ERROR"
     else:
-        cov_status = "NO_QUEUE"
+        map_status = "NO_QUEUE"
     pct = None
-    if cov_status == "MEASURED":
+    if map_status == "MEASURED":
         if edges_hit > edges_total:
-            cov_status = "EDGES_EXCEED_TOTAL"
+            map_status = "EDGES_EXCEED_TOTAL"
         else:
             pct = round(100.0 * edges_hit / edges_total, 2)
+    source_cov = source_coverage(files)
 
     executed = status in config.DYNAMIC_EXECUTED["C"]
     seeds = [n for n, _ in reports if n.startswith("seed_")]
@@ -329,7 +378,8 @@ def interpret_c(files, row):
         "replay_timeouts": sorted(timeouts),
         "unexplained_signals": unexplained,
         "reports_from_rerun": sorted(n for n, r in reports if r.get("rerun")),
-        "edges_total_source": total_source, "edge_map_sizes": map_sizes,
+        "fuzzer_map_status": map_status, "edges_total_source": total_source, "edge_map_sizes": map_sizes,
+        "coverage_replay": source_cov["replay"], "coverage_error": source_cov["error"],
         "unmapped_error_types": sorted({et for s in stacks for et in s["error_types"]
                                         if config.UNMAPPED_CWE in s["cwes"]}),
     }
@@ -344,8 +394,70 @@ def interpret_c(files, row):
         afl_hang=(1 if timeouts else 0) if executed else None,
         time_to_first_crash_seconds=(min(times) / 1000.0) if times else None,
         afl_execs=execs, edges_hit=edges_hit, edges_total=edges_total, edge_coverage_pct=pct,
-        coverage_status=cov_status, exec_details=details)
+        coverage_status=source_cov["status"], exec_details=details,
+        **{c: source_cov["values"].get(c) for c in SOURCE_COV_COLUMNS})
     return row
+
+
+# llvm-cov summary key -> percentage column (counts go to <key>_covered / <key>_total).
+SOURCE_COV_PCT = {"lines": "line_coverage_pct", "branches": "branch_coverage_pct",
+                  "regions": "region_coverage_pct", "functions": "function_coverage_pct"}
+SOURCE_COV_COLUMNS = tuple(f"{k}_{x}" for k in SOURCE_COV_PCT for x in ("covered", "total")) + \
+    tuple(SOURCE_COV_PCT.values())
+
+
+def source_coverage(files):
+    """Line / branch / region / function coverage of prog.c from llvm-cov export of the
+    coverage build replaying the AFL++ queue. {"status", "values" {column: value},
+    "replay" {counts}, "error"}. status: MEASURED, NO_QUEUE, COV_BUILD_FAILED, NO_PROFILE
+    (every replayed input was skipped), COV_TOOL_ERROR, COV_REPLAY_INCOMPLETE."""
+    out = {"status": None, "values": {}, "replay": None, "error": None}
+    if "cov_build.rc" not in files:
+        out["status"] = "NO_QUEUE"
+        return out
+    if _int(files, "cov_build.rc") != 0:
+        out.update(status="COV_BUILD_FAILED", error=(_text(files, "cov_build.log") or "")[-2000:])
+        return out
+    codes = []
+    for line in (_text(files, "cov_replay.tsv") or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("-").isdigit():
+            codes.append(int(parts[1]))
+    timed_out = sum(1 for rc in codes if rc in (124, 137))
+    crashed = sum(1 for rc in codes if rc > 128 and rc != 137)
+    out["replay"] = {"queue_inputs_replayed": len(codes), "used": len(codes) - timed_out - crashed,
+                     "skipped_crash": crashed, "skipped_timeout": timed_out,
+                     "nonzero_exit": sum(1 for rc in codes if 0 < rc <= 128 and rc != 124),
+                     "incomplete": "cov_replay_incomplete" in files}
+    if out["replay"]["incomplete"]:
+        out.update(status="COV_REPLAY_INCOMPLETE",
+                   error=f"replay exceeded {config.DYNAMIC_COV_REPLAY_BUDGET_SECONDS} s")
+        return out
+    if "profdata.rc" not in files:
+        out.update(status="NO_PROFILE", error="no replayed input left a profile (all skipped)")
+        return out
+    if _int(files, "profdata.rc") != 0 or _int(files, "llvm_cov.rc") != 0:
+        out.update(status="COV_TOOL_ERROR", error=((_text(files, "profdata.log") or "")
+                                                   + (_text(files, "llvm_cov.log") or ""))[-2000:])
+        return out
+    try:
+        data = json.loads(_text(files, "llvm_cov.json"))
+        entries = [f for d in data["data"] for f in d["files"]
+                   if os.path.basename(f["filename"]) == "prog.c"]
+        if len(entries) != 1:
+            raise ValueError(f"{len(entries)} entries for prog.c")
+        summary = entries[0]["summary"]
+        for key, pct_col in SOURCE_COV_PCT.items():
+            total, covered = int(summary[key]["count"]), int(summary[key]["covered"])
+            if not 0 <= covered <= total:
+                raise ValueError(f"{key}: covered {covered} of {total}")
+            out["values"][f"{key}_covered"], out["values"][f"{key}_total"] = covered, total
+            out["values"][pct_col] = round(100.0 * covered / total, 2) if total else None
+    except (ValueError, KeyError, TypeError) as e:
+        out.update(status="COV_TOOL_ERROR", values={}, error=f"unreadable llvm-cov export: {e}")
+        return out
+    out["status"] = "MEASURED"
+    return out
 
 
 def edge_map_size(stats, showmap_log):
@@ -769,6 +881,8 @@ def main(argv=None):
         "languages": list(languages), "limit": a.limit, "complete": bool(complete),
         "seed_run": a.seed_run, "tools": tools, "status_counts": by_lang, "sandbox_errors": sandbox_errors,
         "sandbox": budget,
+        # Phase 9 decision: not executed (dynamic pillar NOT_RUN), counted on its own
+        "unexplained_signal_not_executed": by_lang.get("C", {}).get("UNEXPLAINED_SIGNAL", 0),
         "config": {"DYNAMIC_AFL_SECONDS": a.fuzz_seconds,
                    "DYNAMIC_AFL_EXEC_TIMEOUT_MS": config.DYNAMIC_AFL_EXEC_TIMEOUT_MS,
                    "DYNAMIC_EXEC_TIMEOUT_SECONDS": config.DYNAMIC_EXEC_TIMEOUT_SECONDS,
@@ -777,6 +891,9 @@ def main(argv=None):
                    "DYNAMIC_MAX_REPLAY_CRASHES": config.DYNAMIC_MAX_REPLAY_CRASHES,
                    "DYNAMIC_MAX_REPLAY_HANGS": config.DYNAMIC_MAX_REPLAY_HANGS,
                    "CRASH_STACK_FRAMES": config.CRASH_STACK_FRAMES,
+                   "DYNAMIC_COV_CC": config.DYNAMIC_COV_CC, "DYNAMIC_COV_CFLAGS": config.DYNAMIC_COV_CFLAGS,
+                   "DYNAMIC_COV_EXEC_TIMEOUT_SECONDS": config.DYNAMIC_COV_EXEC_TIMEOUT_SECONDS,
+                   "DYNAMIC_COV_REPLAY_BUDGET_SECONDS": config.DYNAMIC_COV_REPLAY_BUDGET_SECONDS,
                    "DYNAMIC_SCRIPTED_INPUTS": [x.decode("latin-1") for x in config.DYNAMIC_SCRIPTED_INPUTS],
                    "PYTHON_HEADLESS_ENV": config.PYTHON_HEADLESS_ENV,
                    "SANDBOX_LIMITS": config.SANDBOX_LIMITS, "SANDBOX_USER": config.SANDBOX_USER},
@@ -791,6 +908,9 @@ def main(argv=None):
     for lang in languages:
         c = by_lang.get(lang, {})
         print(f"{lang}: " + (", ".join(f"{k}={v}" for k, v in sorted(c.items())) or "no programs"))
+    if "C" in languages:
+        print(f"C UNEXPLAINED_SIGNAL (bare signal on every re-run; not executed, dynamic pillar NOT_RUN): "
+              f"{manifest['unexplained_signal_not_executed']}")
     for lang in ("Python", "JavaScript"):
         if lang in languages:
             print(f"{lang} NOT_RUNNABLE (compile_status {config.SYNTAX_FAIL}, not executed): "

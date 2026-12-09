@@ -232,6 +232,12 @@
       "members": [
         "CWE-1333"
       ]
+    },
+    "CWE-1335": {
+      "name": "Incorrect Bitwise Shift of Integer",
+      "members": [
+        "CWE-1335"
+      ]
     }
   },
   "cwe_to_families": {
@@ -366,6 +372,9 @@
     ],
     "CWE-1333": [
       "CWE-1333"
+    ],
+    "CWE-1335": [
+      "CWE-1335"
     ]
   },
   "parents": {
@@ -503,6 +512,9 @@
     ],
     "CWE-1333": [
       "CWE-407"
+    ],
+    "CWE-1335": [
+      "CWE-682"
     ]
   }
 }

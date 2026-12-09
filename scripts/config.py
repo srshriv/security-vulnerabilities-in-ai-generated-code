@@ -512,6 +512,20 @@ DYNAMIC_REPLAY_ENV = {
     "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1:report_error_type=1:symbolize=1:exitcode=86",
 }
 SANITIZER_EXIT_CODE = 86
+# Coverage (Phase 9 author decision): clang source-based coverage, not AFL++ map entries.
+# A third, separate build of prog.c (no sanitizers, no AFL++ instrumentation) replays the
+# final AFL++ queue in the sandbox; llvm-profdata merges the profiles and llvm-cov export
+# gives line, branch, region and function coverage of prog.c only (dynamic_results
+# lines_* / branches_* / regions_* / functions_*). A queue input that crashes (signal) or
+# times out (DYNAMIC_COV_EXEC_TIMEOUT_SECONDS) in this replay is skipped and counted
+# (exec_details.coverage_replay); it never fails the measurement. If the whole replay
+# exceeds DYNAMIC_COV_REPLAY_BUDGET_SECONDS, coverage_status is COV_REPLAY_INCOMPLETE and no
+# percentage is stored. AFL++ edge numbers (edges_hit / edges_total / edge_coverage_pct)
+# stay as a secondary measure, reported as "fuzzer map entries".
+DYNAMIC_COV_CC = "clang"
+DYNAMIC_COV_CFLAGS = ("-fprofile-instr-generate", "-fcoverage-mapping", "-g", "-O0", "-w")
+DYNAMIC_COV_EXEC_TIMEOUT_SECONDS = 2
+DYNAMIC_COV_REPLAY_BUDGET_SECONDS = 900
 # Crash de-duplication: stack hash = SHA-256 of the top CRASH_STACK_FRAMES frames
 # whose source file is the program (prog.c).
 CRASH_STACK_FRAMES = 3
@@ -563,7 +577,7 @@ FORMAL_VARIANTS = ("whole_program", "whole_program_plus_functions")
 #                  sanitizer error type, not only a signal) or the CBMC counterexample replay
 #                  returned CONFIRMED (of the variant)
 #     CLEARED      cbmc_status UNSAT_BOUNDED (of the variant) AND dynamic exec_status NO_CRASH
-#                  AND edge coverage >= CLEARED_MIN_EDGE_COVERAGE_PCT
+#                  AND source line coverage >= CLEARED_MIN_LINE_COVERAGE_PCT
 #     FLAGGED      any pillar FLAGGED, not CONFIRMED
 #   Python:
 #     RUNTIME_FAILURE              dynamic CRASH in scripted execution (a robustness result,
@@ -577,13 +591,17 @@ FORMAL_VARIANTS = ("whole_program", "whole_program_plus_functions")
 CLASSIFICATIONS = ("CONFIRMED", "CLEARED", "FLAGGED", "RUNTIME_FAILURE", "FLAGGED_AND_RUNTIME_FAILURE",
                    "NOT_FLAGGED", "INCOMPLETE")
 
-# Edge coverage (C, AFL++ queue, %) required for CLEARED and for the strict novel static
-# false positive (FIX_PLAN 6.1, 6.6). Author decision (Phase 6), fixed before any real run:
+# Line coverage required for CLEARED and for the strict novel static false positive
+# (FIX_PLAN 6.1, 6.6). C: clang source-based line coverage of prog.c over the replayed
+# AFL++ queue (Phase 9 author decision; it replaces AFL++ edge coverage, which counted
+# fuzzer map entries). Fixed before any real run, never tuned on fixture results:
 #   main setting  80  (the matrix label CLEARED and the headline numbers use it)
 #   sensitivity   50  (CLEARED and the novel static false positive are also computed at
 #                      each value of COVERAGE_SENSITIVITY_PCT and reported as a
 #                      sensitivity result; matrix labels never use them)
-CLEARED_MIN_EDGE_COVERAGE_PCT = 80.0
+# Branch coverage is reported beside line coverage; AFL++ edge coverage is a secondary
+# column labelled "fuzzer map entries".
+CLEARED_MIN_LINE_COVERAGE_PCT = 80.0
 COVERAGE_SENSITIVITY_PCT = (50.0,)
 
 # CWE families (author mapping built by make_cwe_families.py from MITRE's view 1000):

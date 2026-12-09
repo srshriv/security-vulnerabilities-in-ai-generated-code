@@ -1,4 +1,9 @@
 {
+  "_note": "Author mapping: sanitizer error type -> CWE (deduplicate_crashes.lookup_cwe). Keys are the exact error types the sanitizers print (UBSan: 'UBSan:' + the SUMMARY type with report_error_type=1). Every UBSan key is produced by at least one real fixture run (tests/test_phase9_decisions.py) or listed under _not_yet_observed.",
+  "_author_mapping": true,
+  "_not_yet_observed": [
+    "UBSan:invalid-shift-exponent"
+  ],
   "heap-buffer-overflow": {
     "write": {
       "cwe": "CWE-122",
@@ -29,13 +34,13 @@
     "cwe": "CWE-190",
     "name": "Integer Overflow or Wraparound"
   },
-  "UBSan:null-pointer-dereference": {
+  "UBSan:null-pointer-use": {
     "cwe": "CWE-476",
     "name": "NULL Pointer Dereference"
   },
-  "UBSan:shift-exponent": {
-    "cwe": "CWE-190",
-    "name": "Integer Overflow or Wraparound"
+  "UBSan:invalid-shift-exponent": {
+    "cwe": "CWE-1335",
+    "name": "Incorrect Bitwise Shift of Integer"
   },
   "use-of-uninitialized-value": {
     "cwe": "CWE-457",
@@ -48,5 +53,9 @@
   "UBSan:integer-divide-by-zero": {
     "cwe": "CWE-369",
     "name": "Divide By Zero"
+  },
+  "UBSan:insufficient-object-size": {
+    "cwe": "CWE-119",
+    "name": "Improper Restriction of Operations within the Bounds of a Memory Buffer"
   }
 }

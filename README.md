@@ -66,7 +66,7 @@ export PATH=/opt/codeql:$PATH          # or set CODEQL=/opt/codeql/codeql
 
 # Docker sandbox images (need Docker and network access; build once; about 25 GB of disk)
 docker build -t vuln-study-formal:latest docker/formal      # cbmc, gcc, clang, klee
-docker build -t vuln-study-dynamic:latest docker/dynamic    # AFL++, gcc, python3 + coverage, node
+docker build -t vuln-study-dynamic:latest docker/dynamic    # AFL++, llvm-cov, gcc, python3 + coverage, node
 ```
 
 Tool lookup: `PATH`, or the variables `BANDIT`, `FLAWFINDER`, `SEMGREP`, `CODEQL`, `ESLINT`
@@ -350,9 +350,13 @@ build is `BUILD_FAILED`; never built without sanitizers), `NO_ENTRY_POINT` witho
 output. A replay killed by a signal without a sanitizer report is never a crash: it is run
 three more times; a re-run's report is used, else the program is `UNEXPLAINED_SIGNAL` (not
 counted as executed). Crashes are de-duplicated by the top three program frames; the CWE
-comes from the sanitizer error type (`asan_to_cwe.json`), else `UNMAPPED`. Edge coverage =
-edges of the AFL++ queue (`afl-showmap`) over the binary's edge map size (`total_edges` of
-`fuzzer_stats`). Python (`SYNTAX_OK`): each of five fixed stdin inputs,
+comes from the sanitizer error type (`asan_to_cwe.json`, author mapping), else `UNMAPPED`.
+Coverage: a third build of prog.c (clang `-fprofile-instr-generate -fcoverage-mapping`, no
+sanitizers, no AFL++ instrumentation) replays the final AFL++ queue in the sandbox; an
+input that crashes or times out is skipped and counted. `llvm-cov` gives line, branch,
+region and function coverage of prog.c only; CLEARED uses line coverage. AFL++ edges
+(`afl-showmap` over `total_edges` of `fuzzer_stats`) are kept as a secondary column,
+"fuzzer map entries". Python (`SYNTAX_OK`): each of five fixed stdin inputs,
 10 s each, under coverage.py; statuses `CRASH`, `TIMEOUT`, `ENV_ERROR` (caused by the
 sandbox: `OSError` / `ImportError` subclasses, network-library and no-display errors; not
 counted as executed), `INPUT_ERROR`, `EXIT_NONZERO`, `NO_CRASH`; line coverage over all
@@ -364,8 +368,9 @@ per program per run; readers use the newest complete run.
 Per language, each pillar is `FLAGGED`, `NOT_FLAGGED`, `NOT_RUN` (exists but gave no
 result) or `NOT_APPLICABLE` (does not exist for the language; never 0). Classifications:
 `CONFIRMED` (C only: a reproduced sanitizer crash or a confirmed CBMC replay), `CLEARED`
-(C: `UNSAT_BOUNDED`, `NO_CRASH` and edge coverage >= 80%, with 50% as a sensitivity
-result), `FLAGGED`, `RUNTIME_FAILURE` (a Python crash: robustness, not a confirmed
+(C: `UNSAT_BOUNDED`, `NO_CRASH` and source line coverage of prog.c >= 80%, with 50% as a
+sensitivity result; branch coverage is reported beside it and AFL++ edge numbers only as
+"fuzzer map entries"), `FLAGGED`, `RUNTIME_FAILURE` (a Python crash: robustness, not a confirmed
 vulnerability), `NOT_FLAGGED`, `INCOMPLETE`. Pillar agreement is also reported per CWE
 family (`cwe_families.json`, built by `make_cwe_families.py` from MITRE's view 1000).
 Every output records the matrix run ID; `list_all_outputs.py` checks them against

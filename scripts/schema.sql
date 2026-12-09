@@ -200,12 +200,17 @@ CREATE TABLE IF NOT EXISTS formal_function_results (
 --     de-duplicated stack (deduplicate_crashes.py). dynamic_cwes: JSON list of mapped CWEs.
 --     confirmed_crash_count = number of stacks; unique_crash_hashes = JSON list of hashes.
 --   afl_crashed / afl_hang: C programs that were executed only (NULL otherwise).
---   edges_hit / edge_coverage_pct: C (afl-showmap over the AFL++ queue / edges_total, the
---     binary's edge map size from fuzzer_stats total_edges or the afl-showmap log).
---     lines_covered / lines_total / line_coverage_pct: Python
---     (coverage.py over all scripted inputs). coverage_status: MEASURED, EDGES_ONLY,
---     EDGES_TOTAL_MISMATCH, NO_QUEUE, SHOWMAP_ERROR, EDGES_EXCEED_TOTAL, NO_DATA, NO_STATEMENTS,
---     UNREADABLE, NOT_RUN.
+--   lines_* / line_coverage_pct: C: clang source-based coverage (llvm-cov) of prog.c on a
+--     separate build without sanitizers or AFL++ instrumentation, replaying the final AFL++
+--     queue (inputs that crash or time out are skipped and counted in
+--     exec_details.coverage_replay); Python: coverage.py over all scripted inputs.
+--   branches_* / regions_* / functions_* and their *_coverage_pct: C only (llvm-cov).
+--   edges_hit / edges_total / edge_coverage_pct: C, secondary: fuzzer map entries
+--     (afl-showmap over the AFL++ queue / the edge map size from fuzzer_stats total_edges
+--     or the afl-showmap log); their status is exec_details.fuzzer_map_status (MEASURED,
+--     EDGES_ONLY, EDGES_TOTAL_MISMATCH, NO_QUEUE, SHOWMAP_ERROR, EDGES_EXCEED_TOTAL).
+--   coverage_status: C MEASURED, NO_QUEUE, COV_BUILD_FAILED, NO_PROFILE, COV_TOOL_ERROR,
+--     COV_REPLAY_INCOMPLETE; Python MEASURED, NO_DATA, NO_STATEMENTS, UNREADABLE; NOT_RUN.
 --   exec_details: JSON counts (crash / hang inputs found, replayed, reproduced, ...).
 --   raw_path: results/dynamic/<run_id>/<c|python>/<program_id>, relative to RESULTS_DIR.
 -- No longer written (NULL in new rows): dynamic_cwe, hang_cwe, hang_confirmed, msan_result,
@@ -250,7 +255,16 @@ CREATE TABLE IF NOT EXISTS dynamic_results (
     line_coverage_pct REAL,
     coverage_status TEXT,
     exec_details TEXT,
-    raw_path TEXT
+    raw_path TEXT,
+    branches_covered INTEGER,
+    branches_total INTEGER,
+    branch_coverage_pct REAL,
+    regions_covered INTEGER,
+    regions_total INTEGER,
+    region_coverage_pct REAL,
+    functions_covered INTEGER,
+    functions_total INTEGER,
+    function_coverage_pct REAL
 );
 
 -- One row per run of run_dynamic.py. complete = 1 when the run covered every language
@@ -315,7 +329,8 @@ CREATE TABLE IF NOT EXISTS pillar_matrix (
     cwe_family_agreement_status TEXT,
     cwe_family_agreement TEXT,
     cwe_family_agreement_status_incl_functions TEXT,
-    cwe_family_agreement_incl_functions TEXT
+    cwe_family_agreement_incl_functions TEXT,
+    branch_coverage_pct REAL
 );
 
 CREATE TABLE IF NOT EXISTS rater_decisions (

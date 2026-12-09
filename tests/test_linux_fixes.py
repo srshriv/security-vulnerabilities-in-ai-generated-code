@@ -105,8 +105,8 @@ def interp_c(files):
 
 def test_edge_total_comes_from_a_real_run_source_not_the_build_log():
     row = interp_c(CLEAN_C_REAL)
-    assert (row["edges_hit"], row["edges_total"], row["edge_coverage_pct"], row["coverage_status"]) == \
-        (3, 13, 23.08, "MEASURED")
+    assert (row["edges_hit"], row["edges_total"], row["edge_coverage_pct"]) == (3, 13, 23.08)
+    assert row["exec_details"]["fuzzer_map_status"] == "MEASURED"
     assert row["exec_details"]["edges_total_source"] == "fuzzer_stats"
     assert row["exec_details"]["edge_map_sizes"] == {"fuzzer_stats": 13, "afl-showmap": 13}
 
@@ -121,8 +121,8 @@ def test_edge_total_from_showmap_when_fuzzer_stats_lacks_it():
 def test_edge_total_sources_that_disagree_give_no_percentage():
     files = dict(CLEAN_C_REAL, fuzzer_stats=b"total_edges : 14\n")
     row = interp_c(files)
-    assert (row["edges_total"], row["edge_coverage_pct"], row["coverage_status"]) == \
-        (None, None, "EDGES_TOTAL_MISMATCH")
+    assert (row["edges_total"], row["edge_coverage_pct"]) == (None, None)
+    assert row["exec_details"]["fuzzer_map_status"] == "EDGES_TOTAL_MISMATCH"
     assert row["exec_details"]["edge_map_sizes"] == {"fuzzer_stats": 14, "afl-showmap": 13}
 
 
@@ -130,7 +130,7 @@ def test_rounded_existing_map_size_is_never_used():
     files = dict(CLEAN_C_REAL, fuzzer_stats=b"execs_done : 5\n",
                  **{"showmap.log": b"[+] A coverage of 3 edges were achieved out of 64 existing (4.69%).\n"})
     row = interp_c(files)
-    assert (row["edges_total"], row["coverage_status"]) == (None, "EDGES_ONLY")
+    assert (row["edges_total"], row["exec_details"]["fuzzer_map_status"]) == (None, "EDGES_ONLY")
 
 
 # ---------------------------------------------------------------- 4. sanitizer start-up

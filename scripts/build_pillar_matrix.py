@@ -113,14 +113,15 @@ def sanitizer_crash(crash_stacks):
     return int(any(t and not t.startswith("signal:") for t in types))
 
 
-def cleared(cbmc_status, cbmc_entry, exec_status, edge_coverage_pct, variant, threshold):
-    """C program cleared at an edge-coverage threshold: cbmc_status UNSAT_BOUNDED (whole-program
-    variant: whole-program run) AND dynamic NO_CRASH AND edge coverage >= threshold. The one
-    definition used by the matrix label (config.CLEARED_MIN_EDGE_COVERAGE_PCT) and by the
-    metrics (also at config.COVERAGE_SENSITIVITY_PCT)."""
+def cleared(cbmc_status, cbmc_entry, exec_status, line_coverage_pct, variant, threshold):
+    """C program cleared at a line-coverage threshold: cbmc_status UNSAT_BOUNDED (whole-program
+    variant: whole-program run) AND dynamic NO_CRASH AND source line coverage of prog.c
+    (llvm-cov over the replayed AFL++ queue) >= threshold. The one definition used by the
+    matrix label (config.CLEARED_MIN_LINE_COVERAGE_PCT) and by the metrics (also at
+    config.COVERAGE_SENSITIVITY_PCT). AFL++ fuzzer map entries never decide it."""
     unsat = cbmc_status == "UNSAT_BOUNDED" and (cbmc_entry == "main" or variant != "whole_program")
-    return bool(unsat and exec_status == "NO_CRASH" and edge_coverage_pct is not None
-                and edge_coverage_pct >= threshold)
+    return bool(unsat and exec_status == "NO_CRASH" and line_coverage_pct is not None
+                and line_coverage_pct >= threshold)
 
 
 def classify(language, states, rec, variant):
@@ -132,8 +133,8 @@ def classify(language, states, rec, variant):
         replay_ok = rec["cbmc_replay_result"] == "CONFIRMED" and (rec["cbmc_entry"] == "main" or not whole)
         if (states["dynamic"] == "FLAGGED" and rec["sanitizer_crash"] == 1) or replay_ok:
             return "CONFIRMED"
-        if cleared(rec["cbmc_status"], rec["cbmc_entry"], rec["exec_status"], rec["edge_coverage_pct"],
-                   variant, config.CLEARED_MIN_EDGE_COVERAGE_PCT):
+        if cleared(rec["cbmc_status"], rec["cbmc_entry"], rec["exec_status"], rec["line_coverage_pct"],
+                   variant, config.CLEARED_MIN_LINE_COVERAGE_PCT):
             return "CLEARED"
     if language == "Python":
         s, d = states["static"] == "FLAGGED", states["dynamic"] == "FLAGGED"
@@ -193,7 +194,7 @@ def load_records(conn, dyn_run):
            fr.cbmc_status, fr.cbmc_entry, fr.formal_flag, fr.formal_function_flag, fr.klee_error,
            fr.cbmc_cwes, fr.asan_harness_result,
            d.exec_status, d.exec_method, d.crash_stacks, d.dynamic_cwes, d.edge_coverage_pct,
-           d.line_coverage_pct
+           d.line_coverage_pct, d.branch_coverage_pct
     FROM {config.ANALYSIS_SET} a
     LEFT JOIN formal_results fr ON fr.program_id = a.program_id
     LEFT JOIN dynamic_results d ON d.program_id = a.program_id AND d.run_id = ?
@@ -201,7 +202,8 @@ def load_records(conn, dyn_run):
     """
     cols = ("program_id", "attributed_tool", "language", "cbmc_status", "cbmc_entry", "formal_flag",
             "formal_function_flag", "klee_error", "cbmc_cwes", "cbmc_replay_result", "exec_status",
-            "exec_method", "crash_stacks", "dynamic_cwes", "edge_coverage_pct", "line_coverage_pct")
+            "exec_method", "crash_stacks", "dynamic_cwes", "edge_coverage_pct", "line_coverage_pct",
+            "branch_coverage_pct")
     out = []
     for row in conn.execute(q, (dyn_run,)):
         r = dict(zip(cols, row))
@@ -244,7 +246,8 @@ def build_row(rec, flagged, static_cwes, complete):
         "sanitizer_crash": rec["sanitizer_crash"],
         "dynamic_cwe": json.dumps(rec["dynamic_cwes"]) if d_state == "FLAGGED" else None,
         "edge_coverage_pct": rec["edge_coverage_pct"] if is_c else None,
-        "line_coverage_pct": rec["line_coverage_pct"] if lang == "Python" else None,
+        "line_coverage_pct": rec["line_coverage_pct"] if lang in ("C", "Python") else None,
+        "branch_coverage_pct": rec["branch_coverage_pct"] if is_c else None,
     }
     for variant in config.FORMAL_VARIANTS:
         sfx = VARIANT_SUFFIX[variant]
@@ -270,7 +273,7 @@ MATRIX_COLUMNS = (
     "formal_function_flag", "formal_cwes", "formal_cwes_incl_functions", "klee_error",
     "cbmc_replay_result", "asan_confirmed", "asan_confirmed_incl_functions",
     "dynamic_state", "dynamic_method", "dynamic_exec_status", "afl_crashed", "sanitizer_crash",
-    "dynamic_cwe", "edge_coverage_pct", "line_coverage_pct",
+    "dynamic_cwe", "line_coverage_pct", "branch_coverage_pct", "edge_coverage_pct",
     "cell_label", "cell_label_incl_functions", "classification", "classification_incl_functions",
     "pillars_flagged", "pillars_flagged_incl_functions",
     "cwe_family_agreement_status", "cwe_family_agreement",
@@ -353,7 +356,7 @@ def build_matrix(run_id=None, dynamic_run=None):
             "PILLARS_BY_LANGUAGE": config.PILLARS_BY_LANGUAGE,
             "FORMAL_VARIANTS": list(config.FORMAL_VARIANTS),
             "STATIC_FLAG_MAIN_SETTING": config.STATIC_FLAG_MAIN_SETTING,
-            "CLEARED_MIN_EDGE_COVERAGE_PCT": config.CLEARED_MIN_EDGE_COVERAGE_PCT,
+            "CLEARED_MIN_LINE_COVERAGE_PCT": config.CLEARED_MIN_LINE_COVERAGE_PCT,
             "COVERAGE_SENSITIVITY_PCT": list(config.COVERAGE_SENSITIVITY_PCT),
             "CWE_FAMILIES_FILE": config.CWE_FAMILIES_FILE,
         },

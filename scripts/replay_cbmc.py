@@ -253,11 +253,14 @@ def main(argv=None):
                    "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit,
                    "sat_programs": len(progs), "tools": tools, "status_counts": counts,
                    "sandbox_errors": sandbox_errors, "sandbox": budget,
+                   "unexplained_signal": counts.get("UNEXPLAINED_SIGNAL", 0),
                    "config": {"REPLAY_CC": config.REPLAY_CC, "REPLAY_CFLAGS": config.REPLAY_CFLAGS,
                               "REPLAY_TIMEOUT_SECONDS": config.REPLAY_TIMEOUT_SECONDS,
                               "REPLAY_ENV": config.REPLAY_ENV,
                               "REPLAY_NONDET_FUNCTIONS": sorted(config.REPLAY_NONDET_FUNCTIONS)}}, f, indent=2)
     print("Replay: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "no SAT programs"))
+    print(f"Replay UNEXPLAINED_SIGNAL (bare signal on every re-run; never CONFIRMED): "
+          f"{counts.get('UNEXPLAINED_SIGNAL', 0)}")
     if sandbox_errors:
         print(f"The sandbox failed {sandbox_errors} time(s) after a retry; stored as HARNESS_ERROR.", file=sys.stderr)
     return 0 if budget["ok"] else 1

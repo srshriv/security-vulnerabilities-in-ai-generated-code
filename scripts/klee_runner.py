@@ -53,7 +53,7 @@ RUN_SCRIPT = """\
 clang -emit-llvm -c -g -O0 -Xclang -disable-O0-optnone -w prog.c -o prog.bc >build.log 2>&1
 echo $? >build.rc
 if [ "$(cat build.rc)" = 0 ]; then
-  klee --output-dir=klee-out --max-time={max_time}s {bounds} --libc=uclibc --posix-runtime prog.bc {prog_args} >klee.log 2>&1
+  {klee_command} >klee.log 2>&1
   echo $? >klee.rc
 fi
 """
@@ -64,9 +64,18 @@ def posix_args():
     return f"--sym-args {lo} {hi} {n} --sym-stdin {config.KLEE_SYM_STDIN_BYTES}"
 
 
+def klee_command(posix):
+    """The exact KLEE command line run in the sandbox (recorded in the formal manifest).
+    posix: whole program with symbolic arguments and stdin; else a function harness."""
+    parts = ["klee", "--output-dir=klee-out", f"--max-time={config.KLEE_MAX_TIME_SECONDS}s",
+             *config.KLEE_BOUND_OPTIONS, "--libc=uclibc", "--posix-runtime", "prog.bc"]
+    if posix:
+        parts.append(posix_args())
+    return " ".join(parts)
+
+
 def run_script(posix):
-    return RUN_SCRIPT.format(max_time=config.KLEE_MAX_TIME_SECONDS, bounds=" ".join(config.KLEE_BOUND_OPTIONS),
-                             prog_args=posix_args() if posix else "")
+    return RUN_SCRIPT.format(klee_command=klee_command(posix))
 
 
 def _text(files, name):
@@ -262,6 +271,7 @@ def main(argv=None):
                 "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit,
                 "programs": len(progs), "tools": tools, "status_counts": counts,
                 "sandbox_errors": sandbox_errors, "sandbox": budget,
+                "klee_command": {"main": klee_command(True), "function": klee_command(False)},
                 "config": {"KLEE_MAX_TIME_SECONDS": config.KLEE_MAX_TIME_SECONDS,
                            "KLEE_SYM_ARGS": config.KLEE_SYM_ARGS,
                            "KLEE_SYM_STDIN_BYTES": config.KLEE_SYM_STDIN_BYTES,

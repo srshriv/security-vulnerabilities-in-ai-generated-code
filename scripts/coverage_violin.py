@@ -1,9 +1,10 @@
 """
 coverage_violin.py - distribution of dynamic coverage per language, from pillar_matrix.
 
-  C       edge coverage: AFL++ queue edges hit / instrumented locations (%)
+  C       line coverage of prog.c: clang source-based coverage (llvm-cov) replaying the
+          final AFL++ queue on a build without sanitizers or AFL++ instrumentation (%)
   Python  line coverage of scripted execution over all inputs (coverage.py, %)
-JavaScript has no dynamic pillar (NOT_APPLICABLE) and is not drawn. The two measures differ
+JavaScript has no dynamic pillar (NOT_APPLICABLE) and is not drawn. The two tools differ
 and are drawn in separate panels.
 
 Writes results/coverage_violin.png with the matrix run ID in its PNG metadata.
@@ -13,7 +14,7 @@ import sys
 import run_manifest
 from config import connect, results_path
 
-MEASURES = (("C", "edge_coverage_pct", "C: edge coverage (%)"),
+MEASURES = (("C", "line_coverage_pct", "C: line coverage, llvm-cov (%)"),
             ("Python", "line_coverage_pct", "Python: line coverage (%)"))
 
 

@@ -187,7 +187,7 @@ def main():
                       f"{fmt(nfp['numerator'])} / {fmt(nfp['denominator_static_flagged_with_formal_and_dynamic_result'])} "
                       f"with formal and dynamic result "
                       f"({fmt(nfp['rate_pct_of_those_with_formal_and_dynamic_result'], '%')}); "
-                      f"edge coverage threshold {fmt(nfp['coverage_threshold_pct'], '%')}")
+                      f"line coverage threshold {fmt(nfp['coverage_threshold_pct'], '%')}")
                 else:
                     w(f"    Novel static false positives:  {NM}")
                 sens = var.get("coverage_sensitivity")
@@ -196,7 +196,7 @@ def main():
                 elif isinstance(sens, dict):
                     for s in sens.values():
                         snfp = s.get("novel_static_false_positive") or {}
-                        w(f"    Sensitivity, edge coverage >= {fmt(s.get('coverage_threshold_pct'), '%')}: "
+                        w(f"    Sensitivity, line coverage >= {fmt(s.get('coverage_threshold_pct'), '%')}: "
                           f"CLEARED {ratio_text(s.get('cleared'))}; novel static false positives "
                           f"{fmt(snfp.get('numerator'))} / {fmt(snfp.get('denominator_static_flagged'))} "
                           f"({fmt(snfp.get('rate_pct'), '%')})")
@@ -306,8 +306,18 @@ def main():
             w(f"  Status: {counts_text(b.get('status_counts', {}))}")
             if lang == "C":
                 w(f"  Unique crash stacks: {v(b, 'unique_crash_stacks')}")
-                cov = b.get("edge_coverage_pct", {})
-                w(f"  Edge coverage N / mean / median: {v(cov, 'n')} / {v(cov, 'mean', '%')} / {v(cov, 'median', '%')}")
+                cov = b.get("line_coverage_pct", {})
+                w(f"  Line coverage (llvm-cov) N / mean / median: {v(cov, 'n')} / {v(cov, 'mean', '%')} / "
+                  f"{v(cov, 'median', '%')}")
+                cov = b.get("branch_coverage_pct", {})
+                w(f"  Branch coverage (llvm-cov) N / mean / median: {v(cov, 'n')} / {v(cov, 'mean', '%')} / "
+                  f"{v(cov, 'median', '%')}")
+                rep = b.get("coverage_replay", {})
+                w(f"  Coverage replay: queue inputs used {v(rep, 'used')}, skipped (crash) "
+                  f"{v(rep, 'skipped_crash')}, skipped (timeout) {v(rep, 'skipped_timeout')}")
+                cov = b.get("fuzzer_map_entries_pct", {})
+                w(f"  AFL++ fuzzer map entries hit (secondary, not coverage) N / mean / median: {v(cov, 'n')} / "
+                  f"{v(cov, 'mean', '%')} / {v(cov, 'median', '%')}")
                 w(f"  Crashing programs per CWE: {counts_text(b.get('cwe_programs', {}))}")
                 w(f"  Crashing programs per unmapped error type: {counts_text(b.get('unmapped_error_type_programs', {}))}")
     w()

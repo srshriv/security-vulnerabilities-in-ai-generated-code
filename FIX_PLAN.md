@@ -292,14 +292,32 @@ lower on every fixture (clean.c: 4 plain / 7 sanitizer), so `total_edges` includ
 entries that are not edges of prog.c. Fuzzing the sanitizer build 60 s and replaying the
 queue on both builds: clean.c 3 of 13 (23 %) vs 3 of 10 (30 %); stack_overflow.c 4 of 17
 (24 %) vs 4 of 10 (40 %). A sanitizer-free coverage build raises the percentages but leaves
-both far below the 80 % CLEARED threshold. **Decision needed** (see the Phase 9 report).
+both far below the 80 % CLEARED threshold. Decided: see "Phase 9: decisions" below.
 
 Other findings: prog_000202 (use_after_free.c) gets `SHOWMAP_ERROR` in a real run
-(afl-showmap fails on a queue holding crashing inputs). Present before Phase 9, not changed.
-UBSan error types seen in the fixtures without a mapping: `null-pointer-use`
-(`asan_to_cwe.json` has `UBSan:null-pointer-dereference`, a string UBSan never prints) and
+(afl-showmap fails on a queue holding crashing inputs). UBSan error types seen in the
+fixtures without a mapping: `null-pointer-use` (`asan_to_cwe.json` had
+`UBSan:null-pointer-dereference`, a string UBSan never prints) and
 `insufficient-object-size`; `UBSan:shift-exponent` is also not a string UBSan prints
-(`invalid-shift-exponent`). Not changed: author mapping.
+(`invalid-shift-exponent`). Both resolved by the decisions below.
+
+### Phase 9: decisions
+
+| Decision | Implementation | Run on real tools here? |
+|---|---|---|
+| Coverage: clang source-based coverage on a third build (no sanitizers, no AFL++), replaying the final queue in the sandbox; llvm-profdata / llvm-cov in the dynamic image | `run_dynamic.py` driver step 6, `source_coverage()`; `config.DYNAMIC_COV_*`; Dockerfile links llvm-profdata / llvm-cov of clang's LLVM and checks them at build time | **Yes** (dynamic image rebuilt, arm64): clean.c 9/9 lines (100 %); unreachable_function.c 6/26 (23.08 %), 1 of 2 functions |
+| Store line, branch, region, function coverage of prog.c only | `dynamic_results` `lines_*`, `branches_*`, `regions_*`, `functions_*` + `*_coverage_pct` (migrate adds them); only the `prog.c` entry of the llvm-cov export is read | **Yes**: stored by a real run on a copy of the fixture DB |
+| A crashing or timed-out input is skipped and counted; replaces SHOWMAP_ERROR | Driver drops its profile; `exec_details.coverage_replay` counts; `coverage_status` comes from llvm-cov only (`MEASURED`, `NO_QUEUE`, `COV_BUILD_FAILED`, `NO_PROFILE`, `COV_TOOL_ERROR`, `COV_REPLAY_INCOMPLETE`); the AFL++ status moved to `exec_details.fuzzer_map_status` | **Yes**: use_after_free.c (was SHOWMAP_ERROR) now 7/8 lines, 3 crashing queue inputs skipped |
+| CLEARED on line coverage: 80 % main, 50 % sensitivity; branch beside it; AFL++ edges secondary, "fuzzer map entries" | `config.CLEARED_MIN_LINE_COVERAGE_PCT` (replaces `CLEARED_MIN_EDGE_COVERAGE_PCT`); `build_pillar_matrix.cleared`; `pillar_matrix.branch_coverage_pct`; headline metrics, dynamic summary (JSON + CSV), FINAL_RESULT.TXT, coverage violin | Unit-tested; summary checked on the real run. Matrix fixtures now give edge values that would decide the opposite way, so the tests show edges never decide CLEARED |
+| Fuzz time 60 s; thresholds not tuned | Unchanged (`DYNAMIC_AFL_SECONDS` 60; 80 / 50); a test pins them | n/a |
+| UNEXPLAINED_SIGNAL not executed; count printed and stored | Already NOT_RUN; count now always printed and stored (`unexplained_signal_not_executed` in the dynamic manifest, `unexplained_signal` in the replay manifest) | Dynamic: **yes** (printed and stored, 0 in the fixture run). Replay: not run (formal image) |
+| KLEE flags stay; exact command line in the formal manifest | `klee_runner.klee_command()` builds the line the script runs; manifest `klee_command` {main, function} | **Not run** (no KLEE image) |
+| Mapping strings (author mapping) | `asan_to_cwe.json`: `UBSan:null-pointer-use` → CWE-476, `UBSan:invalid-shift-exponent` → CWE-1335, `UBSan:insufficient-object-size` → CWE-119; `_author_mapping`, `_not_yet_observed` = [`UBSan:invalid-shift-exponent`]. `cwe_families.json` regenerated with `make_cwe_families.py` from the MITRE view 1000 CSV with the recorded SHA-256 (209e189b...; regenerating before the change reproduced the file byte for byte): CWE-1335 is its own family | **Yes**: a real run of all C fixtures in the dynamic sandbox produces every other UBSan key (null-pointer-use: null_deref.c; insufficient-object-size: ptr_out_of_bounds.c; out-of-bounds-index: oob_write.c; integer-divide-by-zero: div_by_zero.c; signed-integer-overflow: signed_overflow.c) |
+
+Tests: `tests/test_phase9_decisions.py`, fixture `tests/fixtures/dynamic/unreachable_function.c`.
+Changed expectations (decision changed what they check): `test_dynamic.py` coverage and
+driver tests, `test_linux_fixes.py` edge-total tests (`fuzzer_map_status`), `test_matrix.py`
+CLEARED fixtures and the threshold constant.
 
 ---
 

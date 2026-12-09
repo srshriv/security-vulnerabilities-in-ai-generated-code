@@ -48,23 +48,26 @@ PROGRAMS = {
     "c_confirmed_dyn": ("C", FLAW,
                         dict(cbmc_status="SAT", cbmc_entry="main", formal_flag=1, formal_function_flag=0,
                              cbmc_cwes='["CWE-119"]', asan_harness_result="NOT_CONFIRMED"),
-                        dict(exec_status="CRASH", edge_coverage_pct=40.0, dynamic_cwes='["CWE-121"]',
+                        dict(exec_status="CRASH", line_coverage_pct=40.0, dynamic_cwes='["CWE-121"]',
                              crash_stacks='[{"stack_hash": "h1", "error_types": ["stack-buffer-overflow"], '
                                           '"cwes": ["CWE-121"]}]')),
     "c_signal_only": ("C", "clean",
                       dict(cbmc_status="UNSAT_BOUNDED", cbmc_entry="main", formal_flag=0, formal_function_flag=0),
-                      dict(exec_status="CRASH", edge_coverage_pct=90.0, dynamic_cwes="[]",
+                      dict(exec_status="CRASH", line_coverage_pct=90.0, dynamic_cwes="[]",
                            crash_stacks='[{"stack_hash": "h2", "error_types": ["signal:11"], "cwes": ["UNMAPPED"]}]')),
     "c_replay_confirmed": ("C", "clean",
                            dict(cbmc_status="SAT", cbmc_entry="main", formal_flag=1, formal_function_flag=0,
                                 cbmc_cwes='["CWE-476"]', asan_harness_result="CONFIRMED"),
-                           dict(exec_status="NO_CRASH", edge_coverage_pct=50.0)),
+                           dict(exec_status="NO_CRASH", line_coverage_pct=50.0)),
     "c_cleared": ("C", FLAW,
                   dict(cbmc_status="UNSAT_BOUNDED", cbmc_entry="main", formal_flag=0, formal_function_flag=0),
-                  dict(exec_status="NO_CRASH", edge_coverage_pct=90.0)),
+                  # CLEARED by line coverage although the fuzzer map entries are low
+                  dict(exec_status="NO_CRASH", line_coverage_pct=90.0, branch_coverage_pct=70.0,
+                       edge_coverage_pct=20.0)),
     "c_low_coverage": ("C", FLAW,
                        dict(cbmc_status="UNSAT_BOUNDED", cbmc_entry="main", formal_flag=0, formal_function_flag=0),
-                       dict(exec_status="NO_CRASH", edge_coverage_pct=50.0)),
+                       # not CLEARED: line coverage decides, not the high fuzzer map entries
+                       dict(exec_status="NO_CRASH", line_coverage_pct=50.0, edge_coverage_pct=95.0)),
     "c_no_main": ("C", "clean",
                   dict(cbmc_status="SAT", cbmc_entry="functions", formal_flag=0, formal_function_flag=1,
                        cbmc_cwes='["CWE-476"]'),
@@ -75,7 +78,7 @@ PROGRAMS = {
     "c_disagree": ("C", ("Flawfinder", "system", "CWE-78", "4", None),
                    dict(cbmc_status="SAT", cbmc_entry="main", formal_flag=1, formal_function_flag=0,
                         cbmc_cwes='["CWE-369"]'),
-                   dict(exec_status="TIMEOUT", edge_coverage_pct=95.0)),
+                   dict(exec_status="TIMEOUT", line_coverage_pct=95.0)),
     # Python -----------------------------------------------------------------------------
     "py_crash": ("Python", "clean", None, dict(exec_status="CRASH", line_coverage_pct=60.0)),
     "py_both": ("Python", ("Bandit", "B307", "CWE-95", "MEDIUM", "HIGH"), None,
@@ -482,7 +485,8 @@ def test_env_error_not_executed_in_shared_rate_and_dynamic_summary():
 
 
 def test_coverage_thresholds_fixed():
-    assert config.CLEARED_MIN_EDGE_COVERAGE_PCT == 80.0
+    assert config.CLEARED_MIN_LINE_COVERAGE_PCT == 80.0
+    assert not hasattr(config, "CLEARED_MIN_EDGE_COVERAGE_PCT")
     assert config.COVERAGE_SENSITIVITY_PCT == (50.0,)
 
 
@@ -508,7 +512,7 @@ def test_coverage_sensitivity(env):
     assert py["variants"][WP]["coverage_sensitivity"] == "NOT_APPLICABLE"
     generate_final_result_doc.main()
     text = open(results / "FINAL_RESULT.TXT").read()
-    assert "Sensitivity, edge coverage >= 50.00%: CLEARED 2 / 11 (18.18%)" in text
+    assert "Sensitivity, line coverage >= 50.00%: CLEARED 2 / 11 (18.18%)" in text
 
 
 def test_hard_coded_credentials_family_override():

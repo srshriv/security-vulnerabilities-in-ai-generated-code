@@ -13,15 +13,18 @@ Per language:
                            execution (exec_status CRASH; robustness, not a vulnerability);
                            both over programs executed (metrics.crash_rate, the same
                            function as dynamic_summary.py)
-  coverage                 C: mean edge coverage; Python: mean line coverage
+  coverage                 C: mean source line coverage (llvm-cov), with mean branch
+                           coverage beside it and the mean AFL++ edge coverage as a
+                           secondary value labelled fuzzer map entries; Python: mean line
+                           coverage
   per formal variant:
     cells                  cell_label counts (INCOMPLETE = a pillar of the language NOT_RUN)
     classification         classification counts
     confirmed (C only)     CONFIRMED programs over C programs
     novel_static_false_positive (C only, FIX_PLAN 6.6 / 6.7): static FLAGGED AND
                            cbmc_status UNSAT_BOUNDED (whole-program variant: whole-program
-                           run) AND dynamic NO_CRASH AND edge coverage >=
-                           config.CLEARED_MIN_EDGE_COVERAGE_PCT (main setting); over
+                           run) AND dynamic NO_CRASH AND line coverage >=
+                           config.CLEARED_MIN_LINE_COVERAGE_PCT (main setting); over
                            statically flagged C programs (and over those with a formal and
                            a dynamic result)
     coverage_sensitivity (C only): CLEARED and the novel static false positive recomputed
@@ -75,7 +78,7 @@ def ratio(num, den):
 
 
 def is_cleared(r, variant, threshold):
-    return cleared(r["cbmc_status"], r["cbmc_entry"], r["dynamic_exec_status"], r["edge_coverage_pct"],
+    return cleared(r["cbmc_status"], r["cbmc_entry"], r["dynamic_exec_status"], r["line_coverage_pct"],
                    variant, threshold)
 
 
@@ -86,11 +89,11 @@ def cleared_ratio(rows, variant, threshold):
 
 def novel_static_fp(rows, variant, threshold=None):
     """Strict novel static false positives of C rows (FIX_PLAN 6.6): statically flagged and
-    cleared at `threshold` (default config.CLEARED_MIN_EDGE_COVERAGE_PCT). None for no rows."""
+    cleared at `threshold` (default config.CLEARED_MIN_LINE_COVERAGE_PCT). None for no rows."""
     if not rows:
         return None
     if threshold is None:
-        threshold = config.CLEARED_MIN_EDGE_COVERAGE_PCT
+        threshold = config.CLEARED_MIN_LINE_COVERAGE_PCT
     sfx = VARIANT_SUFFIX[variant]
     flagged = [r for r in rows if r["static_state"] == "FLAGGED"]
     hits = [r for r in flagged if is_cleared(r, variant, threshold)]
@@ -131,8 +134,13 @@ def language_block(rows, language):
         out["dynamic"] = {"method": config.DYNAMIC_METHOD_BY_LANGUAGE.get(language),
                           key: cr, "exec_status": _count(r["dynamic_exec_status"] for r in rows)}
         if language == "C":
-            vals = [r["edge_coverage_pct"] for r in rows if r["edge_coverage_pct"] is not None]
-            out["coverage"] = {"kind": "edge", "n": len(vals), "mean_pct": metrics.mean(vals)}
+            def mean_of(col):
+                vals = [r[col] for r in rows if r[col] is not None]
+                return {"n": len(vals), "mean_pct": metrics.mean(vals)}
+            line = mean_of("line_coverage_pct")
+            out["coverage"] = {"kind": "line", "n": line["n"], "mean_pct": line["mean_pct"],
+                               "branch": mean_of("branch_coverage_pct"),
+                               "fuzzer_map_entries": mean_of("edge_coverage_pct")}
         elif language == "Python":
             vals = [r["line_coverage_pct"] for r in rows if r["line_coverage_pct"] is not None]
             out["coverage"] = {"kind": "line", "n": len(vals), "mean_pct": metrics.mean(vals)}

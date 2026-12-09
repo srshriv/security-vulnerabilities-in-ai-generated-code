@@ -18,8 +18,10 @@ Per language (never pooled across languages):
     exception type and by the config rule that matched (mro, name, package, display).
   * C: de-duplicated crash stacks; CWE distribution = number of crashing programs with
     at least one stack of that CWE (mapped CWEs only; unmapped sanitizer error types
-    are listed apart); edge coverage (edges hit / instrumented locations) and absolute
-    edges hit. Python: exception types of CRASH programs; line coverage.
+    are listed apart); source coverage of prog.c (llvm-cov: line, branch, region,
+    function) with the replay counts (queue inputs used / skipped because they crashed
+    or timed out); AFL++ edge coverage as a secondary measure labelled fuzzer map
+    entries. Python: exception types of CRASH programs; line coverage.
   * analysis_set programs of the language that have no row in this run.
 Each breakdown is also given per attributed_tool.
 
@@ -99,9 +101,17 @@ def block(rows, language):
             build_failed=status.get("BUILD_FAILED", 0), no_entry_point=status.get("NO_ENTRY_POINT", 0),
             fuzz_error=status.get("FUZZ_ERROR", 0), unique_crash_stacks=len(stacks),
             cwe_programs=dict(sorted(cwe_programs.items())), unmapped_error_type_programs=dict(sorted(unmapped.items())),
-            edge_coverage_pct=stats(r["edge_coverage_pct"] for r in rows),
-            edges_hit=stats(r["edges_hit"] for r in rows),
+            line_coverage_pct=stats(r["line_coverage_pct"] for r in rows),
+            branch_coverage_pct=stats(r["branch_coverage_pct"] for r in rows),
+            region_coverage_pct=stats(r["region_coverage_pct"] for r in rows),
+            function_coverage_pct=stats(r["function_coverage_pct"] for r in rows),
             coverage_status_counts=_counts(r["coverage_status"] for r in rows),
+            coverage_replay=_replay_totals(rows),
+            # secondary: AFL++ fuzzer map entries, not the coverage measure
+            fuzzer_map_entries_pct=stats(r["edge_coverage_pct"] for r in rows),
+            fuzzer_map_entries_hit=stats(r["edges_hit"] for r in rows),
+            fuzzer_map_status_counts=_counts((fc.loads(r["exec_details"]) or {}).get("fuzzer_map_status")
+                                             for r in rows),
             time_to_first_crash_seconds=stats(r["time_to_first_crash_seconds"] for r in rows))
     elif language == "Python":
         env_err = status.get("ENV_ERROR", 0)
@@ -125,6 +135,18 @@ def block(rows, language):
             env_error_rule_programs=dict(sorted(env_rules.items())),
             line_coverage_pct=stats(r["line_coverage_pct"] for r in rows),
             coverage_status_counts=_counts(r["coverage_status"] for r in rows))
+    return out
+
+
+def _replay_totals(rows):
+    """Sum of exec_details.coverage_replay counts (C source-coverage replay): inputs
+    replayed, used, and skipped because they crashed or timed out."""
+    out = {}
+    for r in rows:
+        rep = (fc.loads(r["exec_details"]) or {}).get("coverage_replay") or {}
+        for k, v in rep.items():
+            if isinstance(v, int) and not isinstance(v, bool):
+                out[k] = out.get(k, 0) + v
     return out
 
 
@@ -183,15 +205,21 @@ def write_outputs(summary):
         w = csv.writer(f)
         w.writerow(["run_id", "language", "attributed_tool", "programs", "executed", "crashed", "crash_rate_pct",
                     "timed_out", "timeout_rate_pct", "not_runnable", "status_counts",
-                    "coverage_kind", "coverage_n", "coverage_mean_pct", "coverage_median_pct"])
+                    "coverage_kind", "coverage_n", "coverage_mean_pct", "coverage_median_pct",
+                    "branch_coverage_n", "branch_coverage_mean_pct",
+                    "fuzzer_map_entries_n", "fuzzer_map_entries_mean_pct"])
         for lang, b in summary["languages"].items():
-            kind = {"C": "edge", "Python": "line"}.get(lang)
+            kind = {"C": "line (llvm-cov)", "Python": "line (coverage.py)"}.get(lang)
             for tool, tb in [("ALL", b)] + list(b["by_attributed_tool"].items()):
-                cov = tb.get("edge_coverage_pct") or tb.get("line_coverage_pct") or {}
+                cov = tb.get("line_coverage_pct") or {}
+                br = tb.get("branch_coverage_pct") or {}
+                fm = tb.get("fuzzer_map_entries_pct") or {}
                 w.writerow([summary["run_id"], lang, tool, tb["programs"], tb["executed"], tb["crashed"],
                             _na(tb["crash_rate_pct"]), tb["timed_out"], _na(tb["timeout_rate_pct"]),
                             tb["not_runnable"], json.dumps(tb["status_counts"]), kind or "NOT MEASURED",
-                            cov.get("n", 0), _na(cov.get("mean")), _na(cov.get("median"))])
+                            cov.get("n", 0), _na(cov.get("mean")), _na(cov.get("median")),
+                            br.get("n", 0) if lang == "C" else "", _na(br.get("mean")) if lang == "C" else "",
+                            fm.get("n", 0) if lang == "C" else "", _na(fm.get("mean")) if lang == "C" else ""])
     paths["dynamic_summary.csv"] = p
 
     p = os.path.join(run_dir, "dynamic_cwe_breakdown.csv")

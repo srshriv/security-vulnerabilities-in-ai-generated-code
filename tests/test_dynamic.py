@@ -351,7 +351,18 @@ def c_files(**over):
              "showmap.log": b"[*] Reading from directory 'afl/default/queue'...\n"
                             b"[+] Captured 4 tuples (map size 40, highest value 4, total values 8) in "
                             b"'res/cov.map'.\n",
-             "replay/seed_s000.rc": b"0\n", "replay/seed_s000.ms": b"4\n", "replay/seed_s000.err": b""}
+             "replay/seed_s000.rc": b"0\n", "replay/seed_s000.ms": b"4\n", "replay/seed_s000.err": b"",
+             # source-based coverage build replaying the queue; llvm_cov.json has the shape of
+             # a real `llvm-cov export -summary-only` (clang 16, dynamic image, Phase 9)
+             "cov_build.rc": b"0\n", "cov_replay.tsv": b"1 0\n2 0\n3 139\n4 124\n5 1\n",
+             "profdata.rc": b"0\n", "llvm_cov.rc": b"0\n",
+             "llvm_cov.json": json.dumps({"data": [{"files": [{"filename": "/work/prog.c", "summary": {
+                 "branches": {"count": 4, "covered": 3, "notcovered": 1, "percent": 75},
+                 "functions": {"count": 2, "covered": 1, "percent": 50},
+                 "instantiations": {"count": 2, "covered": 1, "percent": 50},
+                 "lines": {"count": 20, "covered": 17, "percent": 85},
+                 "regions": {"count": 8, "covered": 6, "notcovered": 2, "percent": 75}}}],
+                 "totals": {}}], "type": "llvm.coverage.json.export", "version": "2.0.1"}).encode()}
     for k, v in over.items():
         k = k.replace("__", "/").replace("_DOT_", ".")
         if v is None:
@@ -368,15 +379,23 @@ def interp(files):
 def test_c_no_crash_with_edge_coverage():
     row = interp(c_files())
     assert row["exec_status"] == "NO_CRASH" and row["afl_crashed"] == 0 and row["afl_hang"] == 0
+    # secondary: fuzzer map entries
     assert (row["edges_hit"], row["edges_total"], row["edge_coverage_pct"]) == (4, 40, 10.0)
-    assert row["coverage_status"] == "MEASURED" and row["afl_execs"] == 12345
+    assert row["exec_details"]["fuzzer_map_status"] == "MEASURED" and row["afl_execs"] == 12345
+    # primary: source-based coverage of prog.c
+    assert row["coverage_status"] == "MEASURED"
+    assert (row["lines_covered"], row["lines_total"], row["line_coverage_pct"]) == (17, 20, 85.0)
+    assert (row["branches_covered"], row["branches_total"], row["branch_coverage_pct"]) == (3, 4, 75.0)
+    assert (row["regions_covered"], row["regions_total"], row["region_coverage_pct"]) == (6, 8, 75.0)
+    assert (row["functions_covered"], row["functions_total"], row["function_coverage_pct"]) == (1, 2, 50.0)
     assert row["crash_stacks"] == [] and row["confirmed_crash_count"] == 0
 
 
 def test_c_coverage_without_edge_map_size_is_absolute_only():
     row = interp(c_files(fuzzer_stats="execs_done : 12345\n", showmap_DOT_log="no size printed"))
-    assert (row["edges_hit"], row["edges_total"], row["edge_coverage_pct"], row["coverage_status"]) == \
-        (4, None, None, "EDGES_ONLY")
+    assert (row["edges_hit"], row["edges_total"], row["edge_coverage_pct"]) == (4, None, None)
+    assert row["exec_details"]["fuzzer_map_status"] == "EDGES_ONLY"
+    assert row["coverage_status"] == "MEASURED"   # the fuzzer map does not decide coverage
 
 
 def test_c_build_failure_runs_nothing():
@@ -439,7 +458,14 @@ def test_c_driver_has_no_unsanitized_fallback_and_uses_afl_fuzz():
     script = run_dynamic.c_driver(60)
     assert "afl-fuzz -i seeds -o afl -V 60" in script
     assert script.count("afl-clang-fast") == 2 and script.count("-fsanitize=address,undefined") == 2
-    assert "gcc" not in script and "clang " not in script.replace("afl-clang-fast", "")
+    # The one plain clang build is the coverage build (Phase 9 decision): it writes prog_cov,
+    # which only the coverage replay runs; crashes come from the sanitizer build only.
+    cov = [ln for ln in script.splitlines() if "-fprofile-instr-generate" in ln]
+    assert len(cov) == 1 and "-o prog_cov" in cov[0] and "-fsanitize" not in cov[0]
+    rest = script.replace(cov[0], "")
+    assert "gcc" not in rest and "clang " not in rest.replace("afl-clang-fast", "")
+    assert [ln for ln in script.splitlines() if "prog_cov" in ln and "LLVM_PROFILE_FILE" not in ln
+            and "llvm-cov" not in ln] == [cov[0]]
 
 
 # ---------------------------------------------------------------- end to end, fake sandbox
