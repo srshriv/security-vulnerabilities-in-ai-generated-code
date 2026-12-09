@@ -8,6 +8,9 @@ run(); nothing here falls back to running on the host. The container has
   * a read-only root file system (--read-only)
   * a tmpfs work directory /work (inputs are unpacked to /work/in); TMPDIR=/work/tmp.
     /tmp stays read-only (the KLEE base image keeps its LLVM build there).
+  * a second small tmpfs /sb for the wrapper's status files (exit status, elapsed time,
+    free space of /work), so they survive a full /work. A command that leaves /work
+    (nearly) full gives Result.error_kind WORK_DIR_FULL (Phase 9, Linux fix 6b).
   * a non-root user (config.SANDBOX_USER), no capabilities, no-new-privileges
   * CPU, memory (no swap) and pids limits (config.SANDBOX_LIMITS)
   * a wall-clock timeout: the command runs under coreutils `timeout`; the
@@ -59,18 +62,22 @@ DRIVER_NAME = "sb_driver.sh"
 # unpacking inputs and packing outputs. Past it the container is killed.
 CONTAINER_MARGIN_SECONDS = 60
 
+STATUS_DIR = "/sb"
+
 _SCRIPT = r"""
 set -u
 mkdir /work/in /work/tmp || exit 90
 tar -xf - -C /work/in || exit 91
 cd /work/in
 s=$(date +%s)
-timeout --kill-after=5 "$SB_TIMEOUT" "$@" <"$SB_STDIN" >/work/.sb_stdout 2>/work/.sb_stderr
-echo $? >/work/.sb_rc
-echo $(( $(date +%s) - s )) >/work/.sb_elapsed
+timeout -k 5 "$SB_TIMEOUT" "$@" <"$SB_STDIN" >/work/.sb_stdout 2>/work/.sb_stderr
+echo $? >/sb/.sb_rc
+echo $(( $(date +%s) - s )) >/sb/.sb_elapsed
+df -Pk /work | awk 'NR == 2 {print $4 " " $2}' >/sb/.sb_work_kb
 set --
-for p in $SB_OUTPUTS; do [ -e "/work/in/$p" ] && set -- "$@" "in/$p"; done
-exec tar -cf - -C /work .sb_stdout .sb_stderr .sb_rc .sb_elapsed "$@"
+for p in $SB_OUTPUTS; do [ -e "/work/in/$p" ] && set -- "$@" "work/in/$p"; done
+cd /
+exec tar -cf - sb work/.sb_stdout work/.sb_stderr "$@"
 """
 
 
@@ -83,6 +90,8 @@ class Result:
     elapsed: float                  # seconds, host clock, whole container
     files: dict = field(default_factory=dict)   # output path (relative to /work/in) -> bytes
     error: str | None = None        # sandbox failure (not a failure of the command)
+    error_kind: str | None = None   # WORK_DIR_FULL, SANDBOX (other failures) or None
+    attempts: int = 1               # sandbox calls made (a failed call is retried once)
 
 
 def check(image):
@@ -159,6 +168,7 @@ def docker_command(image, name, timeout, outputs=(), stdin_name=None, env=None, 
            "--network", "none",
            "--read-only",
            "--tmpfs", f"/work:rw,exec,nosuid,nodev,size={lim['work_tmpfs']},mode=1777",
+           "--tmpfs", f"{STATUS_DIR}:rw,noexec,nosuid,nodev,size={lim['status_tmpfs']},mode=1777",
            "--user", config.SANDBOX_USER,
            "--cap-drop", "ALL",
            "--security-opt", "no-new-privileges",
@@ -182,8 +192,16 @@ def run(image, argv, files, timeout, outputs=(), stdin_name=None, env=None, exec
 
     outputs: relative paths (files or directories) to copy back after the command.
     Returns a Result. Never raises for a failing command; Result.error is set when
-    the sandbox itself failed (Docker error, unreadable output).
+    the sandbox itself failed (Docker error, unreadable output, full work directory),
+    with Result.error_kind WORK_DIR_FULL or SANDBOX.
     """
+    res = _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables)
+    if res.error and not res.error_kind:
+        res.error_kind = "SANDBOX"
+    return res
+
+
+def _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables):
     name = f"sandbox-{uuid.uuid4().hex[:16]}"
     cmd = docker_command(image, name, timeout, outputs, stdin_name, env, argv)
     data = _input_tar(files, executables)
@@ -215,21 +233,44 @@ def run(image, argv, files, timeout, outputs=(), stdin_name=None, env=None, exec
                 if norm.startswith("/") or norm.startswith(".."):
                     continue
                 content = tar.extractfile(m).read()
-                if norm.startswith(".sb_"):
-                    meta[norm] = content
-                elif norm.startswith("in/"):
-                    files_out[norm[3:]] = content
+                if norm.startswith(("sb/.sb_", "work/.sb_")):
+                    meta[norm.split("/", 1)[1]] = content
+                elif norm.startswith("work/in/"):
+                    files_out[norm[len("work/in/"):]] = content
     except tarfile.TarError as e:
         return Result(None, "", docker_err, False, elapsed, error=f"unreadable sandbox output: {e}")
+    work = work_space(meta.get(".sb_work_kb"))
+    full = work is not None and work[0] < config.SANDBOX_WORK_FULL_KB
     try:
         rc = int(meta[".sb_rc"].decode().strip())
         tool_elapsed = int(meta[".sb_elapsed"].decode().strip())
     except (KeyError, ValueError):
+        if full:
+            return Result(None, "", docker_err, False, elapsed, files_out, error=work_full_message(work),
+                          error_kind="WORK_DIR_FULL")
         return Result(None, "", docker_err, False, elapsed, error="sandbox output lacks exit status")
     timed_out = rc == 124 or (rc == 137 and tool_elapsed >= int(timeout))
-    return Result(rc, meta.get(".sb_stdout", b"").decode("utf-8", "replace"),
-                  meta.get(".sb_stderr", b"").decode("utf-8", "replace"),
-                  timed_out, elapsed, files_out)
+    res = Result(rc, meta.get(".sb_stdout", b"").decode("utf-8", "replace"),
+                 meta.get(".sb_stderr", b"").decode("utf-8", "replace"),
+                 timed_out, elapsed, files_out)
+    if full:
+        res.error, res.error_kind = work_full_message(work), "WORK_DIR_FULL"
+    return res
+
+
+def work_space(raw):
+    """(free KiB, size KiB) of /work after the command, from the wrapper's df line, or None."""
+    try:
+        free, size = (int(x) for x in raw.decode().split())
+        return free, size
+    except (AttributeError, ValueError):
+        return None
+
+
+def work_full_message(work):
+    free, size = work
+    return (f"WORK_DIR_FULL: the sandbox work directory /work was full after the command ({free} KiB of "
+            f"{size} KiB free, config.SANDBOX_LIMITS['work_tmpfs']); output files may be incomplete")
 
 
 def run_script(image, script, files, timeout, outputs=(), env=None, executables=()):

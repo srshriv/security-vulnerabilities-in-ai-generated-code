@@ -326,3 +326,88 @@ def test_real_rerun_report_replaces_bare_signal(tmp_path):
 def test_real_replay_bare_signal_is_unexplained(tmp_path):
     status, reason, _, _ = replay_cbmc.replay(fixture_text("dynamic", "signal_no_report.c"), str(tmp_path))
     assert status == "UNEXPLAINED_SIGNAL", reason
+
+
+# ---------------------------------------------------------------- 6. KLEE and a full /work
+
+import io  # noqa: E402
+import tarfile  # noqa: E402
+
+import klee_runner  # noqa: E402
+
+
+def wrapper_tar(members):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def fake_popen(out, returncode=0):
+    class P:
+        def __init__(self, *a, **kw):
+            self.returncode = returncode
+
+        def communicate(self, data=None, timeout=None):
+            return out, b""
+    return P
+
+
+def run_with_output(monkeypatch, members):
+    monkeypatch.setattr(sandbox.subprocess, "Popen", fake_popen(wrapper_tar(members)))
+    return sandbox.run("img", ["true"], {"a": "x"}, timeout=10, outputs=("a",))
+
+
+def test_status_files_live_outside_the_work_directory():
+    cmd = sandbox.docker_command("img", "n", 10)
+    assert f"{sandbox.STATUS_DIR}:rw,noexec,nosuid,nodev,size={config.SANDBOX_LIMITS['status_tmpfs']},mode=1777" in cmd
+    script = cmd[cmd.index("-c") + 1]
+    assert "echo $? >/sb/.sb_rc" in script and "df -Pk /work" in script and "/work/.sb_rc" not in script
+
+
+def test_full_work_directory_is_reported_and_keeps_the_exit_status(monkeypatch):
+    base = {"work/.sb_stdout": b"", "work/.sb_stderr": b"", "sb/.sb_elapsed": b"3\n"}
+    r = run_with_output(monkeypatch, dict(base, **{"sb/.sb_rc": b"1\n", "sb/.sb_work_kb": b"0 1048576\n",
+                                                   "work/in/a": b"partial"}))
+    assert (r.returncode, r.error_kind) == (1, "WORK_DIR_FULL") and "0 KiB of 1048576 KiB free" in r.error
+    assert r.files == {"a": b"partial"}
+    # exit status lost and /work full: still WORK_DIR_FULL, not "lacks exit status"
+    r = run_with_output(monkeypatch, dict(base, **{"sb/.sb_rc": b"", "sb/.sb_work_kb": b"12 1048576\n"}))
+    assert r.error_kind == "WORK_DIR_FULL" and r.returncode is None
+    r = run_with_output(monkeypatch, dict(base, **{"sb/.sb_rc": b"", "sb/.sb_work_kb": b"900000 1048576\n"}))
+    assert (r.error_kind, r.error) == ("SANDBOX", "sandbox output lacks exit status")
+    r = run_with_output(monkeypatch, dict(base, **{"sb/.sb_rc": b"0\n", "sb/.sb_work_kb": b"900000 1048576\n"}))
+    assert (r.returncode, r.error, r.error_kind) == (0, None, None)
+
+
+def test_klee_is_bounded_below_the_container_limits():
+    script = klee_runner.run_script(True)
+    for opt in config.KLEE_BOUND_OPTIONS:
+        assert opt in script and script.index(opt) < script.index("prog.bc --sym-args")
+    assert "--only-output-states-covering-new" in config.KLEE_BOUND_OPTIONS
+    container_mb = int(config.SANDBOX_LIMITS["memory"].rstrip("g")) * 1024
+    assert config.KLEE_MAX_MEMORY_MB < container_mb
+
+
+def test_klee_work_dir_full_is_a_clear_status(tmp_path):
+    r = sandbox.Result(1, "", "", False, 1.0, {}, "WORK_DIR_FULL: /work was full", "WORK_DIR_FULL")
+    res, sandbox_failed = klee_runner.interpret(r, str(tmp_path))
+    assert (res["status"], sandbox_failed) == ("WORK_DIR_FULL", True) and "full" in res["error_text"]
+
+
+@needs_dynamic
+def test_real_full_work_directory(monkeypatch):
+    monkeypatch.setattr(config, "SANDBOX_LIMITS", dict(config.SANDBOX_LIMITS, work_tmpfs="16m"))
+    r = sandbox.run(config.DYNAMIC_SANDBOX_IMAGE, ["sh", "-c", "dd if=/dev/zero of=big bs=1M count=64; exit 7"],
+                    {"keep": "x"}, timeout=60)
+    assert (r.returncode, r.error_kind) == (7, "WORK_DIR_FULL"), r.error
+
+
+@needs_formal
+def test_real_klee_on_clean_program_finishes_within_the_work_directory(tmp_path):
+    src = fixture_text("dynamic", "clean.c")
+    res, sandbox_failed = klee_runner.run_klee(src, str(tmp_path / "klee"), posix=True)
+    assert not sandbox_failed and res["status"] == "OK", res

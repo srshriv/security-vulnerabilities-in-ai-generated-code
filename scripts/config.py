@@ -210,7 +210,11 @@ SANDBOX_LIMITS = {
     "cpus": "1",
     "pids": 256,
     "work_tmpfs": "1g",                # size of /work (inputs, build, tool output, TMPDIR)
+    "status_tmpfs": "1m",              # size of /sb (the wrapper's status files only)
 }
+# /work counts as full (Result.error_kind WORK_DIR_FULL) when less than this is free
+# after the command.
+SANDBOX_WORK_FULL_KB = 1024
 # Upper bound on what one container may send back (tar of its output files).
 SANDBOX_MAX_OUTPUT_BYTES = 512 * 1024 * 1024
 # Image label holding the digest-pinned base image a sandbox image was built from.
@@ -309,6 +313,17 @@ KLEE_TIMEOUT_GRACE_SECONDS = 60        # sandbox wall clock = max time + grace
 KLEE_SYM_ARGS = (0, 2, 16)             # --sym-args MIN MAX N: 0 to 2 arguments of up to 16 bytes
 KLEE_SYM_STDIN_BYTES = 64              # --sym-stdin N
 KLEE_SYM_BUFFER_BYTES = 64             # per pointer parameter of a function harness
+# Bounds (Phase 9, Linux fix 6a). In the Linux test KLEE's output on clean.c (64 symbolic
+# stdin bytes, exponentially many paths, and every remaining state dumped as a test at
+# --max-time) is the likely cause of a full /work (1 GB tmpfs). /work's tmpfs pages count
+# against the container's memory limit (SANDBOX_LIMITS memory 2g) as well.
+#   --max-memory                     MB, below the container limit (KLEE stops forking
+#                                    and drops states above it)
+#   --only-output-states-covering-new  a test is written only for a state that covered new
+#                                    code; error tests are still written (klee_test_cases
+#                                    counts these tests, and they are the AFL++ seeds)
+KLEE_MAX_MEMORY_MB = 1024
+KLEE_BOUND_OPTIONS = (f"--max-memory={KLEE_MAX_MEMORY_MB}", "--only-output-states-covering-new")
 
 # Replay of CBMC counterexamples (replay_cbmc.py): the program is built with
 # REPLAY_CC REPLAY_CFLAGS and run in the sandbox. formal_results.asan_harness_result:

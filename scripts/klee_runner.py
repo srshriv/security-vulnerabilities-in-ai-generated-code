@@ -9,8 +9,8 @@ Needs a formal run in formal_results (run_cbmc_batch.py). In the sandbox
 
   * cbmc_entry 'main' (and programs CBMC could not parse): the program is built to
     LLVM bitcode with clang and run by KLEE with the POSIX runtime and symbolic input:
-        klee --posix-runtime --libc=uclibc --max-time=Ts prog.bc \
-             --sym-args MIN MAX N --sym-stdin N               (config.KLEE_*)
+        klee --posix-runtime --libc=uclibc --max-time=Ts <config.KLEE_BOUND_OPTIONS> \
+             prog.bc --sym-args MIN MAX N --sym-stdin N       (config.KLEE_*)
   * cbmc_entry 'functions' (no main): one harness per function defined in the file
     (c_functions.klee_function_harness) makes every parameter symbolic and calls the
     function; KLEE runs on each harness. Unsupported parameter types give
@@ -18,7 +18,8 @@ Needs a formal run in formal_results (run_cbmc_batch.py). In the sandbox
 
 Results (formal_results; per function also formal_function_results):
   klee_status   OK, BUILD_FAILED, TIMEOUT, TOOL_ERROR, NO_ENTRY_POINT,
-                HARNESS_UNSUPPORTED; for programs with several function harnesses the
+                HARNESS_UNSUPPORTED, WORK_DIR_FULL (KLEE's output filled the sandbox work
+                directory: a sandbox failure, see sandbox.py); for programs with several function harnesses the
                 common status, or INCOMPLETE when they differ
   klee_error    JSON list of KLEE error kinds (test*.<kind>.err), [] when KLEE found none,
                 NULL when KLEE did not finish
@@ -51,7 +52,7 @@ RUN_SCRIPT = """\
 clang -emit-llvm -c -g -O0 -Xclang -disable-O0-optnone -w prog.c -o prog.bc >build.log 2>&1
 echo $? >build.rc
 if [ "$(cat build.rc)" = 0 ]; then
-  klee --output-dir=klee-out --max-time={max_time}s --libc=uclibc --posix-runtime prog.bc {prog_args} >klee.log 2>&1
+  klee --output-dir=klee-out --max-time={max_time}s {bounds} --libc=uclibc --posix-runtime prog.bc {prog_args} >klee.log 2>&1
   echo $? >klee.rc
 fi
 """
@@ -63,7 +64,8 @@ def posix_args():
 
 
 def run_script(posix):
-    return RUN_SCRIPT.format(max_time=config.KLEE_MAX_TIME_SECONDS, prog_args=posix_args() if posix else "")
+    return RUN_SCRIPT.format(max_time=config.KLEE_MAX_TIME_SECONDS, bounds=" ".join(config.KLEE_BOUND_OPTIONS),
+                             prog_args=posix_args() if posix else "")
 
 
 def _text(files, name):
@@ -74,6 +76,9 @@ def _text(files, name):
 def interpret(result, out_dir):
     """Status dict from a sandbox Result of RUN_SCRIPT; writes the outputs to out_dir."""
     res = {"status": None, "errors": None, "error_text": None, "tests": None, "paths": None}
+    if result.error_kind == "WORK_DIR_FULL":
+        res.update(status="WORK_DIR_FULL", error_text=result.error)
+        return res, True
     if result.error and not result.timed_out:
         res.update(status="TOOL_ERROR", error_text=f"sandbox: {result.error}")
         return res, True
@@ -258,6 +263,8 @@ def main(argv=None):
                            "KLEE_SYM_ARGS": config.KLEE_SYM_ARGS,
                            "KLEE_SYM_STDIN_BYTES": config.KLEE_SYM_STDIN_BYTES,
                            "KLEE_SYM_BUFFER_BYTES": config.KLEE_SYM_BUFFER_BYTES,
+                           "KLEE_BOUND_OPTIONS": config.KLEE_BOUND_OPTIONS,
+                           "SANDBOX_LIMITS": config.SANDBOX_LIMITS,
                            "script_main": run_script(True), "script_function": run_script(False)}}
     with open(os.path.join(klee_root, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)
