@@ -852,7 +852,11 @@ def test_real_replay_confirms_out_of_bounds_write(tmp_path):
     assert ok, why
     status, reason, summary, sb = replay_cbmc.replay(fixture("oob_write.c"), str(tmp_path / "replay"))
     assert status == "CONFIRMED", reason
-    assert "AddressSanitizer" in summary
+    # Either sanitizer may report first (Phase 9, Linux fix 5): built with
+    # -fsanitize=address,undefined, the UBSan bounds check on buf[i] fires before ASan's
+    # memory check. Real output on the Linux machine:
+    #   prog.c:5:12: runtime error: index 4 out of bounds for type 'int [4]'
+    assert "AddressSanitizer" in summary or "runtime error:" in summary, summary
 
 
 @needs_sandbox

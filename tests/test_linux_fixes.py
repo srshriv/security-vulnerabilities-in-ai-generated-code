@@ -646,3 +646,41 @@ def test_readme_install_covers_the_linux_machine():
                    "sudo sysctl -w vm.mmap_rnd_bits=28", "WSL2", "sudo service docker start", "resolv.conf",
                    "SEMGREP_RULES_SNAPSHOT"):
         assert needed in install, needed
+
+
+# ---------------------------------------------------------------- 5. UBSan reports first
+
+# SUMMARY lines from real runs (afl-clang-fast ASan+UBSan, config.DYNAMIC_REPLAY_ENV, AFL++
+# v4.21c image, Phase 9): the exact UBSan error-type strings.
+UBSAN_OOB = ("prog.c:5:9: runtime error: index 4 out of bounds for type 'int[4]'\n"
+             "    #0 0x4f1 in main /work/in/prog.c:5:9\n"
+             "SUMMARY: UndefinedBehaviorSanitizer: out-of-bounds-index /work/in/prog.c:5:9 in \n")
+UBSAN_DIV = ("prog.c:4:15: runtime error: division by zero\n"
+             "    #0 0x4f1 in main /work/in/prog.c:4:15\n"
+             "SUMMARY: UndefinedBehaviorSanitizer: integer-divide-by-zero /work/in/prog.c:4:15 in \n")
+
+
+@pytest.mark.parametrize("text, error_type, cwe", [
+    (UBSAN_OOB, "out-of-bounds-index", "CWE-119"),
+    (UBSAN_DIV, "integer-divide-by-zero", "CWE-369"),
+])
+def test_ubsan_error_types_are_mapped(text, error_type, cwe):
+    rep = dd.parse_report(text, 86, False)
+    assert (rep["outcome"], rep["sanitizer"], rep["error_type"]) == ("CRASH", "UBSan", error_type)
+    assert (rep["cwe"], rep["cwe_source"]) == (cwe, "author_mapping")
+
+
+def test_replay_accepts_a_ubsan_report():
+    gcc_ubsan = "prog.c:5:12: runtime error: index 4 out of bounds for type 'int [4]'\n"
+    status, _, summary, _ = replay_result(1, gcc_ubsan)
+    assert status == "CONFIRMED" and "runtime error: index 4 out of bounds" in summary
+
+
+@needs_dynamic
+@pytest.mark.parametrize("name, error_type, cwe", [("oob_write.c", "out-of-bounds-index", "CWE-119"),
+                                                   ("div_by_zero.c", "integer-divide-by-zero", "CWE-369")])
+def test_real_ubsan_crash_is_mapped(tmp_path, name, error_type, cwe):
+    row = run_dynamic.analyse_c(name, fixture_text("formal", name), run_dynamic.new_row(name, "C", "COMPILED", "R"),
+                                str(tmp_path / "dyn"), 10, None)
+    assert row["exec_status"] == "CRASH", row["exec_error"]
+    assert row["crash_stacks"][0]["error_types"] == [error_type] and row["dynamic_cwes"] == [cwe]

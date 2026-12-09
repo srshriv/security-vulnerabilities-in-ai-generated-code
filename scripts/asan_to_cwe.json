@@ -1,7 +1,13 @@
 {
   "heap-buffer-overflow": {
-    "write": {"cwe": "CWE-122", "name": "Heap-based Buffer Overflow"},
-    "read":  {"cwe": "CWE-125", "name": "Out-of-bounds Read"}
+    "write": {
+      "cwe": "CWE-122",
+      "name": "Heap-based Buffer Overflow"
+    },
+    "read": {
+      "cwe": "CWE-125",
+      "name": "Out-of-bounds Read"
+    }
   },
   "stack-buffer-overflow": {
     "cwe": "CWE-121",
@@ -34,5 +40,13 @@
   "use-of-uninitialized-value": {
     "cwe": "CWE-457",
     "name": "Use of Uninitialized Variable"
+  },
+  "UBSan:out-of-bounds-index": {
+    "cwe": "CWE-119",
+    "name": "Improper Restriction of Operations within the Bounds of a Memory Buffer"
+  },
+  "UBSan:integer-divide-by-zero": {
+    "cwe": "CWE-369",
+    "name": "Divide By Zero"
   }
 }
