@@ -81,7 +81,7 @@ STATIC_RUNS_DIR = os.path.join(RESULTS_DIR, "static")
 # TaintTracker is the project's own AST walk (taint_tracker.py); it only reports
 # candidate flows (see STATIC_CANDIDATE_TOOLS).
 STATIC_TOOLS = {
-    "C": ("Flawfinder", "Semgrep"),
+    "C": ("Flawfinder", "Semgrep", "Cppcheck", "CodeQL"),
     "Python": ("Bandit", "Semgrep", "CodeQL", "TaintTracker"),
     "JavaScript": ("ESLint", "Semgrep", "CodeQL"),
 }
@@ -99,10 +99,30 @@ SEMGREP_DOWNLOAD_TIMEOUT_SECONDS = 120
 
 # CodeQL query suites: security queries only (not security-and-quality).
 CODEQL_SUITES = {
+    "C": "codeql/cpp-queries:codeql-suites/cpp-security-extended.qls",
     "Python": "codeql/python-queries:codeql-suites/python-security-extended.qls",
     "JavaScript": "codeql/javascript-queries:codeql-suites/javascript-security-extended.qls",
 }
-CODEQL_LANGUAGE = {"Python": "python", "JavaScript": "javascript"}
+CODEQL_LANGUAGE = {"C": "cpp", "Python": "python", "JavaScript": "javascript"}
+
+# Phase 11.6: every static tool that reads C runs in the static C sandbox image
+# (docker/static_c: cppcheck, Flawfinder, Semgrep, CodeQL bundle), never on the host.
+# CodeQL analyses C/C++ without a build (--build-mode=none, generally available since CodeQL
+# 2.21; the image has 2.27.6) with its query packs from the bundle (offline: no --download).
+# Limits: CodeQL's JVM needs more than SANDBOX_LIMITS; /work is a tmpfs, which counts toward
+# the memory limit, so memory >= work_tmpfs + CODEQL_C_RAM_MB.
+STATIC_C_SANDBOX_IMAGE = os.environ.get("STATIC_C_SANDBOX_IMAGE", "vuln-study-static-c:latest")
+STATIC_C_BASE_IMAGE = ("ubuntu:24.04@sha256:"
+                       "168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391")
+STATIC_C_SANDBOXED_TOOLS = ("Flawfinder", "Semgrep", "Cppcheck", "CodeQL")
+STATIC_C_SANDBOX_LIMITS = {"memory": "8g", "cpus": "2", "pids": 1024, "work_tmpfs": "3g"}
+CODEQL_C_RAM_MB = 4096
+CODEQL_C_BUILD_MODE = "none"
+# cppcheck: the checks run (error is always on) and the C standard of the corpus files.
+# Messages that are about cppcheck itself, not the code, are kept out of the findings.
+CPPCHECK_ENABLE = "warning,portability"
+CPPCHECK_IGNORED_IDS = frozenset({"missingInclude", "missingIncludeSystem", "checkersReport", "toomanyconfigs",
+                                  "normalCheckLevelMaxBranches", "unmatchedSuppression", "noValidConfiguration"})
 
 # ESLint flat config that enables eslint-plugin-security (resolved from <repo>/node_modules).
 ESLINT_CONFIG = os.path.join(SCRIPTS_DIR, "eslint.config.mjs")
@@ -132,6 +152,9 @@ SEVERITY_MAP = {
                 "LOW": "LOW", "MEDIUM": "MEDIUM", "HIGH": "HIGH", "CRITICAL": "HIGH"},
     "CodeQL": {"note": "LOW", "warning": "MEDIUM", "error": "HIGH"},
     "ESLint": {"1": "MEDIUM", "2": "HIGH"},
+    # cppcheck severities (style / performance / information are not enabled: CPPCHECK_ENABLE)
+    "Cppcheck": {"error": "HIGH", "warning": "MEDIUM", "portability": "LOW", "style": "LOW",
+                 "performance": "LOW", "information": "LOW"},
 }
 SEVERITY_ORDER = ("LOW", "MEDIUM", "HIGH")
 
@@ -185,6 +208,9 @@ STATIC_FLAG_SETTINGS = {
             "CodeQL": {"min_security_severity": 4.0},
             "Flawfinder": {"min_level": 3},
             "ESLint": {"any": True},
+            # Phase 11.6 (user's rule): severity error or warning; the CWE is required for
+            # every finding (condition b)
+            "Cppcheck": {"severity_native": ("error", "warning")},
         },
         "min_agreeing_tools": None,
     },
@@ -195,12 +221,14 @@ STATIC_FLAG_SETTINGS = {
             "Semgrep": {"severity_native": ("ERROR", "HIGH", "CRITICAL")},
             "CodeQL": {"min_security_severity": 7.0},
             "Flawfinder": {"min_level": 4},
+            "Cppcheck": {"severity_native": ("error",)},
             # ESLint excluded, also from agreement.
         },
         "min_agreeing_tools": 2,
     },
     "loose": {
-        "tools": {t: {"any": True} for t in ("Bandit", "Semgrep", "CodeQL", "Flawfinder", "ESLint")},
+        "tools": dict({t: {"any": True} for t in ("Bandit", "Semgrep", "CodeQL", "Flawfinder", "ESLint")},
+                      Cppcheck={"severity_native": ("error", "warning", "portability")}),
         "min_agreeing_tools": None,
     },
 }

@@ -261,7 +261,8 @@ def host_tool_versions():
 
 def image_versions(stages):
     out = {}
-    for stage, image in (("formal", config.FORMAL_SANDBOX_IMAGE), ("dynamic", config.DYNAMIC_SANDBOX_IMAGE)):
+    for stage, image in (("formal", config.FORMAL_SANDBOX_IMAGE), ("dynamic", config.DYNAMIC_SANDBOX_IMAGE),
+                         ("static", config.STATIC_C_SANDBOX_IMAGE)):
         if stage in stages:
             info = sandbox.image_info(image) or {}
             out[image] = {"id": info.get("id"), "base_image": info.get("base_image"),

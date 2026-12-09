@@ -10,7 +10,9 @@ Steps
   2. Preflight: every tool that config.STATIC_TOOLS requires for a language present
      in the set must be installed; its version is recorded. Any missing or broken
      tool stops the run (exit 2) before anything is written.
-       C           Flawfinder, Semgrep
+       C           Flawfinder, Semgrep, Cppcheck, CodeQL (cpp security-extended, no build):
+                   all four in the static C sandbox image (config.STATIC_C_SANDBOX_IMAGE,
+                   docker/static_c; Phase 11.6), never on the host
        Python      Bandit, Semgrep, CodeQL (security-extended), TaintTracker (candidates)
        JavaScript  ESLint + eslint-plugin-security, Semgrep, CodeQL (security-extended)
      Semgrep's registry rule sets (config.SEMGREP_CONFIGS) are fetched once (or read
@@ -24,9 +26,10 @@ Steps
      Raw output goes to results/static/<run_id>/raw/<tool>/<program_id>.*; a new run
      never reads files of an earlier run.
   5. Per program per tool a status is stored in static_tool_runs:
-       OK       the tool ran and its output was read
-       ERROR    the tool failed or reported an error for this program (message kept)
-       TIMEOUT  the tool exceeded its time limit (config.STATIC_*_TIMEOUT_SECONDS)
+       OK             the tool ran and its output was read
+       ERROR          the tool failed or reported an error for this program (message kept)
+       TIMEOUT        the tool exceeded its time limit (config.STATIC_*_TIMEOUT_SECONDS)
+       OUT_OF_MEMORY  (sandboxed C tools) killed while the container's memory-kill counter rose
   6. One transaction replaces static_results and static_tool_runs with this run.
      CWE: from the tool's own metadata (Bandit: bandit_cwe_corrections.json first),
      cwe_source 'tool'; for ESLint from the author mapping eslint_cwe_map.json,
@@ -55,11 +58,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import config
 from cwe_util import cwe_from_text, program_id_from_path, sarif_rule_cwes, semgrep_cwe
+import sandbox
 import semgrep_rules
 import static_flag
 import taint_tracker
@@ -194,6 +199,35 @@ def parse_eslint(text, pid, cwe_map=None):
     return "OK", out, None
 
 
+def parse_cppcheck(text, pid):
+    """cppcheck --xml --xml-version=2 (its stderr) -> (status, findings, error_text). The CWE is
+    cppcheck's own (attribute cwe); messages about cppcheck itself (config.CPPCHECK_IGNORED_IDS)
+    are left out."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as e:
+        return "ERROR", [], f"unreadable cppcheck XML: {e}"
+    errors = root.find("errors")
+    if root.tag != "results" or errors is None:
+        return "ERROR", [], "cppcheck XML lacks <results><errors>"
+    out = []
+    for e in errors.iter("error"):
+        rid = e.get("id")
+        if rid in config.CPPCHECK_IGNORED_IDS:
+            continue
+        cwe_attr = e.get("cwe")
+        cwe = f"CWE-{int(cwe_attr)}" if cwe_attr and cwe_attr.isdigit() and int(cwe_attr) > 0 else None
+        loc = e.find("location")
+        line = loc.get("line") if loc is not None else None
+        out.append(finding(pid, "Cppcheck", loc.get("file") if loc is not None else None,
+                           int(line) if line and line.isdigit() else None, rid, cwe, e.get("severity"),
+                           e.get("verbose") or e.get("msg"), cwe_native=cwe,
+                           confidence_native="inconclusive" if e.get("inconclusive") == "true" else None,
+                           # cppcheck has no security tagging: every finding, like Flawfinder
+                           security_rule=1))
+    return "OK", out, None
+
+
 def parse_semgrep(data, pids):
     """Semgrep JSON of a whole directory -> ({pid: findings}, {pid: (status, error)})."""
     found = {p: [] for p in pids}
@@ -309,9 +343,38 @@ def _version(cmd):
     return out.strip().splitlines()[0], None
 
 
+def host_tools(lang):
+    """Tools of a language that run on the host (the C tools run in the sandbox)."""
+    return [t for t in config.STATIC_TOOLS[lang] if not (lang == "C" and t in config.STATIC_C_SANDBOXED_TOOLS)]
+
+
+def check_c(image=None):
+    """({tool: {'path', 'version'}}, problems) for the C tools in the static C sandbox image.
+    CodeQL must resolve the C/C++ suite offline (query packs from the bundle)."""
+    image = image or config.STATIC_C_SANDBOX_IMAGE
+    ok, reason = sandbox.check(image)
+    if not ok:
+        return {}, [f"{', '.join(config.STATIC_C_SANDBOXED_TOOLS)} (C): static C sandbox unavailable ({reason}); "
+                    f"C source is only read by tools in that image"]
+    argv = {"Flawfinder": ["flawfinder", "--version"], "Semgrep": ["semgrep", "--version"],
+            "Cppcheck": ["cppcheck", "--version"], "CodeQL": ["codeql", "version", "--format=terse"]}
+    found = {t: {"path": f"{image} (sandbox)", "version": sandbox.tool_version(image, argv[t])}
+             for t in config.STATIC_C_SANDBOXED_TOOLS}
+    r = sandbox.run(image, ["codeql", "resolve", "queries", config.CODEQL_SUITES["C"]], {".keep": ""},
+                    timeout=300, limits=config.STATIC_C_SANDBOX_LIMITS)
+    queries = [ln for ln in (r.stdout or "").splitlines() if ln.strip().endswith(".ql")]
+    if r.error or r.returncode != 0 or not queries:
+        return found, [f"CodeQL (C): {image} cannot resolve {config.CODEQL_SUITES['C']} offline: "
+                       f"{(r.error or r.stderr or '').strip()[-500:]}"]
+    found["CodeQL"]["queries"] = len(queries)
+    found["image"] = {"path": image, "version": (sandbox.image_info(image) or {}).get("id")}
+    return found, []
+
+
 def preflight(languages):
-    """{tool: {'path':..., 'version':...}} for every required tool, or exit 2."""
-    needed = sorted({t for lang in languages for t in config.STATIC_TOOLS[lang]})
+    """({tool: {'path', 'version'}} of the host tools, the same for the sandboxed C tools), or
+    exit 2 listing every missing or broken tool."""
+    needed = sorted({t for lang in languages for t in host_tools(lang)})
     found, problems = {}, []
     for tool in needed:
         if tool == "TaintTracker":
@@ -348,9 +411,13 @@ def preflight(languages):
         if status != "OK":
             problems.append(f"ESLint: config {config.ESLINT_CONFIG} with eslint-plugin-security failed "
                             f"to load (run 'npm ci' in the repository): {err}")
+    found_c = {}
+    if "C" in languages:
+        found_c, more = check_c()
+        problems += more
     if problems:
         sys.exit("ERROR: static preflight failed; nothing was run or written.\n  " + "\n  ".join(problems))
-    return found
+    return found, found_c
 
 
 # ---------------------------------------------------------------------------
@@ -466,11 +533,180 @@ def run_codeql(tools, lang, src_dir, pids, raw_dir, work_dir):
     return _split_raw(raw_dir, "CodeQL", pids, found, problems), True
 
 
+def _rc(files, name):
+    try:
+        return int(files[name].decode().strip())
+    except (KeyError, ValueError, UnicodeDecodeError):
+        return None
+
+
+def _status_of(rc, oom=None):
+    """Status of one sandboxed tool command from its exit code and memory-kill count."""
+    if rc is None:
+        return "ERROR"
+    if rc == 0:
+        return "OK"
+    if oom:
+        return "OUT_OF_MEMORY"
+    if rc in (124, 137):          # timeout, or killed by timeout -k after the grace period
+        return "TIMEOUT"
+    return "ERROR"
+
+
+def c_per_file_script():
+    t = config.STATIC_FILE_TIMEOUT_SECONDS
+    return f"""set -u
+mkdir -p out/Flawfinder out/Cppcheck
+{sandbox.OOM_COUNTER_SH}for f in src/*.c; do
+  b=$(basename "$f" .c)
+  o=$(sb_oom)
+  timeout -k 5 {t} flawfinder --csv "$f" >out/Flawfinder/$b.csv 2>out/Flawfinder/$b.err
+  echo $? >out/Flawfinder/$b.rc; echo "$o $(sb_oom)" >out/Flawfinder/$b.oom
+  o=$(sb_oom)
+  timeout -k 5 {t} cppcheck --enable={config.CPPCHECK_ENABLE} --language=c --xml --xml-version=2 --quiet "$f" \
+    >out/Cppcheck/$b.log 2>out/Cppcheck/$b.xml
+  echo $? >out/Cppcheck/$b.rc; echo "$o $(sb_oom)" >out/Cppcheck/$b.oom
+done
+exit 0
+"""
+
+
+def c_semgrep_script(rule_names):
+    cfgs = " ".join(f"--config rules/{n}" for n in rule_names)
+    return f"""set -u
+mkdir -p out
+timeout -k 5 {config.STATIC_BATCH_TIMEOUT_SECONDS} semgrep scan --json --metrics=off --disable-version-check \
+  --timeout {config.SEMGREP_RULE_TIMEOUT_SECONDS} {cfgs} --output out/semgrep.json src >out/semgrep.log 2>&1
+echo $? >out/semgrep.rc
+exit 0
+"""
+
+
+def c_codeql_script():
+    t, ram = config.STATIC_BATCH_TIMEOUT_SECONDS, config.CODEQL_C_RAM_MB
+    return f"""set -u
+mkdir -p out
+timeout -k 5 {t} codeql database create db --language={config.CODEQL_LANGUAGE['C']} \
+  --build-mode={config.CODEQL_C_BUILD_MODE} --source-root=src --threads=0 --ram={ram} >out/codeql_create.log 2>&1
+rc=$?
+if [ $rc = 0 ]; then
+  timeout -k 5 {t} codeql database analyze db {config.CODEQL_SUITES['C']} --format=sarif-latest \
+    --output=out/codeql.sarif --threads=0 --ram={ram} >out/codeql_analyze.log 2>&1
+  rc=$?
+fi
+echo $rc >out/codeql.rc
+exit 0
+"""
+
+
+def _tail(files, name, n=2000):
+    return (files.get(name) or b"").decode("utf-8", "replace").strip()[-n:]
+
+
+def run_c_sandbox(programs_c, tools_c, raw_dir, image=None):
+    """Flawfinder and Cppcheck (per file), Semgrep and CodeQL (all C programs at once) in the
+    static C sandbox image. Returns ({(pid, tool): record}, {"<tool>/C": ok})."""
+    image = image or config.STATIC_C_SANDBOX_IMAGE
+    pids = [pid for pid, _ in programs_c]
+    src = {f"src/{pid}.c": content or "" for pid, content in programs_c}
+    lim = config.STATIC_C_SANDBOX_LIMITS
+    records, batch_ok = {}, {}
+    for tool in config.STATIC_C_SANDBOXED_TOOLS:
+        os.makedirs(os.path.join(raw_dir, tool), exist_ok=True)
+
+    # per-file tools
+    r = sandbox.run_script(image, c_per_file_script(), src,
+                           timeout=len(pids) * 2 * (config.STATIC_FILE_TIMEOUT_SECONDS + 5) + 300,
+                           outputs=("out",), limits=lim)
+    for tool, ext in (("Flawfinder", "csv"), ("Cppcheck", "xml")):
+        for pid in pids:
+            raw = os.path.join(raw_dir, tool, f"{pid}.{ext}")
+            body = r.files.get(f"out/{tool}/{pid}.{ext}", b"")
+            with open(raw, "wb") as f:
+                f.write(body)
+            if r.error or r.timed_out:
+                records[(pid, tool)] = {"status": "TIMEOUT" if r.timed_out else "ERROR", "findings": [],
+                                        "error": f"sandbox: {r.error or 'driver exceeded its time limit'}",
+                                        "raw_path": raw}
+                continue
+            rc = _rc(r.files, f"out/{tool}/{pid}.rc")
+            oom = None
+            parts = (r.files.get(f"out/{tool}/{pid}.oom") or b"").decode().split()
+            if len(parts) == 2 and all(x.isdigit() for x in parts):
+                oom = int(parts[1]) - int(parts[0])
+            status = _status_of(rc, oom)
+            if status != "OK":
+                err = _tail(r.files, f"out/{tool}/{pid}.err" if tool == "Flawfinder" else f"out/{tool}/{pid}.log")
+                records[(pid, tool)] = {"status": status, "findings": [], "raw_path": raw,
+                                        "error": f"exit {rc}: {err}" if rc is not None else "no exit code recorded"}
+                continue
+            text = body.decode("utf-8", "replace")
+            st, found, err = parse_flawfinder(text, pid) if tool == "Flawfinder" else parse_cppcheck(text, pid)
+            records[(pid, tool)] = {"status": st, "findings": found, "error": err, "raw_path": raw}
+
+    # Semgrep
+    rule_files = tools_c["Semgrep"].get("rule_files") or {}
+    if set(rule_files) != set(config.SEMGREP_CONFIGS):
+        raise RuntimeError("Semgrep rule files of this run are missing (semgrep_rules.resolve)")
+    names = {c: f"r{i}{os.path.splitext(rule_files[c])[1] or '.yml'}" for i, c in enumerate(config.SEMGREP_CONFIGS)}
+    files = dict(src)
+    for c, n in names.items():
+        with open(rule_files[c], "rb") as f:
+            files[f"rules/{n}"] = f.read()
+    r = sandbox.run_script(image, c_semgrep_script([names[c] for c in config.SEMGREP_CONFIGS]), files,
+                           timeout=config.STATIC_BATCH_TIMEOUT_SECONDS + 300, outputs=("out",), limits=lim)
+    res, ok = _c_batch("Semgrep", r, "out/semgrep.rc", "out/semgrep.json", "out/semgrep.log", pids, raw_dir,
+                       lambda data: parse_semgrep(data, pids), "json")
+    records.update({(pid, "Semgrep"): v for pid, v in res.items()})
+    batch_ok["Semgrep/C"] = ok
+
+    # CodeQL
+    r = sandbox.run_script(image, c_codeql_script(), src, timeout=2 * config.STATIC_BATCH_TIMEOUT_SECONDS + 300,
+                           outputs=("out",), limits=lim)
+    res, ok = _c_batch("CodeQL", r, "out/codeql.rc", "out/codeql.sarif", "out/codeql_create.log", pids, raw_dir,
+                       lambda data: parse_sarif(data, pids), "sarif", extra_log="out/codeql_analyze.log")
+    records.update({(pid, "CodeQL"): v for pid, v in res.items()})
+    batch_ok["CodeQL/C"] = ok
+    return records, batch_ok
+
+
+def _c_batch(tool, r, rc_name, out_name, log_name, pids, raw_dir, parse, ext, extra_log=None):
+    batch = os.path.join(raw_dir, tool, f"_batch_C.{ext}")
+    with open(batch, "wb") as f:
+        f.write(r.files.get(out_name, b""))
+    for name in (log_name, extra_log):
+        if name and name in r.files:
+            with open(os.path.join(raw_dir, tool, "_batch_C." + os.path.basename(name)), "wb") as f:
+                f.write(r.files[name])
+    if r.error or r.timed_out:
+        return _batch_failed(raw_dir, tool, pids, "TIMEOUT" if r.timed_out else "ERROR",
+                             f"sandbox: {r.error or 'driver exceeded its time limit'}", batch), False
+    rc = _rc(r.files, rc_name)
+    ok_codes = (0, 1) if tool == "Semgrep" else (0,)
+    if rc not in ok_codes:
+        status = "OUT_OF_MEMORY" if r.oom_kills else ("TIMEOUT" if rc in (124, 137) else "ERROR")
+        log = _tail(r.files, extra_log) if extra_log and extra_log in r.files else _tail(r.files, log_name)
+        return _batch_failed(raw_dir, tool, pids, status, f"exit {rc}: {log}", batch), False
+    try:
+        data = json.loads(r.files[out_name].decode("utf-8"))
+    except (KeyError, ValueError, UnicodeDecodeError) as e:
+        return _batch_failed(raw_dir, tool, pids, "ERROR", f"unreadable {tool} output: {e}", batch), False
+    found, problems = parse(data)
+    return _split_raw(raw_dir, tool, pids, found, problems), True
+
+
 # ---------------------------------------------------------------------------
 # Ingest
 # ---------------------------------------------------------------------------
 
-def ingest(db_path, run_id, programs, records, tools):
+def tool_version(tools, tools_c, lang, tool):
+    """Version of the tool that analysed a program: the sandboxed one for C (Phase 11.6)."""
+    if lang == "C" and tool in config.STATIC_C_SANDBOXED_TOOLS and tool in (tools_c or {}):
+        return tools_c[tool]["version"]
+    return tools[tool]["version"]
+
+
+def ingest(db_path, run_id, programs, records, tools, tools_c=None):
     findings = agreement_counts([f for r in records.values() for f in r["findings"]])
     conn = config.connect(db_path)
     have = {r[1] for r in conn.execute("PRAGMA table_info(static_results)")}
@@ -497,7 +733,9 @@ def ingest(db_path, run_id, programs, records, tools):
         conn.executemany(
             "INSERT INTO static_tool_runs (run_id, program_id, language, tool, tool_version, status, "
             "finding_count, error_text, raw_path) VALUES (?,?,?,?,?,?,?,?,?)",
-            [(run_id, pid, lang[pid], tool, tools[tool]["version"], r["status"], len(r["findings"]),
+            [(run_id, pid, lang[pid], tool,
+              tool_version(tools, tools_c, lang[pid], tool),
+              r["status"], len(r["findings"]),
               r["error"], os.path.relpath(r["raw_path"], config.RESULTS_DIR))
              for (pid, tool), r in sorted(records.items())])
         flag_totals = static_flag.store_flags(conn, run_id)
@@ -542,9 +780,9 @@ def main(argv=None):
     run_id = a.run_id or started.strftime("%Y%m%dT%H%M%SZ")
     programs = load_programs(a.db, a.limit)
     languages = sorted({l for _, l, _ in programs})
-    tools = preflight(languages)
+    tools, tools_c = preflight(languages)
     semgrep_rule_sets = None
-    if "Semgrep" in tools:
+    if "Semgrep" in tools or "Semgrep" in tools_c:
         semgrep_rule_sets = semgrep_rules.resolve()        # exits 2 when the rules cannot be had
 
     run_dir = os.path.join(config.STATIC_RUNS_DIR, run_id)
@@ -553,14 +791,18 @@ def main(argv=None):
     raw_dir = os.path.join(run_dir, "raw")
     os.makedirs(raw_dir)
     if semgrep_rule_sets:
-        tools["Semgrep"]["rule_files"] = semgrep_rules.save(semgrep_rule_sets,
-                                                            os.path.join(raw_dir, "Semgrep", "rules"))
+        rule_files = semgrep_rules.save(semgrep_rule_sets, os.path.join(raw_dir, "Semgrep", "rules"))
+        for t in (tools, tools_c):
+            if "Semgrep" in t:
+                t["Semgrep"]["rule_files"] = rule_files
         for name, e in sorted(semgrep_rule_sets.items()):
             print(f"  Semgrep rules {name}: {e['rules']} rules, sha256 {e['sha256'][:16]} ({e['source']})")
     print(f"Static run {run_id}: {len(programs)} programs "
           f"({', '.join(f'{l}={sum(1 for p in programs if p[1] == l)}' for l in languages)})")
     for t, info in sorted(tools.items()):
         print(f"  {t:<12} {info['version']}  ({info['path']})")
+    for t, info in sorted(tools_c.items()):
+        print(f"  C {t:<10} {info['version']}  ({info['path']})")
 
     corrections = load_bandit_corrections()
     records = {}
@@ -575,7 +817,7 @@ def main(argv=None):
                 f.write(content or "")
 
         jobs = [(tool, pid, lang) for pid, lang, _ in programs
-                for tool in config.STATIC_TOOLS[lang] if tool in PER_FILE_TOOLS]
+                for tool in host_tools(lang) if tool in PER_FILE_TOOLS]
         print(f"Per-file tools: {len(jobs)} runs")
         with ThreadPoolExecutor(max_workers=a.workers) as ex:
             futs = {(pid, tool): ex.submit(run_per_file, tool, tools, pid, src_of[pid], raw_dir, corrections)
@@ -586,7 +828,7 @@ def main(argv=None):
         for lang in languages:
             pids = [pid for pid, l, _ in programs if l == lang]
             src_dir = os.path.join(work, "src", lang)
-            for tool in config.STATIC_TOOLS[lang]:
+            for tool in host_tools(lang):
                 if tool not in BATCH_TOOLS:
                     continue
                 print(f"{tool} on {lang} ({len(pids)} programs) ...")
@@ -600,7 +842,19 @@ def main(argv=None):
                 for pid, r in res.items():
                     records[(pid, tool)] = r
 
-    n, flag_totals = ingest(a.db, run_id, programs, records, tools)
+    if "C" in languages:
+        programs_c = [(pid, content) for pid, lang, content in programs if lang == "C"]
+        print(f"C tools in the sandbox ({config.STATIC_C_SANDBOX_IMAGE}): {', '.join(config.STATIC_C_SANDBOXED_TOOLS)} "
+              f"on {len(programs_c)} programs ...")
+        sandbox.reset_stats()
+        res, ok = run_c_sandbox(programs_c, tools_c, raw_dir)
+        records.update(res)
+        batch_ok.update(ok)
+        for k, v in ok.items():
+            if not v:
+                print(f"  FAILED: {k}")
+
+    n, flag_totals = ingest(a.db, run_id, programs, records, tools, tools_c)
 
     status_counts = {}
     for (pid, tool), r in records.items():
@@ -611,7 +865,7 @@ def main(argv=None):
         "started_at": started.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat(),
         "limit": a.limit, "programs": len(programs),
         "programs_per_language": {l: sum(1 for p in programs if p[1] == l) for l in languages},
-        "tools": tools, "status_counts": status_counts, "batch_runs_ok": batch_ok,
+        "tools": tools, "tools_c_sandbox": tools_c, "status_counts": status_counts, "batch_runs_ok": batch_ok,
         "semgrep_rules": semgrep_rules.manifest_record(semgrep_rule_sets) if semgrep_rule_sets else None,
         "findings_stored": n,
         "flagged_programs_per_variant": flag_totals,
@@ -620,6 +874,10 @@ def main(argv=None):
             "SEMGREP_REGISTRY_URL": config.SEMGREP_REGISTRY_URL,
             "SEMGREP_RULES_SNAPSHOT": config.SEMGREP_RULES_SNAPSHOT,
             "CODEQL_SUITES": config.CODEQL_SUITES, "SEVERITY_MAP": config.SEVERITY_MAP,
+            "STATIC_C_SANDBOX_IMAGE": config.STATIC_C_SANDBOX_IMAGE,
+            "STATIC_C_SANDBOX_LIMITS": config.STATIC_C_SANDBOX_LIMITS, "CODEQL_C_RAM_MB": config.CODEQL_C_RAM_MB,
+            "CODEQL_C_BUILD_MODE": config.CODEQL_C_BUILD_MODE, "CPPCHECK_ENABLE": config.CPPCHECK_ENABLE,
+            "CPPCHECK_IGNORED_IDS": sorted(config.CPPCHECK_IGNORED_IDS),
             "STATIC_AGREEMENT_LINE_WINDOW": config.STATIC_AGREEMENT_LINE_WINDOW,
             "STATIC_FILE_TIMEOUT_SECONDS": config.STATIC_FILE_TIMEOUT_SECONDS,
             "STATIC_BATCH_TIMEOUT_SECONDS": config.STATIC_BATCH_TIMEOUT_SECONDS,

@@ -33,6 +33,8 @@ Images (each built from its directory under docker/, see IMAGE_DOCKERFILES):
   config.DYNAMIC_SANDBOX_IMAGE  AFL++ (afl-clang-fast, afl-fuzz, afl-showmap), clang,
                                 gcc, python3 + coverage, node (dynamic pillar,
                                 compile_check.py)
+  config.STATIC_C_SANDBOX_IMAGE cppcheck, Flawfinder, Semgrep, CodeQL bundle (static
+                                tools on C, run_static.py)
 
 run_script() runs a driver shell script written by the calling pipeline script
 (trusted) next to the corpus files, for steps that need several commands in one
@@ -58,12 +60,14 @@ import config
 IMAGE_DOCKERFILES = {
     config.FORMAL_SANDBOX_IMAGE: "docker/formal",
     config.DYNAMIC_SANDBOX_IMAGE: "docker/dynamic",
+    config.STATIC_C_SANDBOX_IMAGE: "docker/static_c",
 }
 # Digest-pinned base image each image must be built from (its label
 # config.SANDBOX_BASE_IMAGE_LABEL). An image with another or no label is refused.
 IMAGE_BASES = {
     config.FORMAL_SANDBOX_IMAGE: config.FORMAL_BASE_IMAGE,
     config.DYNAMIC_SANDBOX_IMAGE: config.DYNAMIC_BASE_IMAGE,
+    config.STATIC_C_SANDBOX_IMAGE: config.STATIC_C_BASE_IMAGE,
 }
 DRIVER_NAME = "sb_driver.sh"
 
@@ -295,8 +299,8 @@ def run(image, argv, files, timeout, outputs=(), stdin_name=None, env=None, exec
     Returns a Result. Never raises for a failing command; Result.error is set when
     the sandbox itself failed (Docker error, unreadable output, full work directory),
     with Result.error_kind WORK_DIR_FULL or SANDBOX.
-    limits: overrides of config.SANDBOX_LIMITS for this call (diagnostics only, e.g.
-    diagnose_kills.py; pipeline steps always run with the configured limits).
+    limits: overrides of config.SANDBOX_LIMITS for this call: diagnose_kills.py, and steps whose
+    own limits are in config.py (STATIC_C_SANDBOX_LIMITS for the static C tools).
     """
     extra = {"volumes": volumes} if volumes else {}
     res = _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables, limits, **extra)
@@ -487,12 +491,14 @@ def work_full_message(work):
             f"{size} KiB free, config.SANDBOX_LIMITS['work_tmpfs']); output files may be incomplete")
 
 
-def run_script(image, script, files, timeout, outputs=(), env=None, executables=(), volumes=()):
+def run_script(image, script, files, timeout, outputs=(), env=None, executables=(), volumes=(), limits=None):
     """Run a driver shell script (text written by the pipeline, not corpus code) with
     /bin/sh in /work/in, next to `files`. Same limits and return value as run()."""
     if DRIVER_NAME in files:
         raise ValueError(f"{DRIVER_NAME} is reserved for the driver script")
     extra = {"volumes": volumes} if volumes else {}
+    if limits:
+        extra["limits"] = limits
     return run(image, ["/bin/sh", DRIVER_NAME], dict(files, **{DRIVER_NAME: script}), timeout,
                outputs=outputs, env=env, executables=executables, **extra)
 

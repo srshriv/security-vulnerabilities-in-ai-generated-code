@@ -7,7 +7,7 @@ is really AI-generated, and the files labelled "Y" are analysed by three pillars
 
 | Pillar  | C | Python | JavaScript |
 |---------|---|--------|------------|
-| static  | Flawfinder, Semgrep | Bandit, Semgrep, CodeQL, TaintTracker (candidates only) | ESLint + eslint-plugin-security, Semgrep, CodeQL |
+| static  | Flawfinder, Semgrep, cppcheck, CodeQL (no build), all in the static C sandbox | Bandit, Semgrep, CodeQL, TaintTracker (candidates only) | ESLint + eslint-plugin-security, Semgrep, CodeQL |
 | formal  | CBMC (bounded), KLEE, ASan/UBSan replay of CBMC counterexamples | - | - |
 | dynamic | AFL++ fuzzing with ASan/UBSan | scripted execution (5 fixed stdin inputs) | - |
 
@@ -66,13 +66,22 @@ export PATH=/opt/codeql:$PATH          # or set CODEQL=/opt/codeql/codeql
 
 # Docker sandbox images (need Docker and network access; build once; about 25 GB of disk)
 docker build -t vuln-study-formal:latest docker/formal      # cbmc, gcc, clang, klee
-docker build -t vuln-study-dynamic:latest docker/dynamic    # AFL++, llvm-cov, gcc, python3 + coverage, node
+docker build -t vuln-study-dynamic:latest docker/dynamic    # AFL++, llvm-cov, gcc, Python 3.12, coverage 7.18, Node 22
+docker build -t vuln-study-static-c:latest docker/static_c  # cppcheck, Flawfinder, Semgrep, CodeQL 2.27.6 bundle
 ```
+
+Every static tool that reads C runs in the static C image (Phase 11.6): the host's
+Flawfinder is no longer used for C, and the host's Semgrep and CodeQL analyse only Python and
+JavaScript. CodeQL analyses C with `--build-mode=none` and the cpp security-extended suite
+from the bundle (no network in the sandbox). The image's Semgrep is pinned to 1.188.0; to
+analyse C with the same Semgrep as the host, build with
+`--build-arg SEMGREP_VERSION=$(semgrep --version)`.
 
 Tool lookup: `PATH`, or the variables `BANDIT`, `FLAWFINDER`, `SEMGREP`, `CODEQL`, `ESLINT`
 (ESLint is also found in `node_modules/.bin`). Image names can be changed with
-`FORMAL_SANDBOX_IMAGE` / `DYNAMIC_SANDBOX_IMAGE`. Both Dockerfiles pin their base image
-by digest (`config.FORMAL_BASE_IMAGE`, `config.DYNAMIC_BASE_IMAGE`); a built image records
+`FORMAL_SANDBOX_IMAGE` / `DYNAMIC_SANDBOX_IMAGE` / `STATIC_C_SANDBOX_IMAGE`. The Dockerfiles pin
+their base image by digest (`config.FORMAL_BASE_IMAGE`, `config.DYNAMIC_BASE_IMAGE`,
+`config.STATIC_C_BASE_IMAGE`); a built image records
 its base in a label, and the pipeline refuses an image built from another base (rebuild it).
 
 **Sanitizer start-up (`vm.mmap_rnd_bits`).** On kernels with high mmap ASLR entropy

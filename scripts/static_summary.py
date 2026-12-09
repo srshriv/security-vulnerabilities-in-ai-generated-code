@@ -17,9 +17,17 @@ The flags stored by run_static.py (static_program_flags: flagged programs, their
 qualifying findings and distinct tools) must match those recomputed from the current
 config, otherwise the summary stops: rerun run_static.py.
 
+C tool agreement (Phase 11.6; c_tool_agreement): for every variant and every pair of the C
+tools (config.STATIC_TOOLS["C"]), over the C programs on which both tools ran OK: programs
+flagged by both / only one / neither (a tool flags a program when it has a qualifying finding
+there), Jaccard index and Cohen's kappa (None when undefined); and finding level: qualifying
+findings of each tool that another C tool confirms (same program and CWE within
+config.STATIC_AGREEMENT_LINE_WINDOW lines).
+
 Outputs: results/static_summary.json, results/static_density.csv (one row per
 variant x attributed_tool x language).
 """
+import itertools
 import csv
 import json
 import sys
@@ -45,6 +53,50 @@ def tally(items):
     return dict(sorted(out.items(), key=lambda kv: (-kv[1], str(kv[0]))))
 
 
+def binary_kappa(a, b, n):
+    """Cohen's kappa of two yes/no raters: a, b = sets of 'yes' items among n items; None when
+    undefined (n == 0 or expected agreement 1)."""
+    if not n:
+        return None
+    both, only_a, only_b = len(a & b), len(a - b), len(b - a)
+    neither = n - both - only_a - only_b
+    po = (both + neither) / n
+    pa, pb = len(a) / n, len(b) / n
+    pe = pa * pb + (1 - pa) * (1 - pb)
+    return None if pe == 1 else (po - pe) / (1 - pe)
+
+
+def c_tool_agreement(qualified, ok_by_tool, c_programs):
+    """Agreement between the C tools for one variant. qualified: qualifying findings;
+    ok_by_tool: {tool: set of C programs on which it ran OK}; c_programs: set of C program ids."""
+    tools = list(config.STATIC_TOOLS["C"])
+    q = [f for f in qualified if f["program_id"] in c_programs and f["tool"] in tools]
+    flagged = {t: {f["program_id"] for f in q if f["tool"] == t} for t in tools}
+    pairs = {}
+    for a, b in itertools.combinations(tools, 2):
+        base = ok_by_tool.get(a, set()) & ok_by_tool.get(b, set()) & c_programs
+        fa, fb = flagged[a] & base, flagged[b] & base
+        union = fa | fb
+        pairs[f"{a}+{b}"] = {"programs_both_ok": len(base), "both": len(fa & fb), f"only_{a}": len(fa - fb),
+                             f"only_{b}": len(fb - fa), "neither": len(base) - len(union),
+                             "jaccard": (len(fa & fb) / len(union)) if union else None,
+                             "kappa": binary_kappa(fa, fb, len(base))}
+    window = config.STATIC_AGREEMENT_LINE_WINDOW
+    by_key = {}
+    for f in q:
+        by_key.setdefault((f["program_id"], f["cwe"]), []).append(f)
+    confirmed = {t: {"qualifying_findings": 0, "confirmed_by_another_c_tool": 0} for t in tools}
+    for f in q:
+        confirmed[f["tool"]]["qualifying_findings"] += 1
+        if f["line_number"] is not None and any(
+                g["tool"] != f["tool"] and g["line_number"] is not None
+                and abs(g["line_number"] - f["line_number"]) <= window for g in by_key[(f["program_id"], f["cwe"])]):
+            confirmed[f["tool"]]["confirmed_by_another_c_tool"] += 1
+    return {"programs_flagged_by_tool": {t: len(v) for t, v in flagged.items()},
+            "programs_ok_by_tool": {t: len(ok_by_tool.get(t, set()) & c_programs) for t in tools},
+            "pairs": pairs, "findings": confirmed}
+
+
 def compute_summary(db_path=None):
     conn = connect(db_path, read_only=True)
     run_ids = [r[0] for r in conn.execute("SELECT DISTINCT run_id FROM static_tool_runs")]
@@ -68,6 +120,12 @@ def compute_summary(db_path=None):
             "FROM static_program_flags WHERE run_id = ?", (run_id,)):
         if flagged:
             stored.setdefault((setting, bool(inc)), {})[pid] = (nq, nt)
+
+    ok_by_tool = {}
+    for pid, tool in conn.execute(f"SELECT t.program_id, t.tool FROM static_tool_runs t JOIN {config.ANALYSIS_SET} a "
+                                  f"ON a.program_id = t.program_id WHERE a.language = 'C' AND t.status = 'OK'"):
+        ok_by_tool.setdefault(tool, set()).add(pid)
+    c_programs = {pid for pid, lang, _, _ in programs if lang == "C"}
 
     status = {}
     for tool, st, n in conn.execute(
@@ -130,6 +188,7 @@ def compute_summary(db_path=None):
             "qualifying_findings_by_cwe_source": tally(f["cwe_source"] for f in q),
             "flagged_programs_by_distinct_tools": tally(t for _, t in counts.values()),
             "density": density,
+            "c_tool_agreement": c_tool_agreement(q, ok_by_tool, c_programs) if c_programs else None,
         }
 
     summary = {
@@ -162,6 +221,11 @@ def compute_summary(db_path=None):
         print(f"  {tool:<12} " + ", ".join(f"{k}={v}" for k, v in sorted(st.items())))
     for name, v in variants.items():
         print(f"  {name:<34} flagged={v['programs_flagged']:<6} qualifying findings={v['qualifying_findings']}")
+    main = variants.get(config.STATIC_FLAG_MAIN_SETTING) or next(iter(variants.values()), {})
+    if main.get("c_tool_agreement"):
+        print("  C tool agreement (main): " + "; ".join(
+            f"{k} both={v['both']} of {v['programs_both_ok']}, kappa="
+            f"{'n/a' if v['kappa'] is None else round(v['kappa'], 3)}" for k, v in main["c_tool_agreement"]["pairs"].items()))
     print("  " + model_verification.note(len(unverified), "per attributed tool density table"))
     print(f"Written: {json_path}, {csv_path}")
     return summary
