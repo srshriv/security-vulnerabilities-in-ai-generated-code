@@ -50,6 +50,11 @@ headline metrics report the LLM review as NOT RUN (they read complete review run
 Usage:
   python3 scripts/run_pipeline.py [--db PATH] [--stage all|STAGE[,STAGE...]] [--limit N]
                                   [--run-id ID]
+  python3 scripts/run_pipeline.py [--db PATH] --continue-run ID --stage NEXT[,NEXT...]
+
+--continue-run (trial 2 decision): the next stages of a finished run, on this machine, under
+the same run ID (e.g. probe,report on a Mac after static,formal,dynamic,matrix on Linux);
+see continue_run(). The run is then a full run when all its parts together ran every stage.
 """
 import argparse
 import hashlib
@@ -248,11 +253,18 @@ def _first_line(cmd):
     return text.splitlines()[0] if text else "NO OUTPUT"
 
 
+def machine():
+    """The computer a stage ran on (recorded so a run continued elsewhere says so)."""
+    return {"hostname": platform.node(), "system": platform.system(), "release": platform.release(),
+            "arch": platform.machine()}
+
+
 def host_tool_versions():
     """Versions of the tools that run on the host. Tools inside the sandbox images are
     recorded per image below and in each stage's own manifest."""
     eslint = os.path.join(config.REPO_ROOT, "node_modules", ".bin", "eslint")
-    out = {"python": sys.version.split()[0], "platform": platform.platform(), "sqlite": sqlite3.sqlite_version}
+    out = {"python": sys.version.split()[0], "platform": platform.platform(), "sqlite": sqlite3.sqlite_version,
+           "machine": machine()}
     for name, cmd in (("bandit", ["bandit", "--version"]), ("flawfinder", ["flawfinder", "--version"]),
                       ("semgrep", ["semgrep", "--version"]), ("codeql", ["codeql", "version", "--format=terse"]),
                       ("node", ["node", "--version"]), ("eslint", [eslint, "--version"]),
@@ -460,6 +472,12 @@ def run(db_path, stages, limit=None, run_id=None):
     }
     write_manifest(manifest_path, manifest)
 
+    status = run_stages(manifest, manifest_path, stages, db_path, limit, run_id, run_dir, env)
+    return finish(manifest, manifest_path, stages, db_path, limit, run_id, status)
+
+
+def run_stages(manifest, manifest_path, stages, db_path, limit, run_id, run_dir, env, continuation=None):
+    """Run the steps of `stages`, appending each to manifest["steps"]; returns "OK" or "FAILED"."""
     status = "OK"
     for stage in stages:
         seed_run = seed_run_for_dynamic(db_path, stages, run_id) if stage == "dynamic" else None
@@ -470,6 +488,8 @@ def run(db_path, stages, limit=None, run_id=None):
             cmd = [sys.executable, os.path.join(config.SCRIPTS_DIR, script)] + args
             print(f"\n{'=' * 75}\n[{stage}] {script} {' '.join(args)}\n{'=' * 75}", flush=True)
             step = {"stage": stage, "script": script, "args": args, "started_at": now()}
+            if continuation is not None:
+                step["continuation"] = continuation          # index into manifest["continuations"]
             report = os.path.join(run_dir, "sandbox", f"{len(manifest['steps']):02d}_{script}.json")
             t0 = time.monotonic()
             code = subprocess.run(cmd, env=dict(env, **{config.SANDBOX_REPORT_ENV: report})).returncode
@@ -491,7 +511,10 @@ def run(db_path, stages, limit=None, run_id=None):
             manifest["counts"][stage] = {"error": f"counts not available after the failed step: {e}"}
         if status != "OK":
             break
+    return status
 
+
+def finish(manifest, manifest_path, stages, db_path, limit, run_id, status):
     manifest["status"] = status
     manifest["finished_at"] = now()
     manifest["full_run"], manifest["full_run_reasons"], manifest["report_inputs"] = full_run_record(
@@ -512,15 +535,93 @@ def run(db_path, stages, limit=None, run_id=None):
     return 1
 
 
+def continuation_problems(pm, stages, db_sha):
+    """Why a finished pipeline run (its manifest pm) may not be continued with `stages` on this
+    database (SHA-256 db_sha); empty when it may."""
+    problems = []
+    done = list(pm.get("stages") or [])
+    if pm.get("status") != "OK" or pm.get("failed_step"):
+        problems.append(f"run {pm.get('run_id')} has status {pm.get('status')}"
+                        + (f" (failed step {pm['failed_step']})" if pm.get("failed_step") else ""))
+    if pm.get("limit") is not None:
+        problems.append(f"run {pm.get('run_id')} is a limited run (--limit {pm['limit']})")
+    if done != list(STAGES[:len(done)]):
+        problems.append(f"run {pm.get('run_id')} ran stages {done}, not the first stages in order")
+    elif list(stages) != list(STAGES[len(done):len(done) + len(stages)]) or not stages:
+        problems.append(f"stages {stages} do not follow on from {done}: the next stages are "
+                        f"{list(STAGES[len(done):])}, in that order")
+    if (pm.get("database") or {}).get("sha256_at_end") != db_sha:
+        problems.append("this database is not the one the run ended with (SHA-256 differs from the manifest's "
+                        "database.sha256_at_end): copy the database unchanged after the run")
+    return problems
+
+
+def continue_run(db_path, stages, run_id):
+    """Run the remaining stages of an earlier pipeline run, on this machine, under the same run
+    ID (phase 11 trial 2 decision: static, formal, dynamic and matrix on the Linux machine, the
+    database and results/ copied to the Mac, the LLM review and report there). The steps are
+    appended to the run's manifest; manifest["continuations"] records the machine, host and
+    image tool versions, git state, dates and database SHA-256 of each continuation, and
+    whether the machine differs from the one that started the run. The run is a full run when
+    the stages of all its parts together are every stage and each part succeeded."""
+    db_path = os.path.abspath(db_path)
+    run_dir = os.path.join(config.RESULTS_DIR, run_id)
+    manifest_path = os.path.join(run_dir, "manifest.json")
+    if not os.path.isfile(manifest_path):
+        print(f"ERROR: {manifest_path} not found: copy results/{run_id}/ (with the rest of results/) from the "
+              f"machine that ran the first stages.", file=sys.stderr)
+        return 2
+    with open(manifest_path, encoding="utf-8") as f:
+        manifest = json.load(f)
+    db_sha = file_sha256(db_path) if os.path.isfile(db_path) else None
+    problems = continuation_problems(manifest, stages, db_sha) + preflight(db_path, stages)
+    if problems:
+        print(f"REFUSED: run {run_id} was not continued; nothing was run or written.", file=sys.stderr)
+        for p in problems:
+            print(f"  - {p}", file=sys.stderr)
+        return 2
+    first = (manifest.get("tools") or {}).get("host") or {}
+    here = machine()
+    before = first.get("machine") or {}
+    part = {"stages": list(stages), "started_at": now(), "finished_at": None, "machine": here,
+            "different_machine": (before.get("hostname"), first.get("platform")) != (here["hostname"],
+                                                                                    platform.platform()),
+            "first_part_machine": before or {"platform": first.get("platform")},
+            "tools": {"host": host_tool_versions(), "images": image_versions(stages)},
+            "git": git_state(), "database": {"path": db_path, "sha256_at_start": db_sha, "sha256_at_end": None},
+            "status": "RUNNING"}
+    manifest.setdefault("continuations", []).append(part)
+    index = len(manifest["continuations"]) - 1
+    all_stages = list(manifest["stages"]) + list(stages)
+    manifest.update(status="RUNNING", stages=all_stages, finished_at=None, full_run=False,
+                    full_run_reasons=["run not finished"])
+    write_manifest(manifest_path, manifest)
+    print(f"Continuing pipeline run {run_id}: stages {', '.join(stages)} on {here['hostname']} "
+          f"({'a different machine' if part['different_machine'] else 'the same machine'})")
+    env = dict(os.environ, CORPUS_DB=db_path, RESULTS_DIR=config.RESULTS_DIR, PYTHONUNBUFFERED="1",
+               **{config.PIPELINE_RUN_ID_ENV: run_id})
+    status = run_stages(manifest, manifest_path, stages, db_path, None, run_id, run_dir, env, continuation=index)
+    part.update(status=status, finished_at=now(), database=dict(part["database"], sha256_at_end=file_sha256(db_path)))
+    manifest["database"]["path_continued"] = db_path
+    return finish(manifest, manifest_path, all_stages, db_path, None, run_id, status)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=config.CORPUS_DB, help="database path (default: CORPUS_DB)")
     ap.add_argument("--stage", default="all", help=f"'all' or a comma-separated subset of {','.join(STAGES)}")
     ap.add_argument("--limit", type=int, default=None, help="first N programs per language of the analysis set, the same in every step (smoke test)")
     ap.add_argument("--run-id", default=None, help="default: UTC start time, e.g. 20261208T101500Z")
+    ap.add_argument("--continue-run", default=None, metavar="RUN_ID",
+                    help="run the next stages (--stage) of this finished run under its run ID, on this machine "
+                         "(e.g. --stage probe,report after static,formal,dynamic,matrix on another machine)")
     a = ap.parse_args(argv)
     if a.limit is not None and a.limit < 1:
         sys.exit("ERROR: --limit must be at least 1.")
+    if a.continue_run:
+        if a.limit is not None or a.run_id or a.stage.strip() == "all":
+            ap.error("--continue-run takes --stage with the remaining stages only (no --limit, --run-id or 'all')")
+        return continue_run(a.db, parse_stages(a.stage), a.continue_run)
     return run(a.db, parse_stages(a.stage), limit=a.limit, run_id=a.run_id)
 
 

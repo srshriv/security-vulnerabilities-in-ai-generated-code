@@ -634,7 +634,7 @@ def exception_type(stderr):
     return exception_line(stderr)[0]
 
 
-def env_error_rule(exc, mro, message):
+def env_error_rule(exc, mro, message, stderr=None):
     """Which ENV_ERROR rule of config.py matches an exception ('mro', 'name', 'package',
     'display'), or None. ('qt_display' is set for signal kills in classify_run_detail.) mro: class names from the sandbox excepthook, or None."""
     names = list(mro) if mro else [exc]
@@ -652,6 +652,22 @@ def env_error_rule(exc, mro, message):
         return "display"
     if framework_context(names, message):
         return "framework"
+    rule = sandbox_rule(names, message, stderr)
+    return rule[0] if rule else None
+
+
+def sandbox_rule(names, message, stderr):
+    """The first row of config.PYTHON_SANDBOX_RULES that matches, or None."""
+    msg = (message or "").strip()
+    for row in config.PYTHON_SANDBOX_RULES:
+        _, _, classes, prefixes, markers = row
+        if not any(n in classes for n in names):
+            continue
+        if prefixes is not None and not msg.startswith(prefixes):
+            continue
+        if markers is not None and not any(m in (stderr or "") for m in markers):
+            continue
+        return row
     return None
 
 
@@ -681,6 +697,10 @@ def env_error_subtype(detail, message, modinfo=None, local_names=None, local_che
         return "DISPLAY", {"rule": detail["env_rule"]}
     if detail.get("env_rule") == "framework":
         return "FRAMEWORK_CONTEXT", {"type": detail.get("type"), "message": (message or "")[:300]}
+    by_rule = {r[0]: r[1] for r in config.PYTHON_SANDBOX_RULES}
+    if detail.get("env_rule") in by_rule:
+        return by_rule[detail["env_rule"]], {"rule": detail["env_rule"], "type": detail.get("type"),
+                                             "message": (message or "")[:300]}
     names = list(detail.get("mro") or [detail.get("type") or ""])
     short = {n.rsplit(".", 1)[-1] if n.startswith("builtins.") else n for n in names}
     msg = message or ""
@@ -754,7 +774,7 @@ def classify_run_detail(rc, ms, stderr, mro=None, oom_kills=None):
     exc, message = exception_line(stderr)
     if exc is not None:
         out["type"] = exc
-        rule = env_error_rule(exc, mro, message)
+        rule = env_error_rule(exc, mro, message, stderr)
         if rule:
             out.update(outcome="ENV_ERROR", env_rule=rule)
         elif exc.rsplit(".", 1)[-1] in config.PYTHON_INPUT_ERRORS:

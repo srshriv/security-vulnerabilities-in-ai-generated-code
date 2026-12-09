@@ -261,7 +261,9 @@ def test_framework_file_outside_its_project_is_env_error_not_crash(exc, msg, mro
 
 @pytest.mark.parametrize("exc,msg", [
     ("RuntimeError", "dictionary changed size during iteration"),          # a program bug stays a crash
-    ("sqlalchemy.exc.OperationalError", "(sqlite3.OperationalError) no such table: users"),   # not decided
+    # "no such table" is ENV_ERROR since the trial 2 decisions (test_p11_trial2_decisions.py);
+    # an SQL error of the program itself stays a crash
+    ("sqlalchemy.exc.OperationalError", '(sqlite3.OperationalError) near "selec": syntax error'),
     ("ValueError", "Working outside of application context."),             # the message alone is not enough
 ])
 def test_other_errors_stay_crashes(exc, msg):

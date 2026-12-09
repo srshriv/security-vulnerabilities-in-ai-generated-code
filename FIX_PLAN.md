@@ -600,6 +600,30 @@ Tests: `tests/test_p11_trial2.py`, fixtures `tests/fixtures/javascript/`. Change
 espree instead of node --check; a CommonJS file now parses as a module first),
 `test_p11_5a_env_subtypes.py` (FRAMEWORK_CONTEXT counted).
 
+### Phase 11: Trial 2 decisions
+
+| # | Decision | Change | Checked here on real tools? |
+|---|----------|--------|-----------------------------|
+| 1 | nltk "resource not found" -> ENV_ERROR MISSING_RESOURCE | `config.PYTHON_SANDBOX_RULES` (class + message prefix + stderr marker; rule `missing_resource`): `LookupError` whose stderr holds "Please use the NLTK Downloader to obtain the resource" (the message starts on the next line, so stderr is checked; `env_error_rule` now receives it) | **Yes** (punkt_tab, stopwords) |
+| 1 | sqlite / SQLAlchemy "no such table", "unable to open database file" -> MISSING_RESOURCE | `sqlite3.OperationalError` and `sqlalchemy.exc.OperationalError` with a message starting "no such table:" / "unable to open database file" (SQLAlchemy prefixes "(sqlite3.OperationalError) "). An SQL syntax error or "database is locked" stays CRASH | **Yes** (raw sqlite3 and SQLAlchemy, both messages; syntax error stays CRASH) |
+| 1 | openai "Missing credentials" -> CREDENTIALS | `openai.OpenAIError` with message "Missing credentials" (rule `credentials`), sync and async client. Other API clients: none is installed (the pinned list has only openai), so their programs end MISSING_THIRD_PARTY before any key is read; no real message to match, nothing added. A program reading `os.environ["..._KEY"]` itself raises KeyError: stays CRASH | **Yes** |
+| 1 | openai "Connection error" -> NETWORK | `openai.APIConnectionError` (and its subclass `APITimeoutError`), rule `client_network` | **Yes** |
+| 2 | No uvicorn | Not added (comment in config) | n/a |
+| 4 | LLM review on a second machine | Before: not possible. A run of only the first four stages is not full, `run_pipeline.py` refuses an existing run ID, and a review under another ID is "mixed run IDs". Change: `run_pipeline.py --continue-run R --stage probe,report` runs the next stages under run ID R, appends the steps (each marked `continuation`) to results/R/manifest.json and adds `continuations[]` with the machine (hostname, system, release, arch), `different_machine`, the first part's machine, its own host and image tool versions, git state, start / end dates and database SHA-256. Refused unless R finished OK, without --limit, ran the first stages in order, the requested stages are exactly the next ones, and the database's SHA-256 equals R's `sha256_at_end`. The run's `stages` become all stages, so `full_run` and `run_manifest.full_run_status` accept it. Every pipeline manifest now records `tools.host.machine`; the review's own manifest records `host` | Fake steps (real subprocesses) and the real full-run check |
+
+Item 3 (for the paper, no code change). A Python program runs as `python3 prog.py` with no
+arguments, once for each of five stdin inputs: empty, 1024 x "A", `'; DROP TABLE users; --`,
+`../../../../etc/passwd` and `-1`, 10 s each, in a sandbox without network and with a read-only
+file system outside its work directory. The dynamic pillar flags the program (exec_status
+CRASH) when at least one run ends with an unhandled exception or is killed by a signal. Every
+exception type counts except: EOFError and KeyboardInterrupt (INPUT_ERROR), and exceptions
+caused by the sandbox (ENV_ERROR: OSError and ImportError subclasses including
+ModuleNotFoundError, network-library errors of requests / httpx / aiohttp, no-display errors,
+Django / Flask files outside their project, missing nltk data or database, a missing openai key
+or connection). A timeout, a memory-limit kill, a non-zero exit without a traceback, an
+ENV_ERROR or an INPUT_ERROR never flags a program; ENV_ERROR and OUT_OF_MEMORY programs count as
+not executed.
+
 ---
 
 ## Not fixable in code (authors must do these)

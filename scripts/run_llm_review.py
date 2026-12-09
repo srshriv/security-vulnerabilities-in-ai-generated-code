@@ -33,6 +33,7 @@ import csv
 import hashlib
 import json
 import os
+import platform
 import random
 import re
 import sys
@@ -560,7 +561,10 @@ def run(run_id=None, resume=None, limit=None):
                 "stratum_floor": config.REVIEW_STRATUM_FLOOR, "allocation": allocation,
                 "sample_csv": os.path.relpath(sample_csv, config.RESULTS_DIR), "pairs": pairs,
                 "asked": asked_pairs, "status_counts": counts, "prompt_sha256": sha, "config": run_config(),
-                "complete": complete, "finished_at": now(), "database": os.path.abspath(config.CORPUS_DB)}
+                "complete": complete, "finished_at": now(), "database": os.path.abspath(config.CORPUS_DB),
+                # the review may run on another machine than the pillars (trial 2 decision)
+                "host": {"hostname": platform.node(), "platform": platform.platform(), "arch": platform.machine(),
+                         "python": sys.version.split()[0]}}
     mpath = write_manifest(run_id, manifest)
     conn.execute("UPDATE llm_review_runs SET finished_at=?, complete=?, manifest_path=?, limit_n=? WHERE run_id=?",
                  (now(), complete, os.path.relpath(mpath, config.RESULTS_DIR), limit, run_id))

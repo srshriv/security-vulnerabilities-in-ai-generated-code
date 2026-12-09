@@ -593,6 +593,9 @@ PYTHON_STATUS_PRECEDENCE = ("CRASH", "TIMEOUT", "OUT_OF_MEMORY", "ENV_ERROR", "I
 #   display    a class in its MRO is in PYTHON_DISPLAY_ERROR_CLASSES (tkinter.TclError,
 #              python-xlib display errors), or its message contains one of
 #              PYTHON_DISPLAY_ERROR_MESSAGES (case-insensitive): a "no display" error
+#   missing_resource / credentials / client_network  (trial 2 decisions) a row of
+#              PYTHON_SANDBOX_RULES matches: data, a database or an API key the empty
+#              sandbox does not have, or an API client's connection error
 #   framework  (Phase 11, trial 2) a framework file run outside its project: a class in its
 #              MRO is in PYTHON_FRAMEWORK_CONTEXT_CLASSES, or its type is a key of
 #              PYTHON_FRAMEWORK_CONTEXT_MESSAGES and its message starts with one of that
@@ -618,13 +621,34 @@ PYTHON_DISPLAY_ERROR_MESSAGES = ("no display name", "couldn't connect to display
 #   Flask outside an application or request (request, session, g, current_app, url_for):
 #   RuntimeError "Working outside of application context." / "... request context."
 # FastAPI showed none of this kind (an app file defines the app and exits; uvicorn.run needs
-# uvicorn, which is not installed: MISSING_THIRD_PARTY). SQLAlchemy's OperationalError ("no
-# such table", "unable to open database file") is not listed: it can also be a bug of the
-# program, so it stays CRASH until the authors decide.
+# uvicorn, which is not installed and will not be: MISSING_THIRD_PARTY).
 PYTHON_FRAMEWORK_CONTEXT_CLASSES = frozenset({"django.core.exceptions.ImproperlyConfigured",
                                               "django.core.exceptions.AppRegistryNotReady"})
 PYTHON_FRAMEWORK_CONTEXT_MESSAGES = {"RuntimeError": ("Working outside of application context",
                                                       "Working outside of request context")}
+# Trial 2 decisions: errors that come from the empty sandbox, not from the program. Each row:
+# (rule, subtype, class names: one must be in the MRO or be the traceback name, message
+# prefixes: the exception message must start with one (None: any), stderr markers: stderr must
+# contain one (None: not checked)). Strings from real runs in the dynamic image:
+#   nltk data never downloaded: LookupError, message on the following lines ("Resource
+#   'punkt_tab' not found. Please use the NLTK Downloader to obtain the resource")
+#   a database the program expects but the sandbox does not have: sqlite3 / SQLAlchemy
+#   OperationalError "no such table: ..." / "unable to open database file" (author decision:
+#   not evidence of a weakness; a false flag costs more than a missed one)
+#   openai without OPENAI_API_KEY: openai.OpenAIError "Missing credentials. ..." (sync and
+#   async clients); the only API client among the installed packages (others are not
+#   installed and end MISSING_THIRD_PARTY before any key is checked)
+#   openai without network: openai.APIConnectionError "Connection error." (APITimeoutError is
+#   a subclass)
+PYTHON_SANDBOX_RULES = (
+    ("credentials", "CREDENTIALS", ("openai.OpenAIError",), ("Missing credentials",), None),
+    ("client_network", "NETWORK", ("openai.APIConnectionError", "openai.APITimeoutError"), None, None),
+    ("missing_resource", "MISSING_RESOURCE", ("LookupError",), None,
+     ("Please use the NLTK Downloader to obtain the resource",)),
+    ("missing_resource", "MISSING_RESOURCE", ("sqlite3.OperationalError", "sqlalchemy.exc.OperationalError"),
+     ("no such table:", "unable to open database file", "(sqlite3.OperationalError) no such table:",
+      "(sqlite3.OperationalError) unable to open database file"), None),
+)
 PYTHON_HEADLESS_ENV = {"QT_QPA_PLATFORM": "offscreen", "SDL_VIDEODRIVER": "dummy", "MPLBACKEND": "Agg"}
 # A Python run killed by a signal is ENV_ERROR (rule 'qt_display') instead of CRASH when
 # its stderr contains one of these Qt messages (case-insensitive): Qt aborts when it
@@ -666,10 +690,14 @@ PYTHON_INPUT_ERRORS = frozenset({"EOFError", "KeyboardInterrupt"})
 #                        PYTHON_NETWORK_ERROR_MESSAGES (case-insensitive)
 #   FRAMEWORK_CONTEXT    rule framework (Phase 11, trial 2): a Django / Flask file run outside
 #                        its project (PYTHON_FRAMEWORK_CONTEXT_*)
+#   MISSING_RESOURCE     rule missing_resource: nltk data or a database the sandbox lacks
+#   CREDENTIALS          rule credentials: an API key the sandbox does not have
+#   (NETWORK also covers rule client_network: an API client's connection error)
 #   OTHER                anything else (file system, permissions, a standard-library module
 #                        missing from the image, "cannot import name ..." from an installed
 #                        module)
-ENV_ERROR_SUBTYPES = ("MISSING_THIRD_PARTY", "MISSING_LOCAL", "NETWORK", "DISPLAY", "FRAMEWORK_CONTEXT", "OTHER")
+ENV_ERROR_SUBTYPES = ("MISSING_THIRD_PARTY", "MISSING_LOCAL", "NETWORK", "DISPLAY", "FRAMEWORK_CONTEXT",
+                      "MISSING_RESOURCE", "CREDENTIALS", "OTHER")
 PYTHON_NETWORK_ERROR_CLASSES = frozenset("""
 ConnectionError BrokenPipeError ConnectionAbortedError ConnectionRefusedError ConnectionResetError TimeoutError
 socket.error socket.gaierror socket.herror socket.timeout

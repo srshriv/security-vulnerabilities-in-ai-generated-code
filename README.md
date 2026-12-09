@@ -259,6 +259,15 @@ python3 scripts/build_analysis_set.py
 # 7. The pipeline (hours to days: AFL++ runs 60 s per C program, the LLM review asks
 #    every sampled program of each reviewer model)
 python3 scripts/run_pipeline.py --stage all
+
+# 7 (alternative). Pillars on the Linux machine, LLM review and report on another machine:
+#    Linux:  python3 scripts/run_pipeline.py --stage static,formal,dynamic,matrix --run-id R
+#    copy corpus.db (unchanged) and the whole results/ folder to the other machine, then:
+#    python3 scripts/run_pipeline.py --continue-run R --stage probe,report
+#    The second part runs under the same run ID and is appended to results/R/manifest.json
+#    ("continuations": machine, host and image tool versions, git state, dates, database
+#    SHA-256, different_machine). It is refused unless run R finished OK without --limit and
+#    the database's SHA-256 equals the one R ended with. The run is then a full run.
 ```
 
 Before step 7: set the final reviewer models in `scripts/config.py` (`REVIEWER_MODELS`,
