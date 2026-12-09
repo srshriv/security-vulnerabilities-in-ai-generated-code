@@ -27,6 +27,11 @@ def ids(conn, view):
     return {r[0] for r in conn.execute(f"SELECT program_id FROM {view}")}
 
 
+def compiles(conn):
+    tiers = ", ".join(f"'{t}'" for t in config.C_COMPILE_TIERS)
+    return {r[0] for r in conn.execute(f"SELECT program_id FROM analysis_set_c WHERE build_tier IN ({tiers})")}
+
+
 # ---------------------------------------------------------------- analysis_set
 
 def test_analysis_set_contents(db, tmp_path):
@@ -35,19 +40,22 @@ def test_analysis_set_contents(db, tmp_path):
     c = sqlite3.connect(db)
     in_set = ids(c, "analysis_set")
     assert in_set == fx.EXPECTED_ANALYSIS_SET
-    assert ids(c, "analysis_set_c_runnable") == fx.EXPECTED_C_RUNNABLE
+    # Phase 12: the single "runnable" view is replaced by build tiers (CBMC: any tier that compiles)
+    assert compiles(c) == fx.EXPECTED_C_RUNNABLE
+    assert not c.execute("SELECT 1 FROM sqlite_master WHERE name = 'analysis_set_c_runnable'").fetchone()
     # explicitly: N- and U-labelled, excluded, rejected, unlabelled rows are absent
     for absent in ("prog_000005", "prog_000006", "prog_000007", "rej_0000008", "prog_000009"):
         assert absent not in in_set
-    # non-compiling C is not runnable
-    assert "prog_000003" not in ids(c, "analysis_set_c_runnable")
+    # non-compiling C has tier NONE and is in no compile tier
+    assert "prog_000003" not in compiles(c)
+    assert c.execute("SELECT build_tier FROM analysis_set WHERE program_id='prog_000003'").fetchone()[0] == "NONE"
 
 
 def test_analysis_set_exposes_repaired_source_and_attributed_tool(db, tmp_path):
     assert run("build_analysis_set.py", db, tmp_path).returncode == 0
     c = sqlite3.connect(db)
     content, original, tool = c.execute(
-        "SELECT file_content, original_content, attributed_tool FROM analysis_set_c_runnable "
+        "SELECT file_content, original_content, attributed_tool FROM analysis_set_c "
         "WHERE program_id='prog_000002'").fetchone()
     assert content == fx.HEADERS + fx.C_NEEDS_HEADERS
     assert original == fx.C_NEEDS_HEADERS
@@ -105,7 +113,9 @@ def test_compile_check_backfills_repaired_source(db, tmp_path):
 
 
 def test_analysis_scripts_select_from_views_only():
-    allowed = {"filter_stage1.py", "compile_check.py", "rater_tool.py", "attrib.py", "build_analysis_set.py"}
+    # fetch_headers.py (Phase 12) fetches for every stage-1 C file, before the analysis set exists
+    allowed = {"filter_stage1.py", "compile_check.py", "rater_tool.py", "attrib.py", "build_analysis_set.py",
+               "fetch_headers.py"}
     pat = re.compile(r"stage1 *= *'PASSED'")
     offenders = []
     for p in glob.glob(os.path.join(SCRIPTS, "*")):

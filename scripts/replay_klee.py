@@ -50,6 +50,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
+import c_build
 import config
 import formal_common as fc
 import run_scope
@@ -88,11 +89,12 @@ def ktest_input(data):
     return args, objs.get(klee_seed_prep.STDIN_OBJECT, b"")
 
 
-def run_script(tests):
-    """Driver: one build, then every test case k with t<k>.stdin and t<k>_arg<i>.txt."""
-    cc = " ".join([config.REPLAY_CC, *config.REPLAY_CFLAGS])
+def run_script(tests, flags=()):
+    """Driver: one build, then every test case k with t<k>.stdin and t<k>_arg<i>.txt. flags: the
+    build tier's macros and include directories (Phase 12, c_build.Build.flags("replay"))."""
+    cc = " ".join([config.REPLAY_CC, *config.REPLAY_CFLAGS] + ([c_build.quote_flags(flags)] if flags else []))
     t = config.REPLAY_TIMEOUT_SECONDS
-    body = [f"{cc} prog.c -o prog >build.log 2>&1", "echo $? >build.rc", "[ \"$(cat build.rc)\" = 0 ] || exit 0"]
+    body = [f"{cc} prog.c -o prog {c_build.quote_flags(config.C_LINK_LIBS)} >build.log 2>&1", "echo $? >build.rc", "[ \"$(cat build.rc)\" = 0 ] || exit 0"]
     for k, (_, n_args) in enumerate(tests):
         load = " ".join(f'a{i}=$(cat t{k}_arg{i}.txt; echo x); a{i}=${{a{i}%x}};' for i in range(n_args))
         argv = " ".join(f'"$a{i}"' for i in range(n_args))
@@ -129,8 +131,11 @@ def outcome(files, k):
     return "NO_REPORT", None
 
 
-def analyse_program(run_id, pid, source, entry, image=None):
+def analyse_program(run_id, pid, source, entry, image=None, build=None):
     base = {"program_id": pid, "status": None, "reason": None, "summary": None, "details": None, "sandbox_errors": 0}
+    if build is not None and not build.allows("replay"):
+        return dict(base, status="NOT_REPLAYED",
+                    reason=f"NOT_LINKABLE: {build.describe('replay')}: the program does not link (KLEE did not run)")
     if entry == "functions":
         return dict(base, status="NOT_REPLAYED", reason="KLEE ran per function harness; harness test cases "
                                                         "are not replayed")
@@ -157,14 +162,16 @@ def analyse_program(run_id, pid, source, entry, image=None):
     if not plan:
         return dict(base, status="HARNESS_ERROR", reason=f"UNDECODABLE: no test case could be decoded: "
                                                           f"{'; '.join(problems)[:1500]}", details=details)
-    files["run.sh"] = run_script([(p["test"], len(p["args"])) for p in plan])
+    files["run.sh"] = run_script([(p["test"], len(p["args"])) for p in plan],
+                                 build.flags("replay") if build is not None else ())
     outputs = ("build.rc", "build.log") + tuple(
         f"t{k}{ext}" for k in range(len(plan)) for ext in
         [".rc", ".err"] + [f".r{r}.{x}" for r in range(1, config.SIGNAL_RERUNS + 1) for x in ("rc", "err")])
     r = sandbox.run(image or config.FORMAL_SANDBOX_IMAGE, ["sh", "run.sh"], files,
                     timeout=config.REPLAY_BUILD_TIMEOUT_SECONDS
                     + len(plan) * (1 + config.SIGNAL_RERUNS) * (config.REPLAY_TIMEOUT_SECONDS + 3) + 10,
-                    outputs=outputs, env=config.REPLAY_ENV)
+                    outputs=outputs, env=config.REPLAY_ENV,
+                    **({"volumes": build.volumes} if build is not None and build.volumes else {}))
     out_dir = os.path.join(config.formal_run_dir(run_id), "klee_replay", pid)
     os.makedirs(out_dir, exist_ok=True)
     sandbox.write_outputs(r, out_dir)
@@ -202,7 +209,10 @@ def analyse_program(run_id, pid, source, entry, image=None):
 def load(db_path, limit):
     conn = config.connect(db_path, read_only=True)
     run_id = fc.current_run(conn)
-    src = dict(fc.runnable_sources(conn))
+    allowed, _, builds = fc.c_programs(conn, "cbmc")
+    src = dict(allowed)
+    LOADED_BUILDS.clear()
+    LOADED_BUILDS.update(builds)
     rows = conn.execute("SELECT program_id, cbmc_entry FROM formal_results WHERE run_id=? "
                         "AND cbmc_status != 'NOT_RUN' ORDER BY program_id", (run_id,)).fetchall()
     rows = run_scope.keep(rows, run_scope.scope_set(conn, limit, "C"))
@@ -210,9 +220,14 @@ def load(db_path, limit):
     progs = []
     for pid, entry in rows:
         if pid not in src:
-            sys.exit(f"ERROR: {pid} is not in {config.ANALYSIS_SET_C_RUNNABLE}; re-run run_cbmc_batch.py.")
+            sys.exit(f"ERROR: {pid}'s build tier no longer compiles (or it left the analysis set); "
+                     f"re-run run_cbmc_batch.py.")
         progs.append((pid, src[pid] or "", entry))
     return run_id, progs
+
+
+# Builds of the analysis set's C programs read by load() (Phase 12), for main().
+LOADED_BUILDS = {}
 
 
 def store(db_path, run_id, results, reset):
@@ -260,8 +275,10 @@ def main(argv=None):
         shutil.rmtree(root)
     os.makedirs(root)
     print(f"Replaying KLEE error test cases of {len(progs)} programs of formal run {run_id}")
-    with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
-        results = list(ex.map(lambda p: analyse_program(run_id, *p), progs))
+    builds = {p[0]: LOADED_BUILDS[p[0]] for p in progs if p[0] in LOADED_BUILDS}
+    with c_build.header_mount([b for b in builds.values() if b.allows("replay")], image=image, use="replay"):
+        with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
+            results = list(ex.map(lambda p: analyse_program(run_id, *p, build=builds.get(p[0])), progs))
     store(a.db, run_id, results, reset=a.replace)
     counts = {}
     for r in results:

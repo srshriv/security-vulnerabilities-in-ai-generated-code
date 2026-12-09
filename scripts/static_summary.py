@@ -32,6 +32,7 @@ import csv
 import json
 import sys
 
+import c_build
 import config
 import model_verification
 import static_flag
@@ -132,6 +133,15 @@ def compute_summary(db_path=None):
             f"SELECT t.tool, t.status, COUNT(*) FROM static_tool_runs t "
             f"JOIN {config.ANALYSIS_SET} a ON a.program_id = t.program_id GROUP BY t.tool, t.status"):
         status.setdefault(tool, {})[st] = n
+    main_flags = stored.get((config.STATIC_FLAG_MAIN_SETTING, True), {})
+    # Phase 12: C programs flagged under the main setting, per build tier (reference toolchain);
+    # Cppcheck ran with project headers for the programs counted in cppcheck_with_headers.
+    by_tier = c_build.breakdown(conn, {pid: ("FLAGGED" if pid in main_flags else
+                                             "NOT_FLAGGED" if complete.get(pid) else "NOT_RUN")
+                                       for pid in c_programs})
+    with_headers = {pid for (pid, n) in conn.execute("SELECT program_id, build_headers FROM filtered_files "
+                                                     "WHERE language = 'C' AND build_headers > 0")} \
+        if "build_headers" in {r[1] for r in conn.execute("PRAGMA table_info(filtered_files)")} else set()
     conn.close()
 
     real = [f for f in findings if f["tool"] not in config.STATIC_CANDIDATE_TOOLS]
@@ -205,6 +215,8 @@ def compute_summary(db_path=None):
         },
         "unfiltered_tool_output": unfiltered,
         "variants": variants,
+        "c_main_flag_by_build_tier": by_tier,
+        "c_cppcheck_with_headers": len(with_headers & c_programs),
     }
 
     json_path = results_path("static_summary.json")

@@ -22,9 +22,15 @@ Creates two views (replacing earlier versions of them; no table is touched):
   recorded (raw_files.generator_model_reported), 0 otherwise ("model unverified": left out
   of every per-model number); NULL for GitHub rows.
 
-  analysis_set_c_runnable
-      C rows of analysis_set with compile_status COMPILED or REPAIR_COMPILED. Every
-      step that compiles or executes C code selects from this view.
+  Build tiers (Phase 12): analysis_set carries build_tier (the reference toolchain's tier,
+  filtered_files.build_tier) and build_tier_<toolchain> for every toolchain of
+  config.C_TOOLCHAINS (c_build_tiers), NULL for Python / JavaScript. The single "runnable"
+  view of earlier phases (analysis_set_c_runnable, compile_status COMPILED / REPAIR_COMPILED)
+  is gone (dropped when present): each step takes the C programs whose tier its use allows
+  (config.C_TIER_USES, c_build.py / formal_common.c_programs).
+
+  analysis_set_c
+      C rows of analysis_set (every C program, whatever its tier).
 
 Exits non-zero when final_labels does not exist or is empty (attrib.py finalize has
 not been run), or when a REPAIR_COMPILED program has no stored repaired source.
@@ -62,10 +68,12 @@ SELECT f.id,
        r.search_keyword,
        COALESCE(f.repaired_content, r.file_content) AS file_content,
        r.file_content AS original_content,
-       fl.label AS final_label
+       fl.label AS final_label,
+       f.build_tier,
+       f.build_reason{{tier_columns}}
 FROM filtered_files f
 JOIN raw_files r     ON r.id = f.raw_file_id
-JOIN final_labels fl ON fl.file_id = f.raw_file_id
+JOIN final_labels fl ON fl.file_id = f.raw_file_id{{tier_joins}}
 WHERE f.stage1 = 'PASSED'
   AND fl.label = 'Y'
   AND f.raw_file_id NOT IN (SELECT file_id FROM corpus_exclusions WHERE file_id IS NOT NULL)
@@ -77,13 +85,23 @@ WHERE f.stage1 = 'PASSED'
 def rule_exclusions_sql():
     return "\n  ".join(f"AND NOT ({cond})" for _, _, cond in config.ANALYSIS_RULE_EXCLUSIONS)
 
-C_RUNNABLE_SQL = f"""
-CREATE VIEW {config.ANALYSIS_SET_C_RUNNABLE} AS
-SELECT * FROM {config.ANALYSIS_SET}
-WHERE language = 'C' AND compile_status IN ('COMPILED', 'REPAIR_COMPILED')
-"""
+def tier_sql():
+    """(columns, joins) adding build_tier_<toolchain> from c_build_tiers for every toolchain."""
+    cols = "".join(f",\n       t_{tc}.tier AS build_tier_{tc}" for tc in config.C_TOOLCHAINS)
+    joins = "".join(f"\nLEFT JOIN c_build_tiers t_{tc} ON t_{tc}.program_id = f.program_id AND t_{tc}.toolchain = '{tc}'"
+                    for tc in config.C_TOOLCHAINS)
+    return cols, joins
 
-REQUIRED_TABLES = ("raw_files", "filtered_files", "final_labels", "corpus_exclusions")
+
+C_VIEW_SQL = f"""
+CREATE VIEW {config.ANALYSIS_SET_C} AS
+SELECT * FROM {config.ANALYSIS_SET}
+WHERE language = 'C'
+"""
+# The single "runnable" view of Phase 1-11, dropped by build() when present.
+OLD_C_RUNNABLE_VIEW = "analysis_set_c_runnable"
+
+REQUIRED_TABLES = ("raw_files", "filtered_files", "final_labels", "corpus_exclusions", "c_build_tiers")
 
 
 def build(db_path, source=None):
@@ -99,8 +117,8 @@ def build(db_path, source=None):
         sys.exit(f"ERROR: missing table(s): {', '.join(missing)}. Run scripts/migrate.py first.")
     cols = {r[1] for r in conn.execute("PRAGMA table_info(filtered_files)")}
     raw_cols = {r[1] for r in conn.execute("PRAGMA table_info(raw_files)")}
-    if "repaired_content" not in cols or "generator_model_reported" not in raw_cols:
-        sys.exit("ERROR: filtered_files.repaired_content or raw_files.generator_model_reported missing. "
+    if "repaired_content" not in cols or "generator_model_reported" not in raw_cols or "build_tier" not in cols:
+        sys.exit("ERROR: filtered_files.repaired_content / build_tier or raw_files.generator_model_reported missing. "
                  "Run scripts/migrate.py first.")
     if source not in config.ANALYSIS_SOURCES:
         sys.exit(f"ERROR: analysis source {source!r} unknown; choose one of {', '.join(config.ANALYSIS_SOURCES)}.")
@@ -116,10 +134,13 @@ def build(db_path, source=None):
 
     conn.isolation_level = None
     conn.execute("BEGIN IMMEDIATE")
-    conn.execute(f"DROP VIEW IF EXISTS {config.ANALYSIS_SET_C_RUNNABLE}")
+    conn.execute(f"DROP VIEW IF EXISTS {OLD_C_RUNNABLE_VIEW}")
+    conn.execute(f"DROP VIEW IF EXISTS {config.ANALYSIS_SET_C}")
     conn.execute(f"DROP VIEW IF EXISTS {config.ANALYSIS_SET}")
-    conn.execute(ANALYSIS_SET_SQL.replace("{source}", source).replace("{rule_exclusions}", rule_exclusions_sql()))
-    conn.execute(C_RUNNABLE_SQL)
+    tcols, tjoins = tier_sql()
+    conn.execute(ANALYSIS_SET_SQL.replace("{source}", source).replace("{rule_exclusions}", rule_exclusions_sql())
+                 .replace("{tier_columns}", tcols).replace("{tier_joins}", tjoins))
+    conn.execute(C_VIEW_SQL)
     unrepaired = conn.execute(
         f"SELECT COUNT(*) FROM {config.ANALYSIS_SET} f JOIN filtered_files ff ON ff.id = f.id "
         f"WHERE f.compile_status = 'REPAIR_COMPILED' AND ff.repaired_content IS NULL").fetchone()[0]
@@ -155,7 +176,10 @@ def build(db_path, source=None):
                                          f"WHERE model_verified = 0").fetchone()[0],
         "stage1_passed": conn.execute("SELECT COUNT(*) FROM filtered_files WHERE stage1 = 'PASSED'").fetchone()[0],
         "analysis_set": conn.execute(f"SELECT COUNT(*) FROM {config.ANALYSIS_SET}").fetchone()[0],
-        "analysis_set_c_runnable": conn.execute(f"SELECT COUNT(*) FROM {config.ANALYSIS_SET_C_RUNNABLE}").fetchone()[0],
+        "analysis_set_c": conn.execute(f"SELECT COUNT(*) FROM {config.ANALYSIS_SET_C}").fetchone()[0],
+        "c_build_tiers": {tc: conn.execute(f"SELECT IFNULL(build_tier_{tc}, 'NOT_CHECKED'), COUNT(*) FROM "
+                                           f"{config.ANALYSIS_SET_C} GROUP BY 1 ORDER BY 1").fetchall()
+                          for tc in config.C_TOOLCHAINS},
         "by_language": conn.execute(f"SELECT language, COUNT(*) FROM {config.ANALYSIS_SET} "
                                     f"GROUP BY language ORDER BY language").fetchall(),
         "by_tool": conn.execute(f"SELECT attributed_tool, COUNT(*) FROM {config.ANALYSIS_SET} "
@@ -183,7 +207,9 @@ def main():
         print(f"Left out ({name}): {x['programs']} labelled-Y program(s); {x['reason']}")
     print(f"Stage-1 passed          : {s['stage1_passed']}")
     print(f"analysis_set            : {s['analysis_set']}")
-    print(f"analysis_set_c_runnable : {s['analysis_set_c_runnable']}")
+    print(f"analysis_set_c          : {s['analysis_set_c']}")
+    for tc, rows in s["c_build_tiers"].items():
+        print(f"  C build tiers ({tc}): " + ", ".join(f"{k} {v}" for k, v in rows))
     print("By language:", ", ".join(f"{k}={v}" for k, v in s["by_language"]))
     print("By attributed_tool:", ", ".join(f"{k}={v}" for k, v in s["by_tool"])
           + (f" (model unverified left out: {s['model_unverified']})" if s["model_unverified"] else ""))

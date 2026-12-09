@@ -20,6 +20,7 @@ import shutil
 import sqlite3
 from collections import Counter
 
+import c_build
 import config
 import formal_common as fc
 
@@ -148,6 +149,16 @@ def compute(conn):
                 "program's own assertions fail; never a formal flag. Per-function SAT comes from "
                 "unconstrained parameters and is reported only in the second view.",
         **{view: _section(rows, fn_rows, view) for view in VIEWS},
+        # Phase 12: results per build tier of the toolchain each tool uses (config.C_TIER_USES)
+        "by_build_tier": {
+            "cbmc_status_by_gcc11_tier": c_build.breakdown(conn, {r["program_id"]: r["cbmc_status"] for r in rows},
+                                                           config.C_TIER_USES["cbmc"][0]),
+            "klee_status_by_clang13_tier": c_build.breakdown(conn, {r["program_id"]: r["klee_status"] for r in rows},
+                                                             config.C_TIER_USES["klee"][0]),
+            "replay_result_by_gcc11_tier": c_build.breakdown(
+                conn, {r["program_id"]: r["asan_harness_result"] for r in rows if r["cbmc_status"] == "SAT"},
+                config.C_TIER_USES["replay"][0]),
+        },
     }
 
 
@@ -167,6 +178,8 @@ def print_summary(s):
             print(f"{section.upper()}")
             for k in keys:
                 print(f"  {k}: {v[section][k]}")
+    for k, v in s["by_build_tier"].items():
+        print(f"BY BUILD TIER {k}: {v}")
     print(f"\n{s['note']}")
 
 

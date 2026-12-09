@@ -33,6 +33,11 @@ Per language:
     pillar_agreement       programs with two or more flagged pillars, and how many of them
                            agree on a CWE family (cwe_families.json)
   by_attributed_tool       the same per attributed tool
+  build_tiers (C only, Phase 12): C programs per build tier (pillar_matrix.build_tier, reference
+                           toolchain) and per toolchain
+  sensitivity_build_tiers (C only): the whole C block recomputed on the programs whose build tier
+                           is in config.C_SENSITIVITY_TIERS (ALONE, ALONE_GNU: no project headers,
+                           links by itself), a sensitivity check of the main results
 LLM security review (llm_review): newest complete review run, per reviewer model: asked /
 answered / parsed, and per ground-truth level overconfidence, ECE and Brier, overall and by
 vendor relation (metrics.review_by_reviewer, the same definitions as llm_review_summary.py).
@@ -176,6 +181,26 @@ def language_block(rows, language):
     return out
 
 
+def c_build_tiers(rows):
+    """{"reference": {tier: n}, toolchain: {tier: n}} of C rows (NOT_CHECKED: no tier)."""
+    out = {"reference_toolchain": config.C_REFERENCE_TOOLCHAIN,
+           "reference": _count(r.get("build_tier") or "NOT_CHECKED" for r in rows)}
+    for tc in config.C_TOOLCHAINS:
+        out[tc] = _count((json.loads(r["build_tiers"]).get(tc) if r.get("build_tiers") else None) or "NOT_CHECKED"
+                         for r in rows)
+    return out
+
+
+def sensitivity_block(rows):
+    """The C language block restricted to build tiers config.C_SENSITIVITY_TIERS."""
+    sub = [r for r in rows if r.get("build_tier") in config.C_SENSITIVITY_TIERS]
+    return {"tiers": list(config.C_SENSITIVITY_TIERS), "programs": len(sub), "programs_left_out": len(rows) - len(sub),
+            "block": language_block(sub, "C") if sub else NA_EMPTY}
+
+
+NA_EMPTY = "NO_PROGRAMS"
+
+
 def compute(rows, unverified=frozenset()):
     """{language: block} with by_attributed_tool, from pillar_matrix rows (dicts). Programs in
     `unverified` (model unverified synthetic programs) count in the language block but are
@@ -188,6 +213,9 @@ def compute(rows, unverified=frozenset()):
         b["model_unverified_excluded"] = n_out
         b["by_attributed_tool"] = {str(t): language_block([r for r in mrows if r["model"] == t], lang)
                                    for t in sorted({r["model"] for r in mrows}, key=str)}
+        if lang == "C":
+            b["build_tiers"] = c_build_tiers(lrows)
+            b["sensitivity_build_tiers"] = sensitivity_block(lrows)
         out[lang] = b
     return out
 
@@ -278,6 +306,12 @@ def compute_headline_metrics():
         print(f"\n{lang}: {b['programs']} programs, pillars {', '.join(b['pillars'])}")
         for variant, v in b["variants"].items():
             print(f"  [{variant}] classification {v['classification']}")
+        if lang == "C":
+            sb = b["sensitivity_build_tiers"]
+            print(f"  build tiers ({config.C_REFERENCE_TOOLCHAIN}): {b['build_tiers']['reference']}")
+            print(f"  sensitivity (tiers {', '.join(sb['tiers'])} only): {sb['programs']} programs"
+                  + (f", classification {sb['block']['variants']['whole_program']['classification']}"
+                     if isinstance(sb["block"], dict) else ""))
     print(model_verification.note(n_unverified, "per attributed tool numbers and vendor-relation groups"))
     print(f"\nSaved {json_path}\n      {model_path}\n      {csv_path}")
     print("=" * 100)

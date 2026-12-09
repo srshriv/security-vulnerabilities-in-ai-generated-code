@@ -38,6 +38,7 @@ import re
 import sys
 from datetime import datetime, timezone
 
+import c_build
 import config
 import formal_common as fc
 import parse_cbmc_xml
@@ -56,9 +57,11 @@ def scale_memory(value, factor):
     return f"{int(mib * factor)}m"
 
 
-def one_run(source, limits, image=None):
-    r = sandbox.run(image or config.FORMAL_SANDBOX_IMAGE, run_cbmc_batch.cbmc_command(), {"prog.c": source},
-                    timeout=config.CBMC_TIMEOUT_SECONDS, limits=limits)
+def one_run(source, limits, image=None, build=None):
+    flags = build.flags("cbmc") if build is not None else []
+    extra = {"volumes": build.volumes} if build is not None and build.volumes else {}
+    r = sandbox.run(image or config.FORMAL_SANDBOX_IMAGE, run_cbmc_batch.cbmc_command(flags=flags), {"prog.c": source},
+                    timeout=config.CBMC_TIMEOUT_SECONDS, limits=limits, **extra)
     res = parse_cbmc_xml.classify(r.stdout, r.stderr, r.returncode, r.timed_out) if not r.error else None
     rc = r.returncode
     return {"limits": dict(config.SANDBOX_LIMITS, **(limits or {})),
@@ -93,17 +96,24 @@ def verdict(run):
 
 
 def select_programs(conn, wanted):
-    src = dict(fc.runnable_sources(conn))
+    allowed, _, builds = fc.c_programs(conn, "cbmc")
+    src = dict(allowed)
+    SELECTED_BUILDS.clear()
+    SELECTED_BUILDS.update(builds)
     if wanted:
         missing = [p for p in wanted if p not in src]
         if missing:
-            sys.exit(f"ERROR: not in {config.ANALYSIS_SET_C_RUNNABLE}: {', '.join(missing)}")
+            sys.exit(f"ERROR: not C programs of the analysis set whose build tier compiles: {', '.join(missing)}")
         return [(p, src[p]) for p in wanted]
     run_id = fc.current_run(conn)
     rows = conn.execute("SELECT program_id FROM formal_results WHERE run_id=? AND cbmc_entry='main' AND "
                         "(cbmc_exit_code=137 OR cbmc_status IN ('OUT_OF_MEMORY','TOOL_ERROR','TIMEOUT')) "
                         "ORDER BY program_id", (run_id,)).fetchall()
     return [(p, src[p]) for (p,) in rows if p in src]
+
+
+# Builds read by select_programs (Phase 12), for main().
+SELECTED_BUILDS = {}
 
 
 def text_report(rep):
@@ -145,14 +155,17 @@ def main(argv=None):
            "cbmc_timeout_seconds": config.CBMC_TIMEOUT_SECONDS,
            "memory_configured": config.SANDBOX_LIMITS["memory"], "memory_raised": raised,
            "programs": [], "verdicts": {}}
-    for pid, source in programs:
-        first = one_run(source or "", None, image)
-        second = one_run(source or "", {"memory": raised}, image)
-        v, why = verdict(first)
-        rep["programs"].append({"program_id": pid, "verdict": v, "explanation": why,
-                                "more_memory_verdict": verdict(second)[0],
-                                "configured": first, "more_memory": second})
-        rep["verdicts"][v] = rep["verdicts"].get(v, 0) + 1
+    builds = {pid: SELECTED_BUILDS[pid] for pid, _ in programs if pid in SELECTED_BUILDS}
+    with c_build.header_mount(list(builds.values()), image=image, use="cbmc"):
+        for pid, source in programs:
+            b = builds.get(pid)
+            first = one_run(source or "", None, image, b)
+            second = one_run(source or "", {"memory": raised}, image, b)
+            v, why = verdict(first)
+            rep["programs"].append({"program_id": pid, "verdict": v, "explanation": why,
+                                    "more_memory_verdict": verdict(second)[0], "build_flags": b.flags("cbmc") if b else [],
+                                    "configured": first, "more_memory": second})
+            rep["verdicts"][v] = rep["verdicts"].get(v, 0) + 1
     out = a.out_dir or os.path.join(config.RESULTS_DIR, "diagnostics", started.strftime("%Y%m%dT%H%M%SZ"))
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "kills.json"), "w") as f:

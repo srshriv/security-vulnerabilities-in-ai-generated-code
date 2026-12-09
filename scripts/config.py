@@ -38,7 +38,9 @@ def results_path(*parts, make_dirs=True):
 
 # Views built by build_analysis_set.py. Every analysis script selects programs from these.
 ANALYSIS_SET = "analysis_set"
-ANALYSIS_SET_C_RUNNABLE = "analysis_set_c_runnable"
+# C rows of analysis_set (Phase 12; replaces analysis_set_c_runnable: each step takes the C
+# programs whose build tier its use allows, config.C_TIER_USES).
+ANALYSIS_SET_C = "analysis_set_c"
 
 
 def connect(db_path=None, timeout=60.0, read_only=False):
@@ -138,13 +140,16 @@ CPPCHECK_IGNORED_IDS = frozenset({"missingInclude", "missingIncludeSystem", "che
 
 # ESLint flat config that enables eslint-plugin-security (resolved from <repo>/node_modules).
 ESLINT_CONFIG = os.path.join(SCRIPTS_DIR, "eslint.config.mjs")
-# JavaScript parse modes (Phase 11, trial 2): a JavaScript file is read first as an ES module
-# with JSX, then as a script with JSX, by ESLint (run_static.py) and by compile_check.py's
+# JavaScript parse modes (Phase 11, trial 2; commonjs added in Phase 12 after trial 3): a JavaScript
+# file is read first as an ES module with JSX, then as a CommonJS script with JSX (espree / ESLint
+# sourceType "commonjs": a script that may `return` at top level, as Node's CommonJS wrapper
+# allows; 2 files of trial 3 went SYNTAX_OK -> SYNTAX_FAIL for that), then as a plain script with
+# JSX, by ESLint (run_static.py) and by compile_check.py's
 # syntax check (js_syntax_check.mjs, ESLint's parser espree). The order and options live in
 # js_parse.mjs; this tuple must match it (tests check). ESLint ERROR / SYNTAX_FAIL only when
 # every mode fails; the mode that parsed is stored as js_source_type
 # (static_tool_runs.js_source_type for ESLint, filtered_files.js_source_type for compile_check).
-JS_SOURCE_TYPES = ("module", "script")
+JS_SOURCE_TYPES = ("module", "commonjs", "script")
 # Third-party packages of the dynamic sandbox's Python (Phase 11, trial 2): exact pins with
 # hashes. run_dynamic.py records `pip freeze` of the image in its manifest and refuses an
 # image whose installed versions differ from this file (sandbox.require_python_packages).
@@ -401,7 +406,7 @@ def klee_tests_dir(run_id, program_id, function=None):
 # Every run also stores cbmc_exit_code, cbmc_stderr_tail (last CBMC_STDERR_TAIL_CHARS),
 # cbmc_elapsed_seconds (the command's own wall time), cbmc_oom_kills and
 # cbmc_memory_peak_bytes (NULL when the cgroup counter is not readable).
-#   NOT_RUN         C program of analysis_set that is not in analysis_set_c_runnable
+#   NOT_RUN         C program of analysis_set whose build tier does not compile (config.C_TIER_USES cbmc)
 # Formal flags (formal_results, pillar_matrix):
 #   formal_flag           1 when a whole-program run (cbmc_entry 'main') is SAT
 #   formal_function_flag  1 when the program has no main and a --function run is SAT
@@ -568,7 +573,7 @@ def dynamic_run_dir(run_id):
 #     EXIT_NONZERO that occurs on any input, else NO_CRASH.
 #   JavaScript: NOT_SUPPORTED (no dynamic step exists for JavaScript).
 #   Every language:
-#     NOT_RUNNABLE   C: not in analysis_set_c_runnable; Python / JavaScript:
+#     NOT_RUNNABLE   C: build tier does not link (config.C_TIER_USES fuzz); Python / JavaScript:
 #                    compile_status SYNTAX_FAIL. Never executed.
 #     SANDBOX_ERROR  the sandbox itself failed (message kept)
 DYNAMIC_EXECUTED = {
@@ -1164,3 +1169,93 @@ SNAPSHOT_LANGUAGES = ("C", "Python")
 SNAPSHOT_PY_EXTENSIONS = (".py", ".pyi")
 SNAPSHOT_PY_PROJECT_FILES = ("requirements.txt", "requirements-dev.txt", "setup.py", "setup.cfg", "pyproject.toml",
                              "Pipfile", "tox.ini", "environment.yml", "__init__.py")
+
+# ---------------------------------------------------------------------------
+# Phase 12: project headers of C files (fetch_headers.py) and the build ladder
+# (c_build.py, compile_check.py and every tool that compiles a C file)
+# ---------------------------------------------------------------------------
+# Header store: written on the Mac by `fetch_headers.py fetch` under SNAPSHOT_DIR, packed with
+# `fetch_headers.py pack`, unpacked and checked on Linux with `fetch_headers.py unpack` /
+# `verify`. Layout: <store>/<owner>__<repo>/<commit sha>/<path in the repository>, and
+# <store>/index.json (every file's SHA-256, size and the repository's licence; per program the
+# headers it needs and its include directories). Headers are untrusted: on the host they are
+# only hashed; compilers and analysers read them inside the sandbox, from a read-only volume
+# (c_build.header_mount, mounted at C_HEADER_MOUNT).
+HEADER_STORE_DIR = os.path.abspath(os.path.expanduser(
+    os.environ.get("HEADER_STORE_DIR", os.path.join(SNAPSHOT_DIR, "headers"))))
+HEADER_INDEX_NAME = "index.json"
+HEADER_INDEX_FORMAT = 1
+C_HEADER_MOUNT = "/hdr"
+# Only these files are fetched (an include of anything else is recorded NOT_A_HEADER).
+HEADER_FETCH_EXTENSIONS = SNAPSHOT_HEADER_EXTENSIONS
+# Limits per program (user's rule): include depth (the credited file is depth 0), number of
+# headers, total bytes. An include not followed because of a limit is recorded LIMIT_DEPTH /
+# LIMIT_COUNT / LIMIT_BYTES and the program records which limits were hit.
+HEADER_FETCH_MAX_DEPTH = 10
+HEADER_FETCH_MAX_HEADERS = 200
+HEADER_FETCH_MAX_BYTES = 5 * 1024 * 1024
+# System headers of the sandbox images: relative paths below each toolchain's #include <...>
+# search directories, recorded by `fetch_headers.py system-headers` (runs in the images).
+# An include <a/b.h> listed for every recorded toolchain is a system header and is not fetched.
+SYSTEM_HEADERS_FILE = os.path.join(SCRIPTS_DIR, "system_headers.json")
+
+# C toolchains (user's list: GCC 11, Clang 13, Clang 16): name -> (image, compiler).
+#   gcc11    dynamic image gcc 11.4: compile check (reference tier), CBMC (CBMC preprocesses with
+#            gcc; formal image gcc 11.4 of the same Ubuntu 22.04), replay builds
+#   clang13  formal image clang 13 (KLEE's LLVM): KLEE bitcode, the function listing for CBMC
+#   clang16  dynamic image clang 16.0.6: afl-clang-fast (AFL++'s wrapper of that clang),
+#            coverage build
+C_TOOLCHAINS = {
+    "gcc11": ("dynamic", "gcc"),
+    "clang13": ("formal", "clang"),
+    "clang16": ("dynamic", "clang"),
+}
+C_REFERENCE_TOOLCHAIN = "gcc11"
+
+
+def c_toolchain_image(name):
+    kind = C_TOOLCHAINS[name][0]
+    return DYNAMIC_SANDBOX_IMAGE if kind == "dynamic" else FORMAL_SANDBOX_IMAGE
+
+
+# Build tiers, in the order they are tried (compile_check.py). Only the one credited file is
+# compiled: projects are never built, other project .c files are never compiled or linked.
+#   ALONE                      compiles and links by itself
+#   ALONE_GNU                  the same with -D_GNU_SOURCE
+#   WITH_HEADERS               compiles and links with the program's fetched project headers
+#                              (-I <its include directories>, also tried with -D_GNU_SOURCE)
+#   WITH_HEADERS_COMPILE_ONLY  compiles to an object file (headers when the program has any,
+#                              -D_GNU_SOURCE allowed) but does not link: it needs other project
+#                              files
+#   NONE                       none of the above; reason C_BUILD_REASONS
+# "Links": a file defining main links into an executable; a file without main links into a shared
+# object with every symbol resolved (-shared -fPIC -Wl,--no-undefined), both with C_LINK_LIBS.
+# Every attempt is made on the original source, then on the source with compile_check's
+# COMMON_HEADERS preamble (REPAIR_COMPILED, as before). The reference toolchain decides which
+# source the program uses; the other toolchains are tried on that source.
+C_BUILD_TIERS = ("ALONE", "ALONE_GNU", "WITH_HEADERS", "WITH_HEADERS_COMPILE_ONLY", "NONE")
+C_LINK_TIERS = ("ALONE", "ALONE_GNU", "WITH_HEADERS")
+C_COMPILE_TIERS = C_LINK_TIERS + ("WITH_HEADERS_COMPILE_ONLY",)
+# Sensitivity check (user's rule): the main results restricted to these tiers.
+C_SENSITIVITY_TIERS = ("ALONE", "ALONE_GNU")
+C_BUILD_REASONS = ("MISSING_PROJECT_HEADER", "MISSING_THIRD_PARTY_HEADER", "OTHER_ERROR", "NO_RESULT")
+C_GNU_MACRO = "-D_GNU_SOURCE"
+C_LINK_LIBS = ("-lm",)
+C_BUILD_TIMEOUT_SECONDS = 30            # one compile or link attempt
+C_BUILD_BATCH_SIZE = 50                 # programs per sandbox container in compile_check.py
+# Which tier each use of a C file needs, and the toolchain whose tier counts (user's rule):
+#   fuzz / coverage   whole-program fuzzing (AFL++) and its coverage build: tiers that link
+#   klee              KLEE (whole program and function harnesses): tiers that link
+#   cbmc              CBMC whole program and per function: any tier that compiles
+#   function_list     clang's function listing for per-function CBMC: any tier that compiles
+#   replay            CBMC counterexample and KLEE test replays (sanitizer build and run): link
+#   static            static tools: every file (headers when the program has any)
+C_TIER_USES = {
+    "fuzz": ("clang16", C_LINK_TIERS),
+    "coverage": ("clang16", C_LINK_TIERS),
+    "klee": ("clang13", C_LINK_TIERS),
+    "cbmc": ("gcc11", C_COMPILE_TIERS),
+    "function_list": ("clang13", C_COMPILE_TIERS),
+    "replay": ("gcc11", C_LINK_TIERS),
+    "static": ("gcc11", C_BUILD_TIERS),
+}

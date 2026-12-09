@@ -243,15 +243,19 @@ python3 scripts/attrib.py finalize --resolved disagreements.csv
 #    now holds Python 3.12.16, Node 22.24.0 and coverage 7.18.0; statuses from the old
 #    Python 3.10 / Node 12 are not valid, e.g. prog_000372 was SYNTAX_OK but fails under
 #    3.10). JavaScript is parsed with ESLint's parser (espree, from node_modules: run npm ci
-#    first) as an ES module with JSX, then as a script with JSX, the order ESLint uses
-#    (js_source_type); Node is not asked, since JavaScript has only the static pillar.
+#    first) as an ES module, then as CommonJS (top-level return allowed), then as a script,
+#    each with JSX, the order ESLint uses (js_source_type); Node is not asked, since
+#    JavaScript has only the static pillar.
+#    C files go through the build ladder (Phase 12, "C build ladder" below) with the
+#    project headers fetched on the Mac and unpacked here; --header-store names the
+#    unpacked store (default HEADER_STORE_DIR), --no-headers runs without it.
 #    Rebuild the dynamic image first (pinned Python packages, Phase 11 trial 2).
 #    Old -> new per file: results/compile_check/<time>/recompute.json. Exit 1 lists files
 #    without a result: run python3 scripts/compile_check.py again for those.
 #    This also stores repaired_content, so --backfill-repaired is no longer needed here.
-python3 scripts/compile_check.py --recompute
+python3 scripts/compile_check.py --recompute --header-store "$HEADER_STORE_DIR"
 
-# 6. Define the analysis set (views analysis_set, analysis_set_c_runnable). JavaScript-
+# 6. Define the analysis set (views analysis_set, analysis_set_c; build tiers per toolchain). JavaScript-
 #    labelled files ending .ts/.tsx/.mts/.cts are left out by a rule exclusion
 #    (config.ANALYSIS_RULE_EXCLUSIONS; corpus_exclusions is not written); the count is printed.
 python3 scripts/build_analysis_set.py
@@ -375,6 +379,55 @@ database's write lock for each query).
 Batch-2 rows imported before `import_v2.py` set `keyword_in_comment` get it with
 `python3 scripts/verify_comment_location.py --batch2` (only rows where it is NULL).
 
+### C build ladder (Phase 12)
+
+Only about 40% of the C files compiled by themselves (124 of 314 in trial 3), mostly because
+they include header files of their own project. **We do not build projects: only the one
+credited file is compiled**, alone or with its project's header files; no other source file of
+the project is ever fetched or compiled. Each C file gets a build tier per toolchain (gcc11 and
+clang16 in the dynamic image, clang13 in the formal image), the first of these that works:
+
+| Tier | Meaning |
+|------|---------|
+| `ALONE` | compiles and links by itself (a file without `main` links as a shared object with `-Wl,--no-undefined`) |
+| `ALONE_GNU` | the same with `-D_GNU_SOURCE` (e.g. `memmem`: GCC 11 accepts the implicit declaration, Clang 16 does not) |
+| `WITH_HEADERS` | compiles and links with the fetched project headers (`-I` paths) |
+| `WITH_HEADERS_COMPILE_ONLY` | compiles to an object file but does not link (it needs other project files) |
+| `NONE` | none of these; reason `MISSING_PROJECT_HEADER`, `MISSING_THIRD_PARTY_HEADER` or `OTHER_ERROR` |
+
+Every tool uses the tier, macros and include paths of the toolchain it compiles with
+(`config.C_TIER_USES`): AFL++ / coverage build and KLEE need a tier that links; CBMC
+(whole program and per function) takes any tier that compiles, `WITH_HEADERS_COMPILE_ONLY`
+included; Cppcheck runs on every file, with the headers when there are any (findings inside a
+header are dropped); Flawfinder, Semgrep and CodeQL read the file alone. Results are counted
+per tier in the matrix (`build_tier`, `build_tiers`), the summaries and the report; the main
+results are repeated for `ALONE` and `ALONE_GNU` only as a sensitivity check.
+
+Headers are fetched on the Mac (network) and copied to Linux as one archive. Headers are
+untrusted: on the host they are only read as text and hashed; compilers and analysers read
+them inside the sandbox from a read-only volume.
+
+```bash
+# On the Mac (network; corpus database read only, records in the staging database,
+# headers under SNAPSHOT_DIR/headers). Resumable: run it again after an interruption.
+python3 scripts/fetch_headers.py fetch            # C files that do not compile alone (--all: every stage-1 C file)
+python3 scripts/fetch_headers.py pack ~/headers.tar.gz   # also writes ~/headers.tar.gz.sha256
+
+# On Linux, after copying both files
+sha256sum -c headers.tar.gz.sha256
+python3 scripts/fetch_headers.py unpack headers.tar.gz --store "$HEADER_STORE_DIR"   # unpacks and verifies
+python3 scripts/fetch_headers.py verify --store "$HEADER_STORE_DIR"                  # any later time
+```
+
+Resolution of `#include "a/b.h"`: the including file's directory, then each parent up to the
+repository root, then a unique path in the tree ending in `/a/b.h` (several: the longest
+shared path prefix, recorded as ambiguous). `#include <a/b.h>` is skipped when every sandbox
+toolchain provides it (`scripts/system_headers.json`, from `fetch_headers.py system-headers`),
+else resolved like the quoted form. Limits per file: depth 10, 200 headers, 5 MB, each hit
+recorded. Headers not found are recorded as not in the project or as a third-party library
+that is not installed. Conditional includes (`#ifdef`) are not evaluated: every include line
+is followed.
+
 ### Attribution ratings
 
 ```bash
@@ -482,7 +535,9 @@ cases become AFL++ seeds (`klee_seed_prep.py`, `seed_type` klee / default).
 
 ### Dynamic (`run_dynamic.py`)
 
-C programs of `analysis_set_c_runnable`: `afl-clang-fast` build with ASan + UBSan (a failed
+C programs whose clang16 build tier links (ALONE, ALONE_GNU, WITH_HEADERS; the others are
+`NOT_RUNNABLE` with the tier as the reason): `afl-clang-fast` build, with the tier's macros and
+include paths, with ASan + UBSan (a failed
 build is `BUILD_FAILED`; never built without sanitizers), `NO_ENTRY_POINT` without `main`,
 `afl-fuzz -V 60` on stdin, replay of seeds, crash and hang inputs with symbolized sanitizer
 output. A replay killed by a signal without a sanitizer report is never a crash: it is run

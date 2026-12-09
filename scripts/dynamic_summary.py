@@ -37,6 +37,7 @@ import shutil
 import sqlite3
 import sys
 
+import c_build
 import config
 import dynamic_common as dc
 import formal_common as fc
@@ -193,6 +194,9 @@ def summarize(db_path, run_id=None):
     in_run = {}
     for r in rows:
         in_run[r["language"]] = in_run.get(r["language"], 0) + 1
+    # Phase 12: C exec_status per build tier of the fuzzing toolchain (config.C_TIER_USES "fuzz")
+    c_by_tier = c_build.breakdown(conn, {r["program_id"]: r["exec_status"] for r in rows if r["language"] == "C"},
+                                  config.C_TIER_USES["fuzz"][0])
     conn.close()
 
     languages = sorted({r["language"] for r in rows} | set(json.loads(run["languages"])))
@@ -207,6 +211,8 @@ def summarize(db_path, run_id=None):
         b["model_unverified_excluded"] = len(lrows) - len(mrows)
         b["by_attributed_tool"] = {str(t): block([r for r in mrows if r["attributed_tool"] == t], lang)
                                    for t in sorted({r["attributed_tool"] for r in mrows}, key=str)}
+        if lang == "C":
+            b["exec_status_by_build_tier"] = c_by_tier
         summary["languages"][lang] = b
     summary["model_unverified_excluded"] = sum(b["model_unverified_excluded"] for b in summary["languages"].values())
     return summary

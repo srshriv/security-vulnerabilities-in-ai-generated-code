@@ -54,6 +54,7 @@ import hashlib
 import io
 import json
 import os
+import posixpath
 import shutil
 import subprocess
 import sys
@@ -62,6 +63,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
+import c_build
 import config
 from cwe_util import cwe_from_text, program_id_from_path, sarif_rule_cwes, semgrep_cwe
 import run_scope
@@ -226,10 +228,11 @@ def parse_eslint(text, pid, cwe_map=None):
     return "OK", out, None
 
 
-def parse_cppcheck(text, pid):
+def parse_cppcheck(text, pid, only_own_file=False):
     """cppcheck --xml --xml-version=2 (its stderr) -> (status, findings, error_text). The CWE is
     cppcheck's own (attribute cwe); messages about cppcheck itself (config.CPPCHECK_IGNORED_IDS)
-    are left out."""
+    are left out. only_own_file (Phase 12, run with project headers): findings located in another
+    file than src/<pid>.c (a project header) are left out: only the credited file is analysed."""
     try:
         root = ET.fromstring(text)
     except ET.ParseError as e:
@@ -246,6 +249,8 @@ def parse_cppcheck(text, pid):
         cwe = f"CWE-{int(cwe_attr)}" if cwe_attr and cwe_attr.isdigit() and int(cwe_attr) > 0 else None
         loc = e.find("location")
         line = loc.get("line") if loc is not None else None
+        if only_own_file and (loc is None or posixpath.basename(loc.get("file") or "") != f"{pid}.c"):
+            continue
         out.append(finding(pid, "Cppcheck", loc.get("file") if loc is not None else None,
                            int(line) if line and line.isdigit() else None, rid, cwe, e.get("severity"),
                            e.get("verbose") or e.get("msg"), cwe_native=cwe,
@@ -510,8 +515,8 @@ def run_per_file(tool, tools, pid, src, raw_dir, corrections):
 
 def run_eslint(path, pid, src, raw_dir, timeout):
     """ESLint on one JavaScript file, first as an ES module with JSX, then (only when that does
-    not parse) as a script with JSX (config.JS_SOURCE_TYPES, js_parse.mjs). ERROR only when no
-    mode parses. The record's js_source_type is the mode that parsed. Raw output: <pid>.json
+    not parse) as CommonJS, then as a script, each with JSX (config.JS_SOURCE_TYPES, js_parse.mjs).
+    ERROR only when no mode parses; its error text keeps every mode's message. The record's js_source_type is the mode that parsed. Raw output: <pid>.json
     (the mode used, or the last one tried), plus <pid>.<mode>.json for a mode that failed."""
     errors = {}
     raw = os.path.join(raw_dir, "ESLint", f"{pid}.json")
@@ -630,11 +635,14 @@ def c_per_file_script():
 mkdir -p out/Flawfinder out/Cppcheck
 {sandbox.OOM_COUNTER_SH}for f in src/*.c; do
   b=$(basename "$f" .c)
+  set --
+  # Phase 12: -I <project header directories> of programs with headers (read-only volume)
+  [ -f "flags/$b.sh" ] && . "./flags/$b.sh"
   o=$(sb_oom)
   timeout -k 5 {t} flawfinder --csv "$f" >out/Flawfinder/$b.csv 2>out/Flawfinder/$b.err
   echo $? >out/Flawfinder/$b.rc; echo "$o $(sb_oom)" >out/Flawfinder/$b.oom
   o=$(sb_oom)
-  timeout -k 5 {t} cppcheck --enable={config.CPPCHECK_ENABLE} --language=c --xml --xml-version=2 --quiet "$f" \
+  timeout -k 5 {t} cppcheck --enable={config.CPPCHECK_ENABLE} --language=c --xml --xml-version=2 --quiet "$@" "$f" \
     >out/Cppcheck/$b.log 2>out/Cppcheck/$b.xml
   echo $? >out/Cppcheck/$b.rc; echo "$o $(sb_oom)" >out/Cppcheck/$b.oom
 done
@@ -674,21 +682,31 @@ def _tail(files, name, n=2000):
     return (files.get(name) or b"").decode("utf-8", "replace").strip()[-n:]
 
 
-def run_c_sandbox(programs_c, tools_c, raw_dir, image=None):
+def run_c_sandbox(programs_c, tools_c, raw_dir, image=None, builds=None):
     """Flawfinder and Cppcheck (per file), Semgrep and CodeQL (all C programs at once) in the
-    static C sandbox image. Returns ({(pid, tool): record}, {"<tool>/C": ok})."""
+    static C sandbox image. Returns ({(pid, tool): record}, {"<tool>/C": ok}).
+    builds (Phase 12): {pid: c_build.Build}; Cppcheck gets -I <project header directories> of each
+    program that has headers (mounted read-only). Flawfinder and Semgrep read one file at a time
+    and never open includes; CodeQL's build-mode none takes no include path: all three run on
+    the credited file alone."""
     image = image or config.STATIC_C_SANDBOX_IMAGE
     pids = [pid for pid, _ in programs_c]
     src = {f"src/{pid}.c": content or "" for pid, content in programs_c}
+    builds = builds or {}
+    with_headers = {pid for pid in pids if pid in builds and builds[pid].needs_mount("static")}
+    per_file = dict(src)
+    for pid in with_headers:
+        per_file[f"flags/{pid}.sh"] = "set -- " + c_build.quote_flags(builds[pid].flags("static")) + "\n"
     lim = config.STATIC_C_SANDBOX_LIMITS
     records, batch_ok = {}, {}
     for tool in config.STATIC_C_SANDBOXED_TOOLS:
         os.makedirs(os.path.join(raw_dir, tool), exist_ok=True)
 
     # per-file tools
-    r = sandbox.run_script(image, c_per_file_script(), src,
-                           timeout=len(pids) * 2 * (config.STATIC_FILE_TIMEOUT_SECONDS + 5) + 300,
-                           outputs=("out",), limits=lim)
+    with c_build.header_mount([builds[p] for p in sorted(with_headers)], image=image, use="static") as vols:
+        r = sandbox.run_script(image, c_per_file_script(), per_file,
+                               timeout=len(pids) * 2 * (config.STATIC_FILE_TIMEOUT_SECONDS + 5) + 300,
+                               outputs=("out",), limits=lim, **({"volumes": vols} if vols else {}))
     for tool, ext in (("Flawfinder", "csv"), ("Cppcheck", "xml")):
         for pid in pids:
             raw = os.path.join(raw_dir, tool, f"{pid}.{ext}")
@@ -712,7 +730,8 @@ def run_c_sandbox(programs_c, tools_c, raw_dir, image=None):
                                         "error": f"exit {rc}: {err}" if rc is not None else "no exit code recorded"}
                 continue
             text = body.decode("utf-8", "replace")
-            st, found, err = parse_flawfinder(text, pid) if tool == "Flawfinder" else parse_cppcheck(text, pid)
+            st, found, err = (parse_flawfinder(text, pid) if tool == "Flawfinder"
+                              else parse_cppcheck(text, pid, only_own_file=pid in with_headers))
             records[(pid, tool)] = {"status": st, "findings": found, "error": err, "raw_path": raw}
 
     # Semgrep
@@ -920,7 +939,12 @@ def main(argv=None):
         print(f"C tools in the sandbox ({config.STATIC_C_SANDBOX_IMAGE}): {', '.join(config.STATIC_C_SANDBOXED_TOOLS)} "
               f"on {len(programs_c)} programs ...")
         sandbox.reset_stats()
-        res, ok = run_c_sandbox(programs_c, tools_c, raw_dir)
+        bconn = config.connect(a.db, read_only=True)
+        builds = c_build.load(bconn, {pid for pid, _ in programs_c})
+        bconn.close()
+        print(f"  Cppcheck with project headers: {sum(1 for b in builds.values() if b.needs_mount('static'))} "
+              f"program(s); C build tiers ({config.C_REFERENCE_TOOLCHAIN}): {c_build.tier_counts(builds.values())}")
+        res, ok = run_c_sandbox(programs_c, tools_c, raw_dir, builds=builds)
         records.update(res)
         batch_ok.update(ok)
         for k, v in ok.items():

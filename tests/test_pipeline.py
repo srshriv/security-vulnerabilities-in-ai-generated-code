@@ -138,7 +138,7 @@ def test_refuses_missing_views_compile_status_and_db(ready, tmp_path):
     c.commit()
     assert any("compile_check.py" in p for p in rp.preflight(str(db), ["dynamic"]))
     assert not any("compile_check.py" in p for p in rp.preflight(str(db), ["matrix"]))
-    c.execute(f"DROP VIEW {config.ANALYSIS_SET_C_RUNNABLE}")
+    c.execute(f"DROP VIEW {config.ANALYSIS_SET_C}")
     c.commit()
     c.close()
     assert any("build_analysis_set.py" in p for p in rp.preflight(str(db), ["matrix"]))

@@ -5,8 +5,8 @@ run_scope.py - which programs a --limit N run covers (FIX_PLAN Phase 11.7).
 --limit N means the first N programs of the analysis set PER LANGUAGE, ordered by
 program_id, and the same programs in every step (static, CBMC, KLEE, replays, seed
 preparation, dynamic, LLM review). A step that cannot run a program of the scope records it
-as it records any program it cannot run (for example CBMC: NOT_RUN for C programs outside
-analysis_set_c_runnable); it never takes another program instead.
+as it records any program it cannot run (for example CBMC: NOT_RUN for C programs whose
+build tier does not compile); it never takes another program instead.
 
 Trial run 20261209T131643Z: CBMC took the first N runnable programs and the other steps the
 first N by id over all languages, so a limited run had few complete matrix rows and static

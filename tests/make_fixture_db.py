@@ -154,6 +154,7 @@ EXPECTED_C_RUNNABLE_FULL = EXPECTED_C_RUNNABLE | {
     program_id(rid) for rid, _, lang, _, comp in PROGRAMS if lang == "C" and comp == "COMPILED"}
 
 EXT = {"C": ".c", "Python": ".py", "JavaScript": ".js"}
+BUILD_TOOLCHAINS = ("gcc11", "clang13", "clang16")
 
 
 def build(path=DEFAULT_PATH, programs=True):
@@ -180,6 +181,19 @@ def build(path=DEFAULT_PATH, programs=True):
             "stage1_reason, compile_status, repaired_content) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (rid, pid, fpath, lang, tool, "GITHUB", stage1, None if stage1 == "PASSED" else "DUPLICATE",
              comp, repaired))
+        if lang == "C" and stage1 == "PASSED" and comp is not None:
+            # Phase 12 build ladder: a compiling fixture is ALONE under every toolchain (repaired when
+            # REPAIR_COMPILED); COMPILE_FAIL is NONE (the missing header fixture: a project header)
+            tier = "NONE" if comp == "COMPILE_FAIL" else "ALONE"
+            reason = None if tier != "NONE" else (
+                "MISSING_PROJECT_HEADER" if "header_that_does_not_exist.h" in (content or "") else "OTHER_ERROR")
+            for tc in BUILD_TOOLCHAINS:
+                conn.execute("INSERT INTO c_build_tiers (program_id, toolchain, tier, gnu_source, with_headers, "
+                             "repaired, links, reason, checked_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                             (pid, tc, tier, 0 if tier != "NONE" else None, 0 if tier != "NONE" else None,
+                              int(comp == "REPAIR_COMPILED"), int(tier != "NONE"), reason, "2026-01-01T00:00:00"))
+            conn.execute("UPDATE filtered_files SET build_tier = ?, build_reason = ? WHERE program_id = ?",
+                         (tier, reason, pid))
         if label is not None:
             # both raters agree on every labelled file, as attrib.py stores them
             for rater in ("rater_A", "rater_B"):

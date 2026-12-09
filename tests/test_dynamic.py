@@ -654,19 +654,28 @@ def test_summary_per_language_denominators(dyn_db, results_dir):
 # ---------------------------------------------------------------- compile_check, guards
 
 def test_compile_check_statuses_with_fake_sandbox(monkeypatch):
+    import re as _re
+
     def fake(image, script, files, timeout, outputs=(), env=None, executables=()):
         res = {}
         for name, src in files.items():
-            if not name.startswith("src/"):
+            if not name.startswith("src/") or name.endswith(".c"):
                 continue
             stem = name[4:].rsplit(".", 1)[0]
             if "HANG" in src:
                 rc = b"124"
-            elif name.endswith(".c"):
-                rc = b"0" if ("#include <string.h>" in src or "strcpy" not in src) else b"1"
             else:
                 rc = b"1" if "(:" in src else b"0"
             res[f"res/{stem}.rc"] = rc
+        # Phase 12 build ladder: attempts of one program run in order until one succeeds
+        done = set()
+        for key, k, path in _re.findall(r"attempt (p\d+[or])_(\d+) (\S+)", script):
+            if key in done:
+                continue
+            ok = "#include <string.h>" in files[path] or "strcpy" not in files[path]
+            res[f"res/{key}_{k}.rc"] = b"0" if ok else b"1"
+            if ok:
+                done.add(key)
         return sandbox.Result(0, "", "", False, 0.1, res)
     monkeypatch.setattr(sandbox, "run_script", fake)
     got = compile_check.statuses([
@@ -676,8 +685,10 @@ def test_compile_check_statuses_with_fake_sandbox(monkeypatch):
         ("py_ok", "Python", "print(1)\n"),
         ("py_hang", "Python", "# HANG\n"),
         ("none", "C", None),
-    ])
+    ], toolchains=("gcc11",))
     assert got["c_ok"] == ("COMPILED", None, None)
+    assert compile_check.C_TIERS["c_ok"]["gcc11"]["tier"] == "ALONE"
+    assert compile_check.C_TIERS["c_rep"]["gcc11"]["repaired"] == 1
     assert got["c_rep"][0] == "REPAIR_COMPILED" and got["c_rep"][1].startswith("#include <stdio.h>")
     assert got["py_bad"] == (config.SYNTAX_FAIL, None, None) and got["py_ok"] == ("SYNTAX_OK", None, None)
     assert "py_hang" not in got               # no result: left NULL, never guessed

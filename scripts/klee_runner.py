@@ -28,6 +28,10 @@ Results (formal_results; per function also formal_function_results):
 KLEE output: config.klee_output_dir(run_id, program_id[, function]) holds the logs; KLEE's
 own output directory (.ktest files) is below it, config.klee_tests_dir(...).
 cbmc_* columns are never touched; programs with cbmc_status NOT_RUN are skipped.
+Build tiers (Phase 12): KLEE runs only on programs whose clang13 tier links (config.C_TIER_USES
+"klee": ALONE, ALONE_GNU, WITH_HEADERS); a CBMC-only program (WITH_HEADERS_COMPILE_ONLY) gets
+klee_status NOT_RUN with its tier in klee_error_text. clang gets the tier's -D _GNU_SOURCE and
+-I <project header directories> (headers mounted read-only, c_build.header_mount).
 
 Exits 2 when the sandbox is unavailable; 1 when sandbox calls that failed after their retry
 exceed config.SANDBOX_ERROR_MAX_SHARE (each failure is stored with its program).
@@ -41,6 +45,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
+import c_build
 import config
 import formal_common as fc
 import run_scope
@@ -53,7 +58,7 @@ _NO_MAIN = re.compile(r"(Entry function|function) '?main'? not found", re.IGNORE
 _PATHS = re.compile(r"completed paths\s*=\s*(\d+)")
 
 RUN_SCRIPT = """\
-clang -emit-llvm -c -g -O0 -Xclang -disable-O0-optnone -w prog.c -o prog.bc >build.log 2>&1
+clang -emit-llvm -c -g -O0 -Xclang -disable-O0-optnone -w {flags}prog.c -o prog.bc >build.log 2>&1
 echo $? >build.rc
 if [ "$(cat build.rc)" = 0 ]; then
   {klee_command} >klee.log 2>&1
@@ -77,8 +82,10 @@ def klee_command(posix):
     return " ".join(parts)
 
 
-def run_script(posix):
-    return RUN_SCRIPT.format(klee_command=klee_command(posix))
+def run_script(posix, flags=()):
+    """flags: the build tier's macros and include directories (c_build.Build.flags("klee"))."""
+    return RUN_SCRIPT.format(klee_command=klee_command(posix),
+                             flags=(c_build.quote_flags(flags) + " ") if flags else "")
 
 
 def _text(files, name):
@@ -138,9 +145,11 @@ def _interpret(result, out_dir):
     return res, False
 
 
-def run_klee(source, out_dir, posix, image=None):
+def run_klee(source, out_dir, posix, image=None, build=None):
+    flags = build.flags("klee") if build is not None else []
+    extra = {"volumes": build.volumes} if build is not None and build.volumes else {}
     r = sandbox.run(image or config.FORMAL_SANDBOX_IMAGE, ["sh", "run.sh"],
-                    {"prog.c": source, "run.sh": run_script(posix)},
+                    {"prog.c": source, "run.sh": run_script(posix, flags)}, **extra,
                     timeout=BUILD_TIMEOUT_SECONDS + config.KLEE_MAX_TIME_SECONDS + config.KLEE_TIMEOUT_GRACE_SECONDS,
                     outputs=("build.rc", "build.log", "klee.rc", "klee.log", config.KLEE_OUT_DIR_NAME))
     return interpret(r, out_dir)
@@ -154,9 +163,14 @@ def aggregate(statuses):
     return "INCOMPLETE"
 
 
-def analyse_program(run_id, pid, source, entry, functions, image=None):
+def analyse_program(run_id, pid, source, entry, functions, image=None, build=None):
+    if build is not None and not build.allows("klee"):
+        return {"program_id": pid, "entry": None, "status": "NOT_RUN", "errors": None,
+                "error_text": f"{build.describe('klee')}: does not link; KLEE needs a tier that links "
+                              f"({' / '.join(config.C_TIER_USES['klee'][1])})",
+                "tests": None, "paths": None, "functions": [], "sandbox_errors": 0}
     if entry != "functions":
-        res, sb = run_klee(source, config.klee_output_dir(run_id, pid), posix=True, image=image)
+        res, sb = run_klee(source, config.klee_output_dir(run_id, pid), posix=True, image=image, build=build)
         return {"program_id": pid, "entry": "posix", "status": res["status"], "errors": res["errors"],
                 "error_text": res["error_text"], "tests": res["tests"], "paths": res["paths"],
                 "functions": [], "sandbox_errors": int(sb)}
@@ -168,7 +182,7 @@ def analyse_program(run_id, pid, source, entry, functions, image=None):
                            "error_text": reason, "tests": None, "paths": None})
             continue
         res, sb = run_klee(source + "\n" + harness, config.klee_output_dir(run_id, pid, fname),
-                           posix=False, image=image)
+                           posix=False, image=image, build=build)
         sb_errors += int(sb)
         per_fn.append(dict(res, function=fname))
     finished = [f for f in per_fn if f["errors"] is not None]
@@ -214,21 +228,28 @@ def store(db_path, run_id, results):
 def load(db_path, limit):
     conn = config.connect(db_path, read_only=True)
     run_id = fc.current_run(conn)
-    src = dict(fc.runnable_sources(conn))
+    allowed, _, builds = fc.c_programs(conn, "cbmc")
+    src = dict(allowed)
     rows = conn.execute("SELECT program_id, cbmc_entry FROM formal_results WHERE run_id=? "
                         "AND cbmc_status != 'NOT_RUN' ORDER BY program_id", (run_id,)).fetchall()
     rows = run_scope.keep(rows, run_scope.scope_set(conn, limit, "C"))
     progs = []
     for pid, entry in rows:
         if pid not in src:
-            sys.exit(f"ERROR: {pid} is in formal_results but not in {config.ANALYSIS_SET_C_RUNNABLE}; "
-                     f"the analysis set changed since the CBMC run. Re-run run_cbmc_batch.py.")
+            sys.exit(f"ERROR: {pid} is in formal_results but its build tier no longer compiles (or it left the "
+                     f"analysis set) since the CBMC run. Re-run run_cbmc_batch.py.")
         fns = [(n, fc.loads(p) or []) for n, p in conn.execute(
             "SELECT function, params_json FROM formal_function_results WHERE run_id=? AND program_id=? "
             "ORDER BY rowid", (run_id, pid))]
         progs.append((pid, src[pid] or "", entry, fns))
     conn.close()
+    LOADED_BUILDS.clear()
+    LOADED_BUILDS.update({pid: builds[pid] for pid, *_ in progs})
     return run_id, progs
+
+
+# Builds of the programs load() returned (Phase 12), for main().
+LOADED_BUILDS = {}
 
 
 def reset(db_path, run_id):
@@ -272,8 +293,10 @@ def main(argv=None):
     os.makedirs(klee_root)
     print(f"KLEE on {len(progs)} programs of formal run {run_id} ({config.KLEE_MAX_TIME_SECONDS} s each)")
 
-    with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
-        results = list(ex.map(lambda p: analyse_program(run_id, *p), progs))
+    builds = dict(LOADED_BUILDS)
+    with c_build.header_mount([b for b in builds.values() if b.allows("klee")], image=image, use="klee"):
+        with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
+            results = list(ex.map(lambda p: analyse_program(run_id, *p, build=builds.get(p[0])), progs))
     store(a.db, run_id, results)
 
     counts = {}
@@ -284,6 +307,7 @@ def main(argv=None):
     manifest = {"run_id": run_id, "step": "klee", "started_at": started.isoformat(),
                 "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit,
                 "programs": len(progs), "tools": tools, "status_counts": counts,
+                "build_tiers_clang13": c_build.tier_counts(builds.values(), "clang13"),
                 "sandbox_errors": sandbox_errors, "sandbox": budget,
                 "klee_command": {"main": klee_command(True), "function": klee_command(False)},
                 "config": {"KLEE_MAX_TIME_SECONDS": config.KLEE_MAX_TIME_SECONDS,

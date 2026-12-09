@@ -7,8 +7,13 @@ run_cbmc_batch.py - CBMC on every C program of the analysis set (formal pillar, 
 Steps
   1. Preflight: Docker and the image config.FORMAL_SANDBOX_IMAGE must be available
      (cbmc, clang and gcc versions are read inside it). Otherwise exit 2; nothing runs.
-  2. For each program of analysis_set_c_runnable, in the sandbox:
-       cbmc prog.c --xml-ui --trace --unwind N --unwinding-assertions <config.CBMC_CHECKS>
+  2. For each C program of the analysis set whose build tier compiles (Phase 12,
+     config.C_TIER_USES "cbmc": ALONE, ALONE_GNU, WITH_HEADERS, WITH_HEADERS_COMPILE_ONLY of the
+     gcc11 toolchain), in the sandbox:
+       cbmc prog.c --xml-ui --trace --unwind N --unwinding-assertions <config.CBMC_CHECKS> [flags]
+     where flags are the tier's -D _GNU_SOURCE and -I <project header directories> (headers
+     mounted read-only, c_build.header_mount); the clang function listing (step 3) uses the
+     clang13 tier's flags.
      with a wall-clock limit of config.CBMC_TIMEOUT_SECONDS. No --timeout flag.
      The status comes from parse_cbmc_xml.classify (<cprover-status>, <result> elements
      and CBMC's error messages); the error text is kept. A run that did not finish while
@@ -31,7 +36,7 @@ Steps
      to stderr.
   5. One transaction replaces formal_results and formal_function_results with this
      run: one formal_results row per C program of analysis_set; C programs that are
-     not in analysis_set_c_runnable get cbmc_status NOT_RUN. KLEE and replay columns
+     whose build tier does not compile get cbmc_status NOT_RUN. KLEE and replay columns
      start NULL (klee_runner.py, replay_cbmc.py fill them).
   6. results/formal/<run_id>/manifest.json: tool versions, configuration, counts.
 
@@ -45,6 +50,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
+import c_build
 import config
 import formal_common as fc
 import run_scope
@@ -56,9 +62,20 @@ from parse_cbmc_xml import aggregate_functions, classify, last_status_message
 AST_TIMEOUT_SECONDS = 120
 
 
-def cbmc_command(src="prog.c", function=None):
+def cbmc_flags(flags):
+    """Compiler flags in CBMC's spelling: -D and -I take their value as a separate argument."""
+    out = []
+    for f in flags:
+        if f.startswith("-D") and len(f) > 2:
+            out += ["-D", f[2:]]
+        else:
+            out.append(f)
+    return out
+
+
+def cbmc_command(src="prog.c", function=None, flags=()):
     cmd = ["cbmc", src, "--xml-ui", "--trace", "--unwind", str(config.CBMC_UNWIND),
-           "--unwinding-assertions", *config.CBMC_CHECKS]
+           "--unwinding-assertions", *config.CBMC_CHECKS, *cbmc_flags(flags)]
     if function:
         cmd += ["--function", function]
     return cmd
@@ -100,10 +117,16 @@ def apply_memory(res, r):
     return res
 
 
-def run_cbmc_once(source, raw_xml, function=None, image=None):
-    """One CBMC invocation in the sandbox. Returns (classify-dict, run facts, sandbox error)."""
-    r = sandbox.run(image or config.FORMAL_SANDBOX_IMAGE, cbmc_command(function=function),
-                    {"prog.c": source}, timeout=config.CBMC_TIMEOUT_SECONDS)
+def _mount(build):
+    return {"volumes": build.volumes} if build is not None and build.volumes else {}
+
+
+def run_cbmc_once(source, raw_xml, function=None, image=None, build=None):
+    """One CBMC invocation in the sandbox. Returns (classify-dict, run facts, sandbox error).
+    build: c_build.Build (tier flags and header volume); None = the file alone."""
+    flags = build.flags("cbmc") if build is not None else []
+    r = sandbox.run(image or config.FORMAL_SANDBOX_IMAGE, cbmc_command(function=function, flags=flags),
+                    {"prog.c": source}, timeout=config.CBMC_TIMEOUT_SECONDS, **_mount(build))
     if r.error and not r.timed_out:
         res = classify("", "", None, False)
         res.update(status="TOOL_ERROR", error_text=f"sandbox: {r.error}")
@@ -115,11 +138,12 @@ def run_cbmc_once(source, raw_xml, function=None, image=None):
     return res, run_facts(r), None
 
 
-def list_functions(source, image=None):
-    """(functions, error) from clang's JSON AST, run in the sandbox."""
+def list_functions(source, image=None, build=None):
+    """(functions, error) from clang's JSON AST, run in the sandbox (clang13 tier flags)."""
+    flags = build.flags("function_list") if build is not None else []
     r = sandbox.run(image or config.FORMAL_SANDBOX_IMAGE,
-                    ["clang", "-Xclang", "-ast-dump=json", "-fsyntax-only", "-w", "prog.c"],
-                    {"prog.c": source}, timeout=AST_TIMEOUT_SECONDS)
+                    ["clang", "-Xclang", "-ast-dump=json", "-fsyntax-only", "-w", *flags, "prog.c"],
+                    {"prog.c": source}, timeout=AST_TIMEOUT_SECONDS, **_mount(build))
     if r.error or r.timed_out:
         return None, f"function listing failed: {r.error or 'timed out'}"
     try:
@@ -129,10 +153,10 @@ def list_functions(source, image=None):
         return None, f"function listing failed (clang exit {r.returncode}): {e}; {tail}"
 
 
-def analyse_program(pid, source, cbmc_dir, image=None):
+def analyse_program(pid, source, cbmc_dir, image=None, build=None):
     """CBMC result of one program: {'program': {...}, 'functions': [...], 'sandbox_errors': n}."""
     raw = os.path.join(cbmc_dir, f"{pid}.xml")
-    res, facts, sb_err = run_cbmc_once(source, raw, image=image)
+    res, facts, sb_err = run_cbmc_once(source, raw, image=image, build=build)
     prog = {"program_id": pid, "cbmc_entry": "main", "cbmc_status": res["status"],
             "cbmc_unwinding_complete": res["unwinding_complete"],
             "cbmc_failed_properties": res["failed_properties"] or None,
@@ -147,7 +171,7 @@ def analyse_program(pid, source, cbmc_dir, image=None):
     if res["status"] != "NO_ENTRY_POINT":
         return out
 
-    functions, err = list_functions(source, image=image)
+    functions, err = list_functions(source, image=image, build=build)
     prog["cbmc_entry"] = "functions"
     if functions is None:
         prog.update(cbmc_status="TOOL_ERROR", cbmc_error=err)
@@ -155,7 +179,7 @@ def analyse_program(pid, source, cbmc_dir, image=None):
     per_fn = []
     for fn in functions:
         fraw = os.path.join(cbmc_dir, pid, f"{fn['name']}.xml")
-        fres, ffacts, ferr = run_cbmc_once(source, fraw, function=fn["name"], image=image)
+        fres, ffacts, ferr = run_cbmc_once(source, fraw, function=fn["name"], image=image, build=build)
         out["sandbox_errors"] += int(ferr is not None)
         per_fn.append((fn, fres))
         ce = fres["counterexample"]
@@ -219,19 +243,19 @@ def formal_flags(status, entry):
     return (0, sat) if entry == "functions" else (sat, 0)
 
 
-def load_programs(db_path, limit):
-    """(runnable [(pid, source)], not runnable [(pid, compile_status)]) of the run's scope:
+def load_programs(db_path, limit, with_builds=False):
+    """(runnable [(pid, source)], not runnable [(pid, reason)][, builds]) of the run's scope:
     every C program of the analysis set, or with --limit N its first N C programs
-    (run_scope.py; Phase 11.7), runnable or not (those become NOT_RUN)."""
+    (run_scope.py; Phase 11.7). Runnable = its build tier compiles (config.C_TIER_USES "cbmc");
+    the others become NOT_RUN with the tier as reason."""
     conn = config.connect(db_path, read_only=True)
     fc.require_view(conn, config.ANALYSIS_SET)
     scope = run_scope.scope_set(conn, limit, "C")
-    runnable = run_scope.keep(fc.runnable_sources(conn), scope)
-    others = run_scope.keep(conn.execute(
-        f"SELECT program_id, compile_status FROM {config.ANALYSIS_SET} WHERE language = 'C' AND program_id "
-        f"NOT IN (SELECT program_id FROM {config.ANALYSIS_SET_C_RUNNABLE}) ORDER BY program_id").fetchall(), scope)
+    allowed, refused, builds = fc.c_programs(conn, "cbmc")
+    runnable = run_scope.keep(allowed, scope)
+    others = run_scope.keep(refused, scope)
     conn.close()
-    return runnable, others
+    return (runnable, others, builds) if with_builds else (runnable, others)
 
 
 def ingest(db_path, run_id, results, not_run):
@@ -271,11 +295,11 @@ def ingest(db_path, run_id, results, not_run):
                      fc.dumps(f["property_type"]), fc.dumps(f["counterexample"]),
                      fc.dumps(f["no_body_functions"]), f["cbmc_exit_code"], f["cbmc_error"], f["cbmc_raw_path"],
                      fc.dumps(f["failures"]), fc.dumps(f["cwes"]), *(f[c] for c in FACT_COLUMNS)))
-        for pid, compile_status in not_run:
+        for pid, reason in not_run:
             conn.execute(
                 "INSERT INTO formal_results (program_id, run_id, cbmc_status, cbmc_error, klee_status, "
                 "cbmc_result, klee_direct_crash, klee_seeding) VALUES (?,?,'NOT_RUN',?,'NOT_RUN',NULL,NULL,NULL)",
-                (pid, run_id, f"not in {config.ANALYSIS_SET_C_RUNNABLE} (compile_status={compile_status})"))
+                (pid, run_id, reason))
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")
@@ -308,7 +332,7 @@ def main(argv=None):
 
     started = datetime.now(timezone.utc)
     run_id = a.run_id or started.strftime("%Y%m%dT%H%M%SZ")
-    runnable, not_run = load_programs(a.db, a.limit)
+    runnable, not_run, builds = load_programs(a.db, a.limit, with_builds=True)
     if not runnable and not not_run:
         sys.exit(f"ERROR: no C programs in {config.ANALYSIS_SET}.")
     tools = preflight()
@@ -318,13 +342,17 @@ def main(argv=None):
     cbmc_dir = os.path.join(run_dir, "cbmc")
     os.makedirs(cbmc_dir)
     print(f"Formal run {run_id}: CBMC on {len(runnable)} C programs "
-          f"({len(not_run)} more not runnable -> NOT_RUN); unwind {config.CBMC_UNWIND}, "
+          f"({len(not_run)} more whose build tier does not compile -> NOT_RUN); unwind {config.CBMC_UNWIND}, "
           f"{config.CBMC_TIMEOUT_SECONDS} s per run")
     for k, v in tools.items():
         print(f"  {k:<6} {v}")
 
-    with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
-        results = list(ex.map(lambda row: analyse_program(row[0], row[1] or "", cbmc_dir), runnable))
+    in_scope = [builds[pid] for pid, _ in runnable]
+    mounted = [b for b in in_scope if b.needs_mount("cbmc") or b.needs_mount("function_list")]
+    with c_build.header_mount(mounted, image=config.FORMAL_SANDBOX_IMAGE):
+        with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
+            results = list(ex.map(lambda row: analyse_program(row[0], row[1] or "", cbmc_dir,
+                                                              build=builds[row[0]]), runnable))
     ingest(a.db, run_id, results, not_run)
 
     counts = {}
@@ -340,6 +368,10 @@ def main(argv=None):
         "limit": a.limit, "programs_runnable": len(runnable), "programs_not_run": len(not_run),
         "tools": tools, "status_counts": counts, "sandbox_errors": sandbox_errors, "sandbox": budget,
         "programs_analysed_per_function": sum(1 for r in results if r["program"]["cbmc_entry"] == "functions"),
+        "build_tiers": {use: {tc_tier: n for tc_tier, n in c_build.tier_counts(
+            [builds[p] for p, _ in runnable] + [builds[p] for p, _ in not_run],
+            config.C_TIER_USES[use][0]).items()} for use in ("cbmc", "function_list")},
+        "programs_with_headers": sum(1 for b in in_scope if b.needs_mount("cbmc")),
         "config": {"CBMC_UNWIND": config.CBMC_UNWIND, "CBMC_TIMEOUT_SECONDS": config.CBMC_TIMEOUT_SECONDS,
                    "CBMC_CHECKS": config.CBMC_CHECKS, "command": cbmc_command(),
                    "SANDBOX_LIMITS": config.SANDBOX_LIMITS, "SANDBOX_USER": config.SANDBOX_USER},

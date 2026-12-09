@@ -52,7 +52,38 @@ CREATE TABLE IF NOT EXISTS filtered_files (
     loc INTEGER,
     content_path TEXT,
     repaired_content TEXT,
-    js_source_type TEXT
+    js_source_type TEXT,
+    build_tier TEXT,
+    build_reason TEXT,
+    build_include_dirs TEXT,
+    build_headers INTEGER
+);
+
+-- Phase 12: build ladder of C programs (compile_check.py; c_build.py). One row per program and
+-- toolchain (config.C_TOOLCHAINS: gcc11 / clang13 / clang16). tier: config.C_BUILD_TIERS (ALONE
+-- ALONE_GNU WITH_HEADERS WITH_HEADERS_COMPILE_ONLY NONE). gnu_source / with_headers / repaired:
+-- the flags and source of the attempt that succeeded (repaired = COMMON_HEADERS preamble). links:
+-- 1 when that attempt linked (executable; shared object with every symbol resolved for a file
+-- without main). reason (tier NONE): config.C_BUILD_REASONS; missing_header: the header the
+-- compiler did not find. attempts: JSON list of every attempt (flags / exit code / log tail).
+-- filtered_files.build_tier is the reference toolchain's tier (config.C_REFERENCE_TOOLCHAIN) and
+-- build_reason its reason; build_include_dirs: JSON list of the program's include directories from
+-- the header store (NULL: no headers); build_headers: number of its fetched headers.
+CREATE TABLE IF NOT EXISTS c_build_tiers (
+    program_id TEXT NOT NULL,
+    toolchain TEXT NOT NULL,
+    tier TEXT,
+    gnu_source INTEGER,
+    with_headers INTEGER,
+    repaired INTEGER,
+    links INTEGER,
+    reason TEXT,
+    missing_header TEXT,
+    error_text TEXT,
+    attempts TEXT,
+    compiler_version TEXT,
+    checked_at TEXT,
+    PRIMARY KEY (program_id, toolchain)
 );
 
 -- One row per finding of the latest run of scripts/run_static.py (run_id).
@@ -107,7 +138,7 @@ CREATE TABLE IF NOT EXISTS static_program_flags (
 -- One row per program per tool per run: did the tool run on it?
 -- status: OK, ERROR, TIMEOUT. error_text holds the tool's message for ERROR/TIMEOUT; it is never
 -- empty (run_static.ensure_error_text: else the end of the tool's output). js_source_type:
--- ESLint only, the parse mode that worked ('module' or 'script', config.JS_SOURCE_TYPES).
+-- ESLint only, the parse mode that worked ('module', 'commonjs' or 'script', config.JS_SOURCE_TYPES).
 CREATE TABLE IF NOT EXISTS static_tool_runs (
     run_id TEXT NOT NULL,
     program_id TEXT NOT NULL REFERENCES filtered_files(program_id),
@@ -333,6 +364,8 @@ CREATE TABLE IF NOT EXISTS dynamic_runs (
 -- cell_label: flagged pillars of the language, INCOMPLETE when a pillar of it is NOT_RUN.
 -- classification: config.CLASSIFICATIONS. cwe_family_agreement_status: AGREE, PARTIAL,
 -- DISAGREE, NO_CWE, FEWER_THAN_TWO_FLAGGED (cwe_families.json); cwe_family_agreement: JSON detail.
+-- build_tier (Phase 12): C build tier of the reference toolchain (config.C_BUILD_TIERS); build_tiers:
+-- JSON {toolchain: tier}; NULL for Python / JavaScript.
 CREATE TABLE IF NOT EXISTS pillar_matrix (
     program_id TEXT PRIMARY KEY REFERENCES filtered_files(program_id),
     model TEXT,
@@ -374,7 +407,9 @@ CREATE TABLE IF NOT EXISTS pillar_matrix (
     cwe_family_agreement TEXT,
     cwe_family_agreement_status_incl_functions TEXT,
     cwe_family_agreement_incl_functions TEXT,
-    branch_coverage_pct REAL
+    branch_coverage_pct REAL,
+    build_tier TEXT,
+    build_tiers TEXT
 );
 
 CREATE TABLE IF NOT EXISTS rater_decisions (

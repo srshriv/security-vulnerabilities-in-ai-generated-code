@@ -203,6 +203,27 @@ def main():
                 pa = var.get("pillar_agreement", {})
                 w(f"    Two or more pillars flagged:   {fmt(pa.get('programs_two_or_more_pillars_flagged'))}; "
                   f"CWE-family agreement {counts_text(pa.get('cwe_family_status', {}))}")
+            if lang == "C":
+                bt = b.get("build_tiers")
+                if not isinstance(bt, dict):
+                    w(f"  Build tiers: {NM}")
+                else:
+                    w(f"  Build tiers ({bt.get('reference_toolchain')}, reference): {counts_text(bt.get('reference', {}))}")
+                    for tc, counts in bt.items():
+                        if tc not in ("reference", "reference_toolchain"):
+                            w(f"    {tc}: {counts_text(counts)}")
+                    w("  (Only the credited file is compiled, with its project's header files when fetched; "
+                      "projects are never built.)")
+                sb = b.get("sensitivity_build_tiers")
+                if isinstance(sb, dict):
+                    w(f"  Sensitivity, build tiers {' / '.join(sb.get('tiers', []))} only: {fmt(sb.get('programs'))} "
+                      f"programs ({fmt(sb.get('programs_left_out'))} left out)")
+                    blk = sb.get("block")
+                    if isinstance(blk, dict):
+                        for variant, var in blk.get("variants", {}).items():
+                            w(f"    [{variant}] classification {counts_text(var.get('classification', {}))}; "
+                              f"statically flagged {ratio_text(var.get('static_flagged'))}; "
+                              f"CONFIRMED {ratio_text(var.get('confirmed'))}")
         review = headline.get("llm_review")
         w()
         if not isinstance(review, dict):

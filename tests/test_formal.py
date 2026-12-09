@@ -489,7 +489,7 @@ def test_cbmc_batch_end_to_end(formal_db, results_dir):
     assert rows["prog_000001"][:6] == ("R1", "SAT", "main", None, None, "CWE-119")   # array_bounds
     assert rows["prog_000002"][:5] == ("R1", "SAT", "functions", 2, 1)
     assert rows["prog_000003"][1] == "NOT_RUN" and rows["prog_000003"][7] == "NOT_RUN"
-    assert "COMPILE_FAIL" in rows["prog_000003"][8]
+    assert "build tier NONE" in rows["prog_000003"][8]          # Phase 12: the tier is the reason
     assert all(r[6] is None for r in rows.values())                         # cbmc_result no longer written
     fns = c.execute("SELECT function, cbmc_status, params_json FROM formal_function_results "
                     "WHERE program_id='prog_000002' ORDER BY rowid").fetchall()
@@ -569,7 +569,7 @@ def test_replay_load_and_store(formal_db, results_dir, monkeypatch):
     assert [p[0] for p in progs] == ["prog_000001", "prog_000002"]
     calls = []
 
-    def fake_replay(source, out_dir, plan=None, image=None):
+    def fake_replay(source, out_dir, plan=None, image=None, build=None):
         calls.append(plan["harness"])
         return "CONFIRMED", None, "SUMMARY: AddressSanitizer: stack-buffer-overflow", False, None
 

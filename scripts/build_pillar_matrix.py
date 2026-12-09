@@ -39,6 +39,10 @@ confirmation_source / _incl_functions = JSON list of what confirmed a CONFIRMED 
 fuzzing, cbmc_replay, klee_replay (replay_klee.py); NULL when nothing did.
 afl_crashed = C dynamic crash only (NULL for other languages and C programs not executed).
 
+build_tier / build_tiers (Phase 12): the C program's build tier (reference toolchain) and its tier
+per toolchain (JSON); the matrix manifest counts C programs per tier, and
+compute_headline_metrics.py repeats the C results restricted to config.C_SENSITIVITY_TIERS.
+
 Writes pillar_matrix (rows of this run only), results/pillar_matrix.csv (Run_ID column) and
 the run manifest (results/run_manifest.json, results/matrix/<run_id>/manifest.json).
 """
@@ -211,7 +215,7 @@ def load_records(conn, dyn_run):
            fr.cbmc_status, fr.cbmc_entry, fr.formal_flag, fr.formal_function_flag, fr.klee_error,
            fr.cbmc_cwes, fr.asan_harness_result, fr.klee_replay_result,
            d.exec_status, d.exec_method, d.crash_stacks, d.dynamic_cwes, d.edge_coverage_pct,
-           d.line_coverage_pct, d.branch_coverage_pct
+           d.line_coverage_pct, d.branch_coverage_pct, a.build_tier{''.join(f', a.build_tier_{tc}' for tc in config.C_TOOLCHAINS)}
     FROM {config.ANALYSIS_SET} a
     LEFT JOIN formal_results fr ON fr.program_id = a.program_id
     LEFT JOIN dynamic_results d ON d.program_id = a.program_id AND d.run_id = ?
@@ -221,7 +225,7 @@ def load_records(conn, dyn_run):
             "formal_function_flag", "klee_error", "cbmc_cwes", "cbmc_replay_result", "klee_replay_result",
             "exec_status",
             "exec_method", "crash_stacks", "dynamic_cwes", "edge_coverage_pct", "line_coverage_pct",
-            "branch_coverage_pct")
+            "branch_coverage_pct", "build_tier") + tuple(f"build_tier_{tc}" for tc in config.C_TOOLCHAINS)
     out = []
     for row in conn.execute(q, (dyn_run,)):
         r = dict(zip(cols, row))
@@ -267,6 +271,9 @@ def build_row(rec, flagged, static_cwes, complete):
         "edge_coverage_pct": rec["edge_coverage_pct"] if is_c else None,
         "line_coverage_pct": rec["line_coverage_pct"] if lang in ("C", "Python") else None,
         "branch_coverage_pct": rec["branch_coverage_pct"] if is_c else None,
+        "build_tier": rec.get("build_tier") if is_c else None,
+        "build_tiers": (json.dumps({tc: rec.get(f"build_tier_{tc}") for tc in config.C_TOOLCHAINS})
+                        if is_c else None),
     }
     for variant in config.FORMAL_VARIANTS:
         sfx = VARIANT_SUFFIX[variant]
@@ -300,6 +307,7 @@ MATRIX_COLUMNS = (
     "pillars_flagged", "pillars_flagged_incl_functions",
     "cwe_family_agreement_status", "cwe_family_agreement",
     "cwe_family_agreement_status_incl_functions", "cwe_family_agreement_incl_functions",
+    "build_tier", "build_tiers",
 )
 
 
@@ -374,6 +382,7 @@ def build_matrix(run_id=None, dynamic_run=None):
         "programs": len(rows),
         "analysis_source": source,
         "input_runs": {"static": s_run, "formal": f_run, "dynamic": d_run},
+        "c_build_tiers": c_tier_counts(rows),
         "config": {
             "PILLARS_BY_LANGUAGE": config.PILLARS_BY_LANGUAGE,
             "FORMAL_VARIANTS": list(config.FORMAL_VARIANTS),
@@ -387,6 +396,8 @@ def build_matrix(run_id=None, dynamic_run=None):
     run_manifest.write(manifest)
 
     print(f"\nPillar matrix: {len(rows)} programs, run {run_id}")
+    if any(r["language"] == "C" for r in rows):
+        print(f"  C build tiers: {manifest['c_build_tiers']}")
     for lang in languages:
         lrows = [r for r in rows if r["language"] == lang]
         print(f"\n  {lang} ({len(lrows)} programs; pillars: {', '.join(config.PILLARS_BY_LANGUAGE[lang])})")
@@ -399,6 +410,17 @@ def build_matrix(run_id=None, dynamic_run=None):
     print(f"\nCSV: {csv_path}\nManifest: {config.RUN_MANIFEST}")
     print("=" * 70)
     return run_id
+
+
+def c_tier_counts(rows):
+    """{"reference": {tier: n}, "<toolchain>": {tier: n}} over the matrix's C rows (NOT_CHECKED: no tier)."""
+    crows = [r for r in rows if r["language"] == "C"]
+    out = {"reference_toolchain": config.C_REFERENCE_TOOLCHAIN,
+           "reference": _count(r["build_tier"] or "NOT_CHECKED" for r in crows)}
+    for tc in config.C_TOOLCHAINS:
+        out[tc] = _count((json.loads(r["build_tiers"]).get(tc) if r["build_tiers"] else None) or "NOT_CHECKED"
+                         for r in crows)
+    return out
 
 
 def _count(values):

@@ -46,6 +46,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
+import c_build
 import config
 import formal_common as fc
 import run_scope
@@ -64,14 +65,16 @@ UBSAN_LINE = re.compile(r"(?:^|/)prog\.c:(\d+):\d+: runtime error:", re.M)
 _UNDEFINED = re.compile(r"undefined reference to [`'\"]?([A-Za-z_][A-Za-z0-9_]*)")
 
 
-def run_script(n_args=0):
+def run_script(n_args=0, flags=()):
     """Driver: build, then run ./prog with stdin.bin on stdin and the arguments in
-    arg<i>.txt (read with a sentinel so trailing newlines survive)."""
-    cc = " ".join([config.REPLAY_CC, *config.REPLAY_CFLAGS])
+    arg<i>.txt (read with a sentinel so trailing newlines survive). flags: the build tier's
+    macros and include directories (Phase 12, c_build.Build.flags("replay")); the build links
+    with config.C_LINK_LIBS like the tier's link check."""
+    cc = " ".join([config.REPLAY_CC, *config.REPLAY_CFLAGS] + ([c_build.quote_flags(flags)] if flags else []))
     t = config.REPLAY_TIMEOUT_SECONDS
     load = "".join(f'a{i}=$(cat arg{i}.txt; echo x); a{i}=${{a{i}%x}}\n' for i in range(n_args))
     argv = " ".join(f'"$a{i}"' for i in range(n_args))
-    return (f"{cc} prog.c -o prog >build.log 2>&1\n"
+    return (f"{cc} prog.c -o prog {c_build.quote_flags(config.C_LINK_LIBS)} >build.log 2>&1\n"
             "echo $? >build.rc\n"
             "if [ \"$(cat build.rc)\" = 0 ]; then\n"
             f"{load}"
@@ -171,7 +174,7 @@ def _interpret(result, plan):
             None, False, None)
 
 
-def replay(source, out_dir, plan=None, image=None):
+def replay(source, out_dir, plan=None, image=None, build=None):
     """(status, reason, summary, sandbox_failed, match). plan: the dict of
     c_functions.plan_replay (None: plain replay of main with no input)."""
     if plan is not None and not isinstance(plan, dict):
@@ -182,7 +185,8 @@ def replay(source, out_dir, plan=None, image=None):
     args = list(plan.get("args") or [])
     if len(args) > MAX_ARGS:
         return "HARNESS_ERROR", f"ARGV_UNKNOWN: {len(args)} arguments (limit {MAX_ARGS})", None, False, None
-    files = {"prog.c": source + ("\n" + harness if harness else ""), "run.sh": run_script(len(args)),
+    flags = build.flags("replay") if build is not None else []
+    files = {"prog.c": source + ("\n" + harness if harness else ""), "run.sh": run_script(len(args), flags),
              "stdin.bin": plan.get("stdin") or b""}
     for i, a in enumerate(args):
         files[f"arg{i}.txt"] = a
@@ -190,7 +194,7 @@ def replay(source, out_dir, plan=None, image=None):
                     timeout=(config.REPLAY_BUILD_TIMEOUT_SECONDS
                              + (1 + config.SIGNAL_RERUNS) * (config.REPLAY_TIMEOUT_SECONDS + 3) + 10),
                     outputs=("build.rc", "build.log", "run.rc", "run.out", "run.err") + RERUN_OUTPUTS,
-                    env=config.REPLAY_ENV)
+                    env=config.REPLAY_ENV, **({"volumes": build.volumes} if build is not None and build.volumes else {}))
     os.makedirs(out_dir, exist_ok=True)
     sandbox.write_outputs(r, out_dir)
     if harness:
@@ -225,15 +229,21 @@ def combine(results):
     return "HARNESS_ERROR", "; ".join(r[1] for r in results if r[1])[:4000] or "no SAT function", None
 
 
-def analyse_program(run_id, prog, image=None):
+def analyse_program(run_id, prog, image=None, build=None):
     pid, source, entry, ce, nobody, functions = prog
     base = os.path.join(config.formal_run_dir(run_id), "replay", pid)
+    if build is not None and not build.allows("replay"):
+        reason = (f"NOT_LINKABLE: {build.describe('replay')}: the program does not link, so a counterexample "
+                  f"cannot be run (needs {' / '.join(config.C_TIER_USES['replay'][1])})")
+        return {"program_id": pid, "status": "HARNESS_ERROR", "reason": reason, "summary": None,
+                "details": None, "functions": [(f[0], "HARNESS_ERROR", f"{f[0]}: {reason}", None, None)
+                                               for f in functions], "sandbox_errors": 0}
     if entry != "functions":
         plan = plan_replay("main", ce, no_body_functions=nobody, source=source)
         if not plan["ok"]:
             return {"program_id": pid, "status": "HARNESS_ERROR", "reason": plan["reason"], "summary": None,
                     "details": details_of(plan, None), "functions": [], "sandbox_errors": 0}
-        status, reason, summary, sb, match = replay(source, base, plan, image=image)
+        status, reason, summary, sb, match = replay(source, base, plan, image=image, build=build)
         return {"program_id": pid, "status": status, "reason": reason, "summary": summary,
                 "details": details_of(plan, match), "functions": [], "sandbox_errors": int(sb)}
     per_fn, sb_errors = [], 0
@@ -243,7 +253,8 @@ def analyse_program(run_id, prog, image=None):
         if not plan["ok"]:
             per_fn.append((fname, "HARNESS_ERROR", f"{fname}: {plan['reason']}", None, details_of(plan, None)))
             continue
-        status, reason, summary, sb, match = replay(source, os.path.join(base, fname), plan, image=image)
+        status, reason, summary, sb, match = replay(source, os.path.join(base, fname), plan, image=image,
+                                                    build=build)
         sb_errors += int(sb)
         per_fn.append((fname, status, f"{fname}: {reason}" if reason else None, summary, details_of(plan, match)))
     status, reason, summary = combine([r[1:4] for r in per_fn])
@@ -255,7 +266,10 @@ def analyse_program(run_id, prog, image=None):
 def load(db_path, limit):
     conn = config.connect(db_path, read_only=True)
     run_id = fc.current_run(conn)
-    src = dict(fc.runnable_sources(conn))
+    allowed, _, builds = fc.c_programs(conn, "cbmc")
+    src = dict(allowed)
+    LOADED_BUILDS.clear()
+    LOADED_BUILDS.update(builds)
     rows = conn.execute("SELECT program_id, cbmc_entry, counterexample_json, cbmc_no_body_functions "
                         "FROM formal_results WHERE run_id=? AND cbmc_status='SAT' ORDER BY program_id",
                         (run_id,)).fetchall()
@@ -263,13 +277,18 @@ def load(db_path, limit):
     progs = []
     for pid, entry, ce, nobody in rows:
         if pid not in src:
-            sys.exit(f"ERROR: {pid} is not in {config.ANALYSIS_SET_C_RUNNABLE}; re-run run_cbmc_batch.py.")
+            sys.exit(f"ERROR: {pid}'s build tier no longer compiles (or it left the analysis set); "
+                     f"re-run run_cbmc_batch.py.")
         fns = [(n, fc.loads(p) or [], fc.loads(c), fc.loads(nb) or []) for n, p, c, nb in conn.execute(
             "SELECT function, params_json, counterexample_json, no_body_functions FROM formal_function_results "
             "WHERE run_id=? AND program_id=? AND cbmc_status='SAT' ORDER BY rowid", (run_id, pid))]
         progs.append((pid, src[pid] or "", entry, fc.loads(ce), fc.loads(nobody) or [], fns))
     conn.close()
     return run_id, progs
+
+
+# Builds of the analysis set's C programs read by load() (Phase 12), for main().
+LOADED_BUILDS = {}
 
 
 def store(db_path, run_id, results, reset):
@@ -325,8 +344,10 @@ def main(argv=None):
         shutil.rmtree(root)
     os.makedirs(root)
     print(f"Replaying {len(progs)} SAT counterexamples of formal run {run_id}")
-    with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
-        results = list(ex.map(lambda p: analyse_program(run_id, p), progs))
+    builds = {p[0]: LOADED_BUILDS[p[0]] for p in progs if p[0] in LOADED_BUILDS}
+    with c_build.header_mount([b for b in builds.values() if b.allows("replay")], image=image, use="replay"):
+        with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
+            results = list(ex.map(lambda p: analyse_program(run_id, p, build=builds.get(p[0])), progs))
     store(a.db, run_id, results, reset=a.replace)
 
     counts, adapted_counts, kind_counts = {}, {}, {}

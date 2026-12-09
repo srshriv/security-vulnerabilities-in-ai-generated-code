@@ -624,6 +624,50 @@ or connection). A timeout, a memory-limit kill, a non-zero exit without a traceb
 ENV_ERROR or an INPUT_ERROR never flags a program; ENV_ERROR and OUT_OF_MEMORY programs count as
 not executed.
 
+## Phase 12: Build C files with their project headers
+
+Trial 3: only 124 of 314 C files compiled by themselves, mostly because of `#include "x.h"`
+files of their own project; a file that does not compile gets no formal or dynamic result.
+We do not build projects: only the one credited file is compiled, alone or with its project's
+header files.
+
+Snapshot check (before building): `snapshot_projects.py` keeps the whole repository (GitHub
+tarball at the commit) when the repository is at most 100 MB, else every header and build file
+plus the sources of the credited file's directory. For about 750 repositories that is up to
+about 75 GB, not measurable here (fixtures only). The sparse fetch below takes only the headers
+a file needs, at most 5 MB per file: at most about 1 GB for the ~190 failing files, in practice
+tens of MB.
+
+| # | Item | Change | Checked here on real tools? |
+|---|------|--------|-----------------------------|
+| A1 | Header fetch, resumable | `fetch_headers.py fetch`: for each stage-1 C file (both batches) that does not compile alone (`build_tier` not ALONE / ALONE_GNU, or no tier and `compile_status` NULL / COMPILE_FAIL; `--all`: every one), the tree at `raw_files.commit_sha` (one call per repository and commit) and only the header files the file needs, transitively. A row without a commit uses the default branch only when the file there equals the stored content. Finished files are skipped on a re-run. Records in the staging database: `header_fetch_runs`, `header_programs`, `header_includes` (every include with its rule), `header_files`, `header_program_files` | Mocked GitHub only |
+| A2 | Resolution rules | `c_includes.resolve`: quoted form: the including directory (REL_DIR), each parent to the root (REL_PARENT), a unique tree path ending in `/a/b.h` (TREE_SUFFIX; several: longest shared prefix, then the smallest path, `ambiguous` = 1). Angle form: SYSTEM when every recorded toolchain has it (`scripts/system_headers.json`), else like the quoted form, not found = THIRD_PARTY_NOT_INSTALLED. Quoted not found = NOT_IN_PROJECT (SYSTEM if the compiler would find it there). Also NOT_A_HEADER (e.g. `.inc`, never fetched), SYMLINK, MACRO_INCLUDE. Limits per file: depth 10, 200 headers, 5 MB (LIMIT_DEPTH / LIMIT_COUNT / LIMIT_BYTES, recorded). The `-I` list is derived from the resolved paths; when the compiler would open a different file than the one resolved, it is recorded (`search_mismatches`) | Unit tests; gcc/clang search order checked in the dynamic image |
+| A3 | Store | `HEADER_STORE_DIR` (default `SNAPSHOT_DIR/headers`, refused inside the repository): `<owner>__<repo>/<commit>/<repository path>`; `index.json` lists each file's SHA-256, size and the repository's licence (its current licence, as the API gives it) and each program's headers, include directories, limits and missing headers | Mocked GitHub only |
+| A4 | Pack / unpack / verify | `pack ARCHIVE` (checks every file first, writes ARCHIVE.sha256), `unpack ARCHIVE --store DIR` (empty store only; only index.json and the regular files it lists, no links or `..`; files read-only; then verifies), `verify` (missing, changed, unlisted files) | Yes (fixture store) |
+| A5 | Untrusted headers | Read on the host only as text and hashed. `c_build.header_mount` checks every file against `index.json` and the include directories against the database, then unpacks them into a Docker volume mounted read-only at `/hdr/<raw_file_id>/` | Yes (dynamic image: writing fails, only listed files exist) |
+| A6 | System header list | `fetch_headers.py system-headers`: each image's compiler search directories (`-E -v`), listed with `find -L`. Recorded here: gcc11 6661 and clang16 6833 headers, aarch64. clang13 not recorded (formal image not built on this Mac) | gcc11, clang16 only |
+| B1 | Build ladder | `c_build.py`, `compile_check.py`: per toolchain (gcc11, clang13, clang16) the first of ALONE, ALONE_GNU (`-D_GNU_SOURCE`), WITH_HEADERS (without, then with `-D_GNU_SOURCE`), WITH_HEADERS_COMPILE_ONLY (`-c` only), else NONE with MISSING_PROJECT_HEADER / MISSING_THIRD_PARTY_HEADER / OTHER_ERROR (from the compiler's "file not found" and the fetch record). Linking: `-lm`; a file without `main` links as a shared object with `-Wl,--no-undefined`. The repaired source (Phase 1 preamble) is used only when its tier is at least as good under every toolchain and better under one. Stored in `c_build_tiers` (one row per program and toolchain, with every attempt) and `filtered_files.build_tier`, `build_reason`, `build_include_dirs`, `build_headers` (reference toolchain gcc11). `compile_status` follows the gcc11 tier (NONE = COMPILE_FAIL). Before: compile-only (`-fsyntax-only`); ALONE is stricter (it must link) | gcc11, clang16 in the dynamic image (every tier, incl. memmem: gcc11 ALONE, clang16 ALONE_GNU); clang13 not run |
+| B3 | Same flags everywhere | `c_build.Build.flags(use)` gives each tool the macros and `-I` paths of its toolchain's tier: compile check, CBMC (`-D`/`-I`, whole program and per function), the function list (clang13 AST), KLEE (clang13), CBMC / KLEE replays (gcc11, now linked with `-lm`), AFL++ and coverage builds (clang16), Cppcheck, `diagnose_kills.py` | Flags: unit tests. CBMC / KLEE with headers: not run (formal image) |
+| B4 | Pillar rules | `config.C_TIER_USES`: fuzz, coverage (clang16), KLEE (clang13), replays (gcc11) need a linking tier; CBMC and the function list need a compiling tier (COMPILE_ONLY included); static runs on every file. Refused programs: CBMC NOT_RUN, KLEE NOT_RUN, replay NOT_LINKABLE, dynamic NOT_RUNNABLE, each with the tier as the reason. Does not hold as asked: Flawfinder, Semgrep and CodeQL do not take the headers (Flawfinder and Semgrep read one file and have no include path; CodeQL `build-mode=none` takes none); only Cppcheck uses them, and its findings located in a header are dropped. KLEE links to LLVM bitcode, not with the system linker; the link rule is applied anyway, as asked | Unit tests |
+| B5 | Tier instead of "runnable" | View `analysis_set_c_runnable` removed; `analysis_set` has `build_tier` and `build_tier_<toolchain>`, view `analysis_set_c`. Matrix: `build_tier`, `build_tiers` (JSON). Counts per tier in the matrix manifest, `headline_metrics.json`, formal / dynamic / static summaries and the report; `sensitivity_build_tiers` repeats the C results for ALONE and ALONE_GNU only (by the gcc11 tier) | Fixtures |
+| B6 | Schema | `schema.sql`: `c_build_tiers`, the four `filtered_files` columns, two `pillar_matrix` columns; `staging_schema.sql`: the five header tables; `migrate.py` adds them | Unit test |
+| C1 | JavaScript CommonJS | Trial 3: 2 files went SYNTAX_OK -> SYNTAX_FAIL. A top-level `return` parses only as `commonjs` (espree). Modes are now module, commonjs, script in `js_parse.mjs`, ESLint and the syntax check | Yes (ESLint, espree) |
+| C2 | ESLint ERROR message | An ERROR keeps each mode's parser message (`static_tool_runs.error_text`; `ensure_error_text` as before). Expected to stay unparsable: TypeScript or Flow annotations in a `.js` file, decorators, template files (`<%= %>`), merge-conflict markers, snippets with `...` placeholders | Yes (ESLint) |
+
+Not verified on this Mac: the formal image (clang13 tiers, CBMC and KLEE with headers, the
+clang13 system-header list), the Linux amd64 images (header lists recorded on aarch64), a real
+GitHub fetch, CodeQL. Tests: `tests/test_p12_build_ladder.py`.
+
+Final-run question (D, answer only): the slow stages could run on every stage-1 file that at
+least one rater labelled Y, with the analysis set applied only when the matrix and report are
+built. It needs: a run scope view (Y by any rater, not excluded) used by the stages instead of
+`analysis_set`; stored results keyed by `program_id` only (already so); `build_pillar_matrix.py`,
+metrics, summaries and the report filtering by the final `analysis_set` at build time (summaries
+and the LLM review sample now read `analysis_set` directly); the manifest recording both the run
+scope and the set used, and the check that every program of the final set has results. The
+LLM review sample would have to be drawn from the final set, or drawn from the wider scope and
+filtered (smaller samples).
+
 ---
 
 ## Not fixable in code (authors must do these)
@@ -636,4 +680,5 @@ not executed.
 - **Not done.** Run the fixed pipeline once on the real database on the Linux machine (order in `README.md`), then replace every number in the paper from that run's files.
 - **Not done.** Run collection v2 (Phase 10; order in `README.md`, "Collection v2") and check the report's CAPPED / SHORT / INCOMPLETE queries.
 - **Not done.** Phase 11 on Linux: rebuild the dynamic image and build `docker/static_c`, run `diagnose_kills.py` on prog_000084, prog_000096, prog_000111, run `compile_check.py --recompute`, and run `list_python_imports.py` on the real database, then choose the packages to install.
+- **Not done.** Phase 12: fetch headers on the Mac, pack, unpack and verify on Linux, `compile_check.py --recompute --header-store`, then a trial (commands in `README.md`, "C build ladder").
 - **Not decided.** How batch-2 rows enter stage 1 (`filter_stage1.py` needs `keyword_in_comment`, which nothing sets for batch 2).

@@ -35,13 +35,29 @@ def current_run(conn):
     return runs[0]
 
 
-def runnable_sources(conn, limit=None):
-    """[(program_id, source)] of analysis_set_c_runnable, ordered by program_id."""
-    require_view(conn, config.ANALYSIS_SET_C_RUNNABLE)
-    sql = f"SELECT program_id, file_content FROM {config.ANALYSIS_SET_C_RUNNABLE} ORDER BY program_id"
-    if limit:
-        return conn.execute(sql + " LIMIT ?", (limit,)).fetchall()
-    return conn.execute(sql).fetchall()
+def c_programs(conn, use):
+    """C programs of analysis_set for one use of config.C_TIER_USES (Phase 12: replaces the single
+    "runnable" view). Returns (allowed [(program_id, source)], refused [(program_id, reason)],
+    builds {program_id: c_build.Build}), ordered by program_id."""
+    import c_build
+    require_view(conn, config.ANALYSIS_SET_C)
+    rows = conn.execute(f"SELECT program_id, file_content FROM {config.ANALYSIS_SET_C} "
+                        f"ORDER BY program_id").fetchall()
+    builds = c_build.load(conn, {pid for pid, _ in rows})
+    toolchain, tiers = config.C_TIER_USES[use]
+    allowed, refused = [], []
+    for pid, src in rows:
+        b = builds.setdefault(pid, c_build.Build(pid))
+        if b.allows(use):
+            allowed.append((pid, src))
+        else:
+            refused.append((pid, f"{b.describe(use)} does not allow {use} (needs {' / '.join(tiers)})"))
+    return allowed, refused, builds
+
+
+def runnable_sources(conn, use="cbmc"):
+    """[(program_id, source)] of the C programs whose build tier allows `use` (c_programs)."""
+    return c_programs(conn, use)[0]
 
 
 def rel_results(path):

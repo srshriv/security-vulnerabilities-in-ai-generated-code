@@ -201,3 +201,107 @@ CREATE TABLE IF NOT EXISTS snapshot_files (
     snapshot_id INTEGER REFERENCES snapshots(id),
     created_at TEXT NOT NULL
 );
+
+-- Phase 12: project headers of C files (fetch_headers.py). Headers are written under
+-- config.HEADER_STORE_DIR (outside the repository) as <owner>__<repo>/<commit>/<path>.
+-- One row per fetch run: which system header lists decided SYSTEM (toolchains, SHA-256 of
+-- config.SYSTEM_HEADERS_FILE) and the selection rule.
+CREATE TABLE IF NOT EXISTS header_fetch_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    selection TEXT NOT NULL,
+    system_toolchains TEXT NOT NULL,
+    system_headers_sha256 TEXT NOT NULL,
+    limits TEXT NOT NULL
+);
+
+-- One row per repository and commit whose tree was listed. licence: SPDX id of the
+-- repository's licence from its metadata (the repository as it is now: GitHub gives no licence
+-- per commit), NULL when it has none. tree_truncated: 1 when GitHub truncated the tree listing
+-- (TREE_SUFFIX may then miss a file).
+CREATE TABLE IF NOT EXISTS header_repos (
+    repo_name TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    licence TEXT,
+    tree_entries INTEGER,
+    tree_truncated INTEGER,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (repo_name, commit_sha)
+);
+
+-- One row per C file handled (resumable: files with a row are skipped). status DONE, or
+-- CONTEXT_UNAVAILABLE with reason (REPO_NOT_FOUND, COMMIT_NOT_FOUND, NO_DEFAULT_BRANCH_COMMIT,
+-- FILE_NOT_ON_DEFAULT_BRANCH, CONTENT_CHANGED). basis: RECORDED_COMMIT or DEFAULT_BRANCH_VERIFIED
+-- (as snapshot_files). headers / header_bytes: headers fetched for this file; limits_hit: JSON
+-- list of LIMIT_DEPTH / LIMIT_COUNT / LIMIT_BYTES; include_dirs: JSON list of repository
+-- directories ('' = root) to pass as -I, in order; search_mismatches: JSON list of includes for
+-- which the compiler, with those directories, would open another file than the resolution
+-- (c_includes.compiler_pick); not_in_project / third_party_missing / not_a_header: counts of
+-- distinct spellings.
+CREATE TABLE IF NOT EXISTS header_programs (
+    raw_file_id INTEGER PRIMARY KEY,
+    program_id TEXT,
+    repo_name TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    commit_sha TEXT,
+    basis TEXT,
+    status TEXT NOT NULL,
+    reason TEXT,
+    headers INTEGER,
+    header_bytes INTEGER,
+    max_depth INTEGER,
+    limits_hit TEXT,
+    include_dirs TEXT,
+    search_mismatches TEXT,
+    not_in_project INTEGER,
+    third_party_missing INTEGER,
+    not_a_header INTEGER,
+    ambiguous INTEGER,
+    tree_truncated INTEGER,
+    fetch_run_id INTEGER REFERENCES header_fetch_runs(id),
+    created_at TEXT NOT NULL
+);
+
+-- Every #include of the credited file and of every fetched header, in discovery order (seq).
+-- form quote / angle / macro. depth: of the included file (credited file = 0, so its includes
+-- are depth 1). status: FOUND (rule REL_DIR, REL_PARENT or TREE_SUFFIX; ambiguous = 1 when
+-- several tree paths matched, candidates = how many), SYSTEM, NOT_IN_PROJECT,
+-- THIRD_PARTY_NOT_INSTALLED, NOT_A_HEADER, SYMLINK, MACRO_INCLUDE, FETCH_FAILED,
+-- LIMIT_DEPTH, LIMIT_COUNT, LIMIT_BYTES (found, not fetched because of a limit).
+CREATE TABLE IF NOT EXISTS header_includes (
+    raw_file_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    from_path TEXT NOT NULL,
+    line INTEGER,
+    form TEXT NOT NULL,
+    spelling TEXT NOT NULL,
+    depth INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    resolved_path TEXT,
+    rule TEXT,
+    ambiguous INTEGER,
+    candidates INTEGER,
+    search_dir TEXT,
+    PRIMARY KEY (raw_file_id, seq)
+);
+
+-- Every header file written to the store (once per repository, commit and path).
+CREATE TABLE IF NOT EXISTS header_files (
+    repo_name TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    bytes INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (repo_name, commit_sha, path)
+);
+
+-- Headers a program needs (FOUND includes, fetched), in fetch order.
+CREATE TABLE IF NOT EXISTS header_program_files (
+    raw_file_id INTEGER NOT NULL,
+    seq INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    depth INTEGER NOT NULL,
+    PRIMARY KEY (raw_file_id, seq)
+);

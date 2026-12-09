@@ -1,10 +1,10 @@
 // Syntax check of one JavaScript file with ESLint's parser (espree) and the parse modes of
-// js_parse.mjs, in the same order as scripts/run_static.py runs ESLint: module with JSX,
-// then script with JSX. Run by compile_check.py inside the sandbox.
+// js_parse.mjs, in the same order as scripts/run_static.py runs ESLint: module, then commonjs,
+// then script, each with JSX. Run by compile_check.py inside the sandbox.
 //
 //   node js_syntax_check.mjs FILE
 //
-// Prints one JSON line {"source_type": "module" | "script" | null, "espree": version,
+// Prints one JSON line {"source_type": "module" | "commonjs" | "script" | null, "espree": version,
 // "errors": {mode: message}} and exits 0 when a mode parses, 1 when none does, 2 on a
 // usage or read error.
 import { readFileSync } from "node:fs";

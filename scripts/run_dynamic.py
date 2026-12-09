@@ -9,7 +9,8 @@ programs. Every compile and execute step runs in the Docker sandbox
                                  [--fuzz-seconds S] [--seed-run FORMAL_RUN_ID]
 
 Programs: every program of analysis_set in the chosen languages.
-  C, in analysis_set_c_runnable, one container per program:
+  C whose clang16 build tier links (Phase 12, config.C_TIER_USES "fuzz"), one container per program,
+  built with the tier's -D _GNU_SOURCE / -I <project header directories> (headers read-only):
     1. afl-clang-fast <config.DYNAMIC_C_CFLAGS> -c prog.c. A failed build is BUILD_FAILED
        and nothing runs (no build without sanitizers). (The compiler pass prints no
        instrumentation count without a terminal, so the build log is not read for it.)
@@ -46,7 +47,7 @@ Programs: every program of analysis_set in the chosen languages.
     TIMEOUT (a replay exceeded the limit), else FUZZ_ERROR (afl-fuzz failed), else
     NO_CRASH. A status other than CRASH / NO_CRASH / NO_ENTRY_POINT becomes OUT_OF_MEMORY
     when the container's memory-kill counter rose during the driver (Phase 11.2).
-  C not in analysis_set_c_runnable: NOT_RUNNABLE.
+  C whose build tier does not link (or NONE): NOT_RUNNABLE, with the tier as reason.
   Python with compile_status SYNTAX_OK, one container per program: python3 prog.py under
     coverage.py with config.PYTHON_HEADLESS_ENV (Qt offscreen, SDL dummy, matplotlib Agg),
     once per input of config.DYNAMIC_SCRIPTED_INPUTS on stdin, each with a
@@ -83,6 +84,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 
+import c_build
 import config
 import deduplicate_crashes as dd
 import dynamic_common as dc
@@ -141,10 +143,12 @@ def c_wall_timeout(n_seeds, fuzz_seconds):
             + replays * (1 + config.SIGNAL_RERUNS) * (config.DYNAMIC_EXEC_TIMEOUT_SECONDS + 3))
 
 
-def c_driver(fuzz_seconds):
-    """Shell script run in the sandbox for one C program (written here, not corpus code)."""
+def c_driver(fuzz_seconds, flags=()):
+    """Shell script run in the sandbox for one C program (written here, not corpus code). flags:
+    the clang16 build tier's -D _GNU_SOURCE and -I <project header directories> (Phase 12,
+    c_build.Build.flags("fuzz")), used by the AFL++ build and the coverage build."""
     cc = q(config.DYNAMIC_C_CC)
-    cflags = " ".join(q(f) for f in config.DYNAMIC_C_CFLAGS)
+    cflags = " ".join(q(f) for f in tuple(config.DYNAMIC_C_CFLAGS) + tuple(flags))
     libs = " ".join(q(f) for f in config.DYNAMIC_C_LIBS)
     afl_env = env_words(config.DYNAMIC_AFL_ENV)
     replay_env = env_words(config.DYNAMIC_REPLAY_ENV)
@@ -153,7 +157,7 @@ def c_driver(fuzz_seconds):
     tms = config.DYNAMIC_AFL_EXEC_TIMEOUT_MS
     fuzz_wall = int(fuzz_seconds) + config.DYNAMIC_AFL_GRACE_SECONDS
     cov_cc = q(config.DYNAMIC_COV_CC)
-    cov_cflags = " ".join(q(f) for f in config.DYNAMIC_COV_CFLAGS)
+    cov_cflags = " ".join(q(f) for f in tuple(config.DYNAMIC_COV_CFLAGS) + tuple(flags))
     cov_t = config.DYNAMIC_COV_EXEC_TIMEOUT_SECONDS
     cov_budget = config.DYNAMIC_COV_REPLAY_BUDGET_SECONDS
     return f"""set -u
@@ -503,14 +507,16 @@ def load_seeds(seed_run, pid):
     return list(klee_seed_prep.DEFAULT_SEEDS), "default"
 
 
-def analyse_c(pid, source, row, run_dir, fuzz_seconds, seed_run, image=None):
+def analyse_c(pid, source, row, run_dir, fuzz_seconds, seed_run, image=None, build=None):
     seeds, seed_type = load_seeds(seed_run, pid)
     files = {"prog.c": source}
     for i, s in enumerate(seeds):
         files[f"seeds/s{i:03d}"] = s
     row.update(exec_method="afl++", seed_type=seed_type)
-    r = sandbox.run_script(image or config.DYNAMIC_SANDBOX_IMAGE, c_driver(fuzz_seconds), files,
-                           timeout=c_wall_timeout(len(seeds), fuzz_seconds), outputs=("res",))
+    flags = build.flags("fuzz") if build is not None else ()
+    r = sandbox.run_script(image or config.DYNAMIC_SANDBOX_IMAGE, c_driver(fuzz_seconds, flags), files,
+                           timeout=c_wall_timeout(len(seeds), fuzz_seconds), outputs=("res",),
+                           **({"volumes": build.volumes} if build is not None and build.volumes else {}))
     if r.error or r.timed_out:
         row.update(exec_status="SANDBOX_ERROR", exec_error=f"sandbox: {r.error or 'driver exceeded its time limit'}")
         return row
@@ -989,14 +995,20 @@ def analyse_python(pid, source, row, run_dir, image=None, context=None):
 
 # --------------------------------------------------------------------------- plan, store
 
+# Builds of the C programs read by plan_programs (Phase 12), for main().
+PLAN_BUILDS = {}
+
 def plan_programs(db_path, languages, limit):
     """[(program_id, language, compile_status, source, action, reason)]; action is 'c',
     'python', 'NOT_RUNNABLE' or 'NOT_SUPPORTED'. Exits on Python rows that were never
     syntax-checked."""
     conn = config.connect(db_path, read_only=True)
     fc.require_view(conn, config.ANALYSIS_SET)
-    fc.require_view(conn, config.ANALYSIS_SET_C_RUNNABLE)
-    runnable = {r[0] for r in conn.execute(f"SELECT program_id FROM {config.ANALYSIS_SET_C_RUNNABLE}")}
+    allowed, refused, builds = fc.c_programs(conn, "fuzz") if "C" in languages else ([], [], {})
+    runnable = {pid for pid, _ in allowed}
+    refused = dict(refused)
+    PLAN_BUILDS.clear()
+    PLAN_BUILDS.update(builds)
     marks = ",".join("?" * len(languages))
     rows = conn.execute(f"SELECT program_id, language, compile_status, file_content FROM {config.ANALYSIS_SET} "
                         f"WHERE language IN ({marks}) ORDER BY language, program_id", languages).fetchall()
@@ -1010,8 +1022,7 @@ def plan_programs(db_path, languages, limit):
             if pid in runnable:
                 plan.append((pid, lang, cs, src, "c", None))
             else:
-                plan.append((pid, lang, cs, src, "NOT_RUNNABLE",
-                             f"not in {config.ANALYSIS_SET_C_RUNNABLE} (compile_status={cs})"))
+                plan.append((pid, lang, cs, src, "NOT_RUNNABLE", refused.get(pid, f"compile_status={cs}")))
         elif cs == config.SYNTAX_FAIL:
             plan.append((pid, lang, cs, src, "NOT_RUNNABLE", f"compile_status={cs}"))
         elif lang == "Python":
@@ -1125,19 +1136,22 @@ def main(argv=None):
 
     py_context = python_context(a.db, [p[0] for p in to_run if p[4] == "python"])
 
+    builds = {p[0]: PLAN_BUILDS[p[0]] for p in to_run if p[4] == "c" and p[0] in PLAN_BUILDS}
+
     def work(item):
         pid, lang, cs, src, action, _ = item
         row = new_row(pid, lang, cs, run_id)
         if action == "c":
-            return analyse_c(pid, src or "", row, run_dir, a.fuzz_seconds, a.seed_run)
+            return analyse_c(pid, src or "", row, run_dir, a.fuzz_seconds, a.seed_run, build=builds.get(pid))
         return analyse_python(pid, src or "", row, run_dir, context=py_context.get(pid))
 
-    with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
-        futures = [ex.submit(work, item) for item in to_run]
-        for i, fut in enumerate(as_completed(futures), 1):
-            record(fut.result())
-            if i % 25 == 0 or i == len(futures):
-                print(f"  {i}/{len(futures)} executed")
+    with c_build.header_mount(list(builds.values()), use="fuzz"):
+        with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
+            futures = [ex.submit(work, item) for item in to_run]
+            for i, fut in enumerate(as_completed(futures), 1):
+                record(fut.result())
+                if i % 25 == 0 or i == len(futures):
+                    print(f"  {i}/{len(futures)} executed")
 
     sandbox_errors = sum(v for (lang, st), v in counts.items() if st == "SANDBOX_ERROR")
     budget = sandbox.report_budget("dynamic")

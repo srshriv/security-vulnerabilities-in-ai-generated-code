@@ -42,7 +42,7 @@ needs_dynamic = pytest.mark.skipif(not DYN_OK, reason=f"dynamic sandbox unavaila
 
 # fixture -> expected parse mode (None: no mode parses)
 JS_EXPECTED = {"es_module.js": "module", "jsx_component.js": "module", "component.jsx": "module",
-               "script_with.js": "script", "broken.js": None}
+               "script_with.js": "commonjs", "broken.js": None}     # Phase 12: commonjs before script
 
 
 def js_text(name):
@@ -55,7 +55,7 @@ def js_text(name):
 def test_parse_modes_are_shared_and_ordered_module_then_script():
     src = open(config.JS_PARSE_FILE, encoding="utf-8").read()
     m = re.search(r"JS_SOURCE_TYPES = \[([^\]]*)\]", src)
-    assert [x.strip().strip('"') for x in m.group(1).split(",")] == list(config.JS_SOURCE_TYPES) == ["module", "script"]
+    assert [x.strip().strip('"') for x in m.group(1).split(",")] == list(config.JS_SOURCE_TYPES) == ["module", "commonjs", "script"]
     assert "ECMA_FEATURES = { jsx: true }" in src
     eslint_cfg = open(config.ESLINT_CONFIG, encoding="utf-8").read()
     assert 'from "./js_parse.mjs"' in eslint_cfg and "process.env.VULN_STUDY_JS_SOURCE_TYPE" in eslint_cfg
@@ -76,10 +76,11 @@ def test_eslint_reads_module_jsx_and_script_and_errors_only_when_both_fail(tmp_p
     assert rec["js_source_type"] == want
     if want is None:
         assert rec["status"] == "ERROR"
-        assert "module: line 3: Parsing error" in rec["error"] and "script: line 3: Parsing error" in rec["error"]
+        for mode in config.JS_SOURCE_TYPES:
+            assert f"{mode}: line 3: Parsing error" in rec["error"]
     else:
         assert rec["status"] == "OK", rec["error"]
-    if want == "script":       # the failed module attempt is kept next to the used output
+    if want in ("commonjs", "script"):       # the failed module attempt is kept next to the used output
         assert (tmp_path / "raw" / "ESLint" / "p1.module.json").is_file()
 
 

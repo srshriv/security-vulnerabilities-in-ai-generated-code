@@ -57,7 +57,7 @@ def test_javascript_is_checked_as_module_then_script(monkeypatch):
     assert {"src/f00000.js", "src/f00001.js", "tools/js_syntax_check.mjs", "tools/js_parse.mjs",
             "tools/node_modules/espree/package.json"} <= set(seen["files"])
     assert "node tools/js_syntax_check.mjs src/f00000.js" in seen["script"]
-    assert config.JS_SOURCE_TYPES == ("module", "script")
+    assert config.JS_SOURCE_TYPES == ("module", "commonjs", "script")      # Phase 12: commonjs added
     assert "node --check" not in seen["script"]
 
 
@@ -74,7 +74,7 @@ def test_real_javascript_script_and_module(tmp_path):
     # (Phase 11, trial 2 decision), so it is 'module' now
     assert got["cjs"] == ("SYNTAX_OK", None, "module")
     assert got["esm"] == ("SYNTAX_OK", None, "module")
-    assert got["with"] == ("SYNTAX_OK", None, "script")
+    assert got["with"] == ("SYNTAX_OK", None, "commonjs")      # Phase 12: sloppy code parses as commonjs first
     assert got["bad"] == (config.SYNTAX_FAIL, None, None)
 
 
@@ -104,7 +104,7 @@ def test_recompute_checks_every_file_and_records_changes(full_db, tmp_path, monk
     assert len(rows) >= 3 and any(cs is not None for _, _, cs in rows)
     first, second = rows[0][0], rows[1][0]
 
-    def fake_statuses(items, image=None):
+    def fake_statuses(items, image=None, **kw):
         assert len(items) == len(rows)                  # every file, whatever its stored status
         out = {pid: ("SYNTAX_OK" if lang != "C" else "COMPILED", None,
                      "module" if lang == "JavaScript" else None) for pid, lang, _ in items}
@@ -113,8 +113,9 @@ def test_recompute_checks_every_file_and_records_changes(full_db, tmp_path, monk
         return out
     monkeypatch.setattr(compile_check, "statuses", fake_statuses)
     monkeypatch.setattr(compile_check, "preflight", lambda image=None, interpreters=True: None)
+    monkeypatch.setattr(compile_check, "preflight_c", lambda toolchains: None)       # Phase 12
     monkeypatch.setattr(sandbox, "report_budget", lambda name: {"ok": True})
-    rc = compile_check.run_compile_checks(str(full_db), recompute=True)
+    rc = compile_check.run_compile_checks(str(full_db), recompute=True, no_headers=True)
     assert rc == 1                                      # the file without a result is listed
     conn = config.connect(str(full_db))
     got = dict(conn.execute("SELECT program_id, compile_status FROM filtered_files WHERE stage1 = 'PASSED'"))
