@@ -397,7 +397,16 @@ CBMC runs in the formal sandbox as `cbmc prog.c --xml-ui --trace --unwind 10
 --div-by-zero-check`; the time limit is enforced by the sandbox. Statuses: `SAT`,
 `ASSERTION_ONLY` (only the program's own `assert` fails; never a formal flag),
 `UNSAT_BOUNDED` (no violation within the bound; not a proof of safety), `PARSE_ERROR`,
-`NO_ENTRY_POINT`, `TIMEOUT`, `TOOL_ERROR`, `NOT_RUN`. Files without `main` are analysed per
+`NO_ENTRY_POINT`, `TIMEOUT`, `OUT_OF_MEMORY`, `TOOL_ERROR`, `NOT_RUN`. Every run stores its exit
+code, stderr tail, elapsed time, memory-kill count and peak memory (`cbmc_exit_code`,
+`cbmc_stderr_tail`, `cbmc_elapsed_seconds`, `cbmc_oom_kills`, `cbmc_memory_peak_bytes`).
+The sandbox wrapper reads the container's own cgroup counter (`memory.events` `oom_kill`) before
+and after every command; a run of any tool that did not finish while it rose is
+`OUT_OF_MEMORY`. To find out why runs were killed (exit 137):
+`python3 scripts/diagnose_kills.py [--program ID ...]` runs each program's CBMC command twice
+(configured limits, then twice the memory) and prints a verdict per program
+(`OUT_OF_MEMORY`, `TIME_LIMIT`, `SIGKILL_NOT_MEMORY`, `FINISHED`, `UNDETERMINED`) to
+`results/diagnostics/<time>/`. Files without `main` are analysed per
 function (`cbmc --function`); that result sets `formal_function_flag`, kept apart from the
 whole-program `formal_flag`, and every formal number is reported twice (whole program;
 plus functions). KLEE uses the POSIX runtime with symbolic arguments and stdin, or a

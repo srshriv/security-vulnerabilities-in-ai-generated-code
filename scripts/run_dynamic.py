@@ -44,7 +44,8 @@ Programs: every program of analysis_set in the chosen languages.
        skipped), COV_TOOL_ERROR, COV_REPLAY_INCOMPLETE (replay budget exceeded).
     Status: CRASH, else UNEXPLAINED_SIGNAL (an input gave only bare signals), else
     TIMEOUT (a replay exceeded the limit), else FUZZ_ERROR (afl-fuzz failed), else
-    NO_CRASH.
+    NO_CRASH. A status other than CRASH / NO_CRASH / NO_ENTRY_POINT becomes OUT_OF_MEMORY
+    when the container's memory-kill counter rose during the driver (Phase 11.2).
   C not in analysis_set_c_runnable: NOT_RUNNABLE.
   Python with compile_status SYNTAX_OK, one container per program: python3 prog.py under
     coverage.py with config.PYTHON_HEADLESS_ENV (Qt offscreen, SDL dummy, matplotlib Agg),
@@ -515,7 +516,26 @@ def analyse_c(pid, source, row, run_dir, fuzz_seconds, seed_run, image=None):
     sandbox.write_outputs(r, out_dir, prefix="res")
     row["raw_path"] = fc.rel_results(out_dir)
     files = {k[len("res/"):]: v for k, v in r.files.items() if k.startswith("res/")}
-    return interpret_c(files, row)
+    return apply_memory_c(interpret_c(files, row), r)
+
+
+# C statuses that are a finished result: a memory kill during the driver never replaces them.
+C_FINISHED_STATUSES = ("CRASH", "NO_CRASH", "NO_ENTRY_POINT")
+
+
+def apply_memory_c(row, r):
+    """Phase 11.2: record the container's memory-kill count (exec_details.memory); a C program
+    whose result is not finished (BUILD_FAILED, FUZZ_ERROR, TIMEOUT, UNEXPLAINED_SIGNAL) while
+    the counter rose is OUT_OF_MEMORY."""
+    details = dict(row.get("exec_details") or {})
+    details["memory"] = r.memory
+    row["exec_details"] = details
+    if r.out_of_memory and row["exec_status"] not in C_FINISHED_STATUSES:
+        row["exec_error"] = (f"{sandbox.memory_note(r)}; was {row['exec_status']}: "
+                             f"{row['exec_error'] or ''}")[:4000]
+        row["exec_status"] = config.OUT_OF_MEMORY
+        row["afl_crashed"] = row["afl_hang"] = None
+    return row
 
 
 # --------------------------------------------------------------------------- Python
@@ -554,16 +574,18 @@ def python_wall_timeout(n_inputs):
 def python_driver(n_inputs):
     t = config.DYNAMIC_EXEC_TIMEOUT_SECONDS
     runs = "".join(f"""s=$(date +%s%N)
+o=$(sb_oom)
 SB_EXC_FILE=/work/in/$R/exc_{i} PYTHONPATH=/work/in/.sbsite timeout -k 2 {t} python3 -m coverage run --rcfile=.covrc prog.py <inputs/in_{i} >$R/.out 2>$R/.err
 echo $? >$R/rc_{i}
 echo $(( ($(date +%s%N) - s) / 1000000 )) >$R/ms_{i}
+echo "$o $(sb_oom)" >$R/oom_{i}
 cap $R/.out $R/out_{i}; cap $R/.err $R/err_{i}
 """ for i in range(n_inputs))
     return f"""set -u
 R=res
 mkdir -p $R .cov
 cap() {{ head -c 65536 "$1" >"$2"; rm -f "$1"; }}
-{runs}timeout -k 2 120 python3 -m coverage combine --rcfile=.covrc >$R/cov_combine.log 2>&1
+{sandbox.OOM_COUNTER_SH}{runs}timeout -k 2 120 python3 -m coverage combine --rcfile=.covrc >$R/cov_combine.log 2>&1
 timeout -k 2 120 python3 -m coverage json --rcfile=.covrc -o $R/cov.json --include=/work/in/prog.py >$R/cov_json.log 2>&1
 echo $? >$R/cov.rc
 exit 0
@@ -608,14 +630,28 @@ def env_error_rule(exc, mro, message):
     return None
 
 
-def classify_run_detail(rc, ms, stderr, mro=None):
-    """{outcome, type, mro, env_rule} of one run of a Python program on one input."""
-    out = {"outcome": None, "type": None, "mro": mro or None, "env_rule": None}
+def oom_delta(text):
+    """Memory kills during one Python run from the driver's "before after" counter line;
+    None when the counter was not readable."""
+    parts = (text or "").split()
+    if len(parts) != 2 or not all(p.isdigit() for p in parts):
+        return None
+    return int(parts[1]) - int(parts[0])
+
+
+def classify_run_detail(rc, ms, stderr, mro=None, oom_kills=None):
+    """{outcome, type, mro, env_rule} of one run of a Python program on one input.
+    oom_kills: memory kills in the container during this run (Phase 11.2): a run that did
+    not exit normally and was not timed out while it rose is OUT_OF_MEMORY."""
+    out = {"outcome": None, "type": None, "mro": mro or None, "env_rule": None, "oom_kills": oom_kills}
     if rc == 124 or (rc == 137 and ms is not None and ms >= config.DYNAMIC_EXEC_TIMEOUT_SECONDS * 1000):
         out["outcome"] = "TIMEOUT"
         return out
     if rc == 0:
         out["outcome"] = "OK"
+        return out
+    if oom_kills:
+        out["outcome"] = config.OUT_OF_MEMORY
         return out
     exc, message = exception_line(stderr)
     if exc is not None:
@@ -670,7 +706,8 @@ def interpret_python(files, row, n_inputs):
                     mro = parsed
             except ValueError:
                 mro = None          # unreadable: the traceback name is used instead
-        d = classify_run_detail(rc, _int(files, f"ms_{i}"), _text(files, f"err_{i}"), mro)
+        d = classify_run_detail(rc, _int(files, f"ms_{i}"), _text(files, f"err_{i}"), mro,
+                                oom_delta(_text(files, f"oom_{i}")))
         d.update(input=i, exit_code=rc)
         details.append(d)
         outcomes.append(d["outcome"])
@@ -718,7 +755,10 @@ def analyse_python(pid, source, row, run_dir, image=None):
     sandbox.write_outputs(r, out_dir, prefix="res")
     row["raw_path"] = fc.rel_results(out_dir)
     files = {k[len("res/"):]: v for k, v in r.files.items() if k.startswith("res/")}
-    return interpret_python(files, row, len(inputs))
+    row = interpret_python(files, row, len(inputs))
+    if isinstance(row.get("exec_details"), dict):
+        row["exec_details"]["memory"] = r.memory
+    return row
 
 
 # --------------------------------------------------------------------------- plan, store

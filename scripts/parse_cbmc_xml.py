@@ -147,6 +147,16 @@ def _error_text(root, stderr_text, raw=""):
     return text[-ERROR_TEXT_LIMIT:] if text else None
 
 
+_STATUS_TEXT = re.compile(r'<message type="STATUS-MESSAGE">\s*<text>(.*?)</text>', re.DOTALL)
+
+
+def last_status_message(xml_text):
+    """Text of the last STATUS-MESSAGE CBMC wrote, also from truncated XML (a killed run),
+    or None: where CBMC was when it stopped (e.g. 'converting SSA')."""
+    found = _STATUS_TEXT.findall(xml_text or "")
+    return found[-1].strip() if found else None
+
+
 def classify(xml_text, stderr_text="", returncode=None, timed_out=False):
     res = {"status": None, "failed_properties": [], "property_classes": [], "unwinding_complete": None,
            "failures": [], "cwes": [], "cwe": None, "counterexample": None, "no_body_functions": [], "cprover_status": None, "error_text": None}
@@ -223,7 +233,7 @@ def aggregate_functions(results):
 
     SAT if any function is SAT; UNSAT_BOUNDED only if every function is;
     ASSERTION_ONLY if every function is UNSAT_BOUNDED or ASSERTION_ONLY and one is
-    ASSERTION_ONLY; otherwise the first of PARSE_ERROR, TIMEOUT, TOOL_ERROR,
+    ASSERTION_ONLY; otherwise the first of PARSE_ERROR, TIMEOUT, OUT_OF_MEMORY, TOOL_ERROR,
     NO_ENTRY_POINT present.
     No functions -> NO_ENTRY_POINT. Returns (status, unwinding_complete).
     """
@@ -238,7 +248,7 @@ def aggregate_functions(results):
     if all(s in ("UNSAT_BOUNDED", "ASSERTION_ONLY") for s in statuses):
         flags = [r["unwinding_complete"] for _, r in results]
         return "ASSERTION_ONLY", (None if None in flags else min(flags))
-    for s in ("PARSE_ERROR", "TIMEOUT", "TOOL_ERROR", "NO_ENTRY_POINT"):
+    for s in ("PARSE_ERROR", "TIMEOUT", config.OUT_OF_MEMORY, "TOOL_ERROR", "NO_ENTRY_POINT"):
         if s in statuses:
             return s, None
     return "TOOL_ERROR", None

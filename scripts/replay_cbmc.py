@@ -27,6 +27,8 @@ For every SAT program of the current formal run (run_cbmc_batch.py):
        NOT_CONFIRMED  the program finished without a sanitizer report
        HARNESS_ERROR  not replayable, or the build failed (not_confirmed_reason says why)
        TIMEOUT        the run exceeded its limit
+       OUT_OF_MEMORY  no sanitizer report and the run did not finish while the container's
+                      memory-kill counter rose (Phase 11.2)
      For 'functions' programs: CONFIRMED if any SAT function is confirmed, else
      UNEXPLAINED_SIGNAL, TIMEOUT, NOT_CONFIRMED, HARNESS_ERROR in that order; per function in
      formal_function_results.replay_result.
@@ -84,7 +86,16 @@ def _is_signal(rc):
 
 
 def interpret(result):
-    """(status, reason, sanitizer summary, sandbox_failed) from a sandbox Result."""
+    """(status, reason, sanitizer summary, sandbox_failed) from a sandbox Result. A replay
+    without a sanitizer report that did not exit normally (TIMEOUT, UNEXPLAINED_SIGNAL, a
+    failed build) while the container's memory-kill counter rose is OUT_OF_MEMORY."""
+    status, reason, summary, sb = _interpret(result)
+    if result.out_of_memory and status in ("TIMEOUT", "UNEXPLAINED_SIGNAL", "HARNESS_ERROR") and not sb:
+        return config.OUT_OF_MEMORY, f"{sandbox.memory_note(result)}; was {status}: {reason or ''}"[:4000], None, sb
+    return status, reason, summary, sb
+
+
+def _interpret(result):
     if result.error and not result.timed_out:
         return "HARNESS_ERROR", f"sandbox: {result.error}", None, True
     if result.timed_out:
@@ -133,7 +144,7 @@ def replay(source, out_dir, harness=None, image=None):
 
 def combine(results):
     """Program result from per-function results [(status, reason, summary)]."""
-    for want in ("CONFIRMED", "UNEXPLAINED_SIGNAL", "TIMEOUT", "NOT_CONFIRMED"):
+    for want in ("CONFIRMED", "UNEXPLAINED_SIGNAL", "TIMEOUT", config.OUT_OF_MEMORY, "NOT_CONFIRMED"):
         hits = [r for r in results if r[0] == want]
         if hits:
             return want, (None if want == "CONFIRMED" else "; ".join(r[1] for r in hits if r[1])[:4000]), hits[0][2]

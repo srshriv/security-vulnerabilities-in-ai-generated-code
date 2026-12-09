@@ -484,7 +484,7 @@ def test_dynamic_step_continues_and_passes_within_the_share(db, tmp_path, monkey
     monkeypatch.setattr(run_dynamic, "preflight", lambda languages, image=None: {"image": "fake"})
     calls = []
 
-    def fake(image, argv, files, timeout, outputs, stdin_name, env, executables):
+    def fake(image, argv, files, timeout, outputs, stdin_name, env, executables, limits=None):
         calls.append(files.get("prog.c") is not None)
         failing = len(calls) <= 2                      # the first program fails twice
         return sandbox.Result(None if failing else 0, "", "", False, 0.1, {},
@@ -511,7 +511,7 @@ def test_compile_check_goes_on_after_a_failed_batch(monkeypatch):
     monkeypatch.setattr(compile_check, "BATCH_SIZE", 2)
     seen = []
 
-    def fake(image, argv, files, timeout, outputs, stdin_name, env, executables):
+    def fake(image, argv, files, timeout, outputs, stdin_name, env, executables, limits=None):
         seen.append(sorted(f for f in files if f.startswith("src/")))
         if len(seen) <= 2:
             return sandbox.Result(None, "", "", False, 0.1, {}, "sandbox failed (docker exit 125)")

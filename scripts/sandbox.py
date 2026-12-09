@@ -15,6 +15,13 @@ run(); nothing here falls back to running on the host. The container has
   * CPU, memory (no swap) and pids limits (config.SANDBOX_LIMITS)
   * a wall-clock timeout: the command runs under coreutils `timeout`; the
     container is killed if it outlives that by a margin.
+  * the container's own memory cgroup is read before and after the command (Phase 11.2):
+    the oom_kill counter of memory.events (cgroup v2; memory.oom_control on cgroup v1),
+    memory.peak and memory.max. Result.oom_kills is the number of processes the kernel
+    killed because the container reached its memory limit during the command (None when
+    the counter is not readable); Result.memory holds every value read. Each pipeline
+    script turns a run that did not finish and during which oom_kills > 0 into its own
+    status OUT_OF_MEMORY. Result.elapsed_ms is the command's own wall time.
 
 Input files go in as a tar stream on the container's stdin; requested output files
 come back as a tar stream on its stdout. No host directory is mounted.
@@ -65,15 +72,49 @@ CONTAINER_MARGIN_SECONDS = 60
 
 STATUS_DIR = "/sb"
 
+# Shell function that prints the container's oom_kill counter (cgroup v2 memory.events,
+# else cgroup v1 memory.oom_control), or NA. Driver scripts that run several steps include
+# it to attribute a kill to one step (run_dynamic.py).
+OOM_COUNTER_SH = r"""sb_oom() {
+  for f in /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory/memory.oom_control; do
+    if [ -r "$f" ]; then awk '$1 == "oom_kill" {print $2; found=1} END {if (!found) print "NA"}' "$f"; return; fi
+  done
+  echo NA
+}
+"""
+
 _SCRIPT = r"""
 set -u
+sb_mem() {
+  if [ -r /sys/fs/cgroup/memory.events ]; then
+    echo v2 >/sb/.sb_cg
+    cat /sys/fs/cgroup/memory.events >/sb/.sb_mem_$1 2>/dev/null
+    if [ "$1" = after ]; then
+      cat /sys/fs/cgroup/memory.peak >/sb/.sb_mem_peak 2>/dev/null
+      cat /sys/fs/cgroup/memory.max >/sb/.sb_mem_max 2>/dev/null
+    fi
+  elif [ -r /sys/fs/cgroup/memory/memory.oom_control ]; then
+    echo v1 >/sb/.sb_cg
+    cat /sys/fs/cgroup/memory/memory.oom_control >/sb/.sb_mem_$1 2>/dev/null
+    if [ "$1" = after ]; then
+      cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes >/sb/.sb_mem_peak 2>/dev/null
+      cat /sys/fs/cgroup/memory/memory.limit_in_bytes >/sb/.sb_mem_max 2>/dev/null
+    fi
+  else
+    echo none >/sb/.sb_cg
+  fi
+}
 mkdir /work/in /work/tmp || exit 90
 tar -xf - -C /work/in || exit 91
 cd /work/in
+sb_mem before
 s=$(date +%s)
+sn=$(date +%s%N)
 timeout -k 5 "$SB_TIMEOUT" "$@" <"$SB_STDIN" >/work/.sb_stdout 2>/work/.sb_stderr
 echo $? >/sb/.sb_rc
+echo $(( ($(date +%s%N) - sn) / 1000000 )) >/sb/.sb_elapsed_ms
 echo $(( $(date +%s) - s )) >/sb/.sb_elapsed
+sb_mem after
 df -Pk /work | awk 'NR == 2 {print $4 " " $2}' >/sb/.sb_work_kb
 set --
 for p in $SB_OUTPUTS; do [ -e "/work/in/$p" ] && set -- "$@" "work/in/$p"; done
@@ -93,6 +134,15 @@ class Result:
     error: str | None = None        # sandbox failure (not a failure of the command)
     error_kind: str | None = None   # WORK_DIR_FULL, SANDBOX (other failures) or None
     attempts: int = 1               # sandbox calls made (a failed call is retried once)
+    elapsed_ms: int | None = None   # wall time of the command itself (inside the container)
+    oom_kills: int | None = None    # processes killed at the container's memory limit during
+                                    # the command; None: counter not readable
+    memory: dict | None = None      # cgroup values read by the wrapper (parse_memory)
+
+    @property
+    def out_of_memory(self):
+        """True when the kernel killed a process of the command at the memory limit."""
+        return bool(self.oom_kills)
 
 
 def check(image):
@@ -163,8 +213,8 @@ def _input_tar(files, executables=()):
     return buf.getvalue()
 
 
-def docker_command(image, name, timeout, outputs=(), stdin_name=None, env=None, argv=()):
-    lim = config.SANDBOX_LIMITS
+def docker_command(image, name, timeout, outputs=(), stdin_name=None, env=None, argv=(), limits=None):
+    lim = dict(config.SANDBOX_LIMITS, **(limits or {}))
     cmd = [shutil.which("docker") or "docker", "run", "--rm", "-i", "--name", name,
            "--network", "none",
            "--read-only",
@@ -188,20 +238,22 @@ def docker_command(image, name, timeout, outputs=(), stdin_name=None, env=None, 
     return cmd
 
 
-def run(image, argv, files, timeout, outputs=(), stdin_name=None, env=None, executables=()):
+def run(image, argv, files, timeout, outputs=(), stdin_name=None, env=None, executables=(), limits=None):
     """Run argv in /work/in of a fresh container holding `files` ({relative path: bytes|str}).
 
     outputs: relative paths (files or directories) to copy back after the command.
     Returns a Result. Never raises for a failing command; Result.error is set when
     the sandbox itself failed (Docker error, unreadable output, full work directory),
     with Result.error_kind WORK_DIR_FULL or SANDBOX.
+    limits: overrides of config.SANDBOX_LIMITS for this call (diagnostics only, e.g.
+    diagnose_kills.py; pipeline steps always run with the configured limits).
     """
-    res = _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables)
+    res = _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables, limits)
     first_error = None
     if res.error:
         # Phase 9 decision (Linux fix 7): a failed sandbox call is retried once.
         first_error = res.error
-        res = _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables)
+        res = _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables, limits)
         res.attempts = 2
     if res.error and not res.error_kind:
         res.error_kind = "SANDBOX"
@@ -263,9 +315,9 @@ def report_budget(step):
     return b
 
 
-def _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables):
+def _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables, limits=None):
     name = f"sandbox-{uuid.uuid4().hex[:16]}"
-    cmd = docker_command(image, name, timeout, outputs, stdin_name, env, argv)
+    cmd = docker_command(image, name, timeout, outputs, stdin_name, env, argv, limits)
     data = _input_tar(files, executables)
     start = time.monotonic()
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -283,8 +335,10 @@ def _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables
         return Result(None, "", "", False, elapsed, error=f"sandbox output larger than "
                       f"{config.SANDBOX_MAX_OUTPUT_BYTES} bytes")
     if proc.returncode != 0 or not out:
+        note = (" (the container's main process was killed by SIGKILL; its memory counter could not be read)"
+                if proc.returncode == 137 else "")
         return Result(None, "", docker_err, False, elapsed,
-                      error=f"sandbox failed (docker exit {proc.returncode}): {docker_err[-2000:]}")
+                      error=f"sandbox failed (docker exit {proc.returncode}){note}: {docker_err[-2000:]}")
     files_out, meta = {}, {}
     try:
         with tarfile.open(fileobj=io.BytesIO(out), mode="r:") as tar:
@@ -312,12 +366,59 @@ def _run_once(image, argv, files, timeout, outputs, stdin_name, env, executables
                           error_kind="WORK_DIR_FULL")
         return Result(None, "", docker_err, False, elapsed, error="sandbox output lacks exit status")
     timed_out = rc == 124 or (rc == 137 and tool_elapsed >= int(timeout))
+    memory = parse_memory(meta)
     res = Result(rc, meta.get(".sb_stdout", b"").decode("utf-8", "replace"),
                  meta.get(".sb_stderr", b"").decode("utf-8", "replace"),
-                 timed_out, elapsed, files_out)
+                 timed_out, elapsed, files_out, elapsed_ms=_meta_int(meta, ".sb_elapsed_ms"),
+                 oom_kills=memory["oom_kills"], memory=memory)
     if full:
         res.error, res.error_kind = work_full_message(work), "WORK_DIR_FULL"
     return res
+
+
+def _meta_int(meta, key):
+    try:
+        return int(meta[key].decode().strip())
+    except (KeyError, ValueError, AttributeError):
+        return None
+
+
+def _key_values(raw):
+    out = {}
+    for line in (raw or b"").decode("utf-8", "replace").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("-").isdigit():
+            out[parts[0]] = int(parts[1])
+    return out
+
+
+def parse_memory(meta):
+    """Memory values the wrapper read from the container's own cgroup:
+    {"cgroup": "v2"|"v1"|"none"|None, "oom_kill_before", "oom_kill_after", "oom_kills",
+     "oom_events" (v2 "oom" delta: times the limit was reached and reclaim failed),
+     "max_events" (v2 "max" delta: times usage hit the limit), "peak_bytes", "limit_bytes"}.
+    oom_kills is None when the counter was not readable (never assumed 0)."""
+    cg = meta.get(".sb_cg")
+    cg = cg.decode().strip() if cg else None
+    before, after = _key_values(meta.get(".sb_mem_before")), _key_values(meta.get(".sb_mem_after"))
+    out = {"cgroup": cg, "oom_kill_before": before.get("oom_kill"), "oom_kill_after": after.get("oom_kill"),
+           "oom_kills": None, "oom_events": None, "max_events": None,
+           "peak_bytes": _meta_int(meta, ".sb_mem_peak"), "limit_bytes": _meta_int(meta, ".sb_mem_max")}
+    if out["oom_kill_before"] is not None and out["oom_kill_after"] is not None:
+        out["oom_kills"] = out["oom_kill_after"] - out["oom_kill_before"]
+    for key, name in (("oom", "oom_events"), ("max", "max_events")):
+        if key in before and key in after:
+            out[name] = after[key] - before[key]
+    return out
+
+
+def memory_note(result):
+    """One line on the memory measurements of a Result, for error texts."""
+    m = result.memory or {}
+    if result.oom_kills is None:
+        return f"memory counter not readable (cgroup {m.get('cgroup')})"
+    return (f"cgroup {m.get('cgroup')} oom_kill +{result.oom_kills}, limit {m.get('limit_bytes')} B, "
+            f"peak {m.get('peak_bytes')} B")
 
 
 def work_space(raw):

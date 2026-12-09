@@ -322,7 +322,13 @@ def klee_tests_dir(run_id, program_id, function=None):
 #   PARSE_ERROR     preprocessing / parsing / type checking failed (error text kept)
 #   NO_ENTRY_POINT  no main and no function definition to analyse
 #   TIMEOUT         exceeded CBMC_TIMEOUT_SECONDS (wall clock, enforced by the sandbox)
+#   OUT_OF_MEMORY   CBMC did not finish and the container's memory-kill counter rose during
+#                   the run (sandbox Result.oom_kills > 0, cgroup memory.events): killed at
+#                   SANDBOX_LIMITS["memory"] (Phase 11.2)
 #   TOOL_ERROR      any other CBMC failure (error text kept)
+# Every run also stores cbmc_exit_code, cbmc_stderr_tail (last CBMC_STDERR_TAIL_CHARS),
+# cbmc_elapsed_seconds (the command's own wall time), cbmc_oom_kills and
+# cbmc_memory_peak_bytes (NULL when the cgroup counter is not readable).
 #   NOT_RUN         C program of analysis_set that is not in analysis_set_c_runnable
 # Formal flags (formal_results, pillar_matrix):
 #   formal_flag           1 when a whole-program run (cbmc_entry 'main') is SAT
@@ -333,7 +339,14 @@ def klee_tests_dir(run_id, program_id, function=None):
 CBMC_UNWIND = 10
 CBMC_TIMEOUT_SECONDS = 30              # per CBMC invocation (per function for files without main)
 CBMC_CHECKS = ("--bounds-check", "--pointer-check", "--signed-overflow-check", "--div-by-zero-check")
-CBMC_STATUSES = ("SAT", "ASSERTION_ONLY", "UNSAT_BOUNDED", "PARSE_ERROR", "NO_ENTRY_POINT", "TIMEOUT", "TOOL_ERROR", "NOT_RUN")
+CBMC_STATUSES = ("SAT", "ASSERTION_ONLY", "UNSAT_BOUNDED", "PARSE_ERROR", "NO_ENTRY_POINT", "TIMEOUT", "OUT_OF_MEMORY",
+                 "TOOL_ERROR", "NOT_RUN")
+# CBMC statuses that are CBMC's own answer: a memory kill during the run never replaces them.
+CBMC_FINISHED_STATUSES = ("SAT", "ASSERTION_ONLY", "UNSAT_BOUNDED", "PARSE_ERROR", "NO_ENTRY_POINT")
+CBMC_STDERR_TAIL_CHARS = 4000
+# Status of a run that did not finish while the container's memory-kill counter rose
+# (every pillar script; sandbox.Result.oom_kills).
+OUT_OF_MEMORY = "OUT_OF_MEMORY"
 
 # KLEE. Programs with main: POSIX runtime with symbolic arguments and stdin.
 # Programs without main: one harness per function that makes every parameter
@@ -442,7 +455,11 @@ DYNAMIC_EXECUTED = {
     "Python": ("CRASH", "TIMEOUT", "INPUT_ERROR", "EXIT_NONZERO", "NO_CRASH"),
     "JavaScript": (),
 }
-PYTHON_STATUS_PRECEDENCE = ("CRASH", "TIMEOUT", "ENV_ERROR", "INPUT_ERROR", "EXIT_NONZERO")
+# OUT_OF_MEMORY (Phase 11.2): a run that did not exit normally (and was not timed out) while
+# the container's memory-kill counter rose: killed at SANDBOX_LIMITS["memory"], not a crash
+# of the program. Not executed (left out of every denominator), like ENV_ERROR. The same
+# status exists for C (a run that did not finish while the counter rose).
+PYTHON_STATUS_PRECEDENCE = ("CRASH", "TIMEOUT", "OUT_OF_MEMORY", "ENV_ERROR", "INPUT_ERROR", "EXIT_NONZERO")
 # ENV_ERROR (author decision, Phase 5): an unhandled exception caused by the sandbox
 # (no network, read-only file system outside /work, no display, packages not
 # installed), not by the program. An exception is ENV_ERROR when any rule matches:

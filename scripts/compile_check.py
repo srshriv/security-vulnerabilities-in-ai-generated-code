@@ -74,6 +74,11 @@ def check_batch(items, image=None):
               f"compile_status stays NULL.", file=sys.stderr)
         SANDBOX_FAILED.update(key for key, _, _ in items)
         return {}, {}
+    if r.out_of_memory:
+        print(f"  the container's memory limit killed {r.oom_kills} process(es) in a batch of {len(items)} checks "
+              f"({sandbox.memory_note(r)}); checks killed this way get no result (compile_status NULL).",
+              file=sys.stderr)
+        OUT_OF_MEMORY_BATCHES.append(len(items))
     codes, logs = {}, {}
     for i, (key, _, _) in enumerate(items):
         raw = r.files.get(f"res/f{i:05d}.rc")
@@ -88,6 +93,8 @@ def check_batch(items, image=None):
 
 # Keys of checks whose batch the sandbox failed to run (reported separately from timeouts).
 SANDBOX_FAILED = set()
+# Sizes of batches in which the container's memory limit killed a process (Phase 11.2).
+OUT_OF_MEMORY_BATCHES = []
 
 
 def statuses(rows, image=None):

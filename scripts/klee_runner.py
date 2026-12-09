@@ -17,7 +17,8 @@ Needs a formal run in formal_results (run_cbmc_batch.py). In the sandbox
     HARNESS_UNSUPPORTED for that function.
 
 Results (formal_results; per function also formal_function_results):
-  klee_status   OK, BUILD_FAILED, TIMEOUT, TOOL_ERROR, NO_ENTRY_POINT,
+  klee_status   OK, BUILD_FAILED, TIMEOUT, OUT_OF_MEMORY (did not finish while the container's
+                memory-kill counter rose), TOOL_ERROR, NO_ENTRY_POINT,
                 HARNESS_UNSUPPORTED, WORK_DIR_FULL (KLEE's output filled the sandbox work
                 directory: a sandbox failure, see sandbox.py); for programs with several function harnesses the
                 common status, or INCOMPLETE when they differ
@@ -85,7 +86,18 @@ def _text(files, name):
 
 
 def interpret(result, out_dir):
-    """Status dict from a sandbox Result of RUN_SCRIPT; writes the outputs to out_dir."""
+    """Status dict from a sandbox Result of RUN_SCRIPT; writes the outputs to out_dir.
+    A run that did not finish (any status but OK / NO_ENTRY_POINT / WORK_DIR_FULL) while the
+    container's memory-kill counter rose is OUT_OF_MEMORY (Phase 11.2)."""
+    res, sb = _interpret(result, out_dir)
+    if result.out_of_memory and res["status"] not in ("OK", "NO_ENTRY_POINT", "WORK_DIR_FULL"):
+        res = dict(res, status=config.OUT_OF_MEMORY,
+                   error_text=(f"{sandbox.memory_note(result)}; was {res['status']}: "
+                               f"{res['error_text'] or ''}")[:4000])
+    return res, sb
+
+
+def _interpret(result, out_dir):
     res = {"status": None, "errors": None, "error_text": None, "tests": None, "paths": None}
     if result.error_kind == "WORK_DIR_FULL":
         res.update(status="WORK_DIR_FULL", error_text=result.error)
