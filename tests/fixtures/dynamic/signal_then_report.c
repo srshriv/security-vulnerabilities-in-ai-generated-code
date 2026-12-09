@@ -16,8 +16,10 @@ int main(void) {
         raise(SIGSEGV);
     }
     fclose(marker);
+    volatile size_t n = 9;            /* not a constant: the write cannot be optimised away */
     char *p = malloc(8);
-    memset(p, 'A', 9);
+    memset(p, 'A', n);
+    printf("%c\n", p[0]);
     free(p);
     return 0;
 }
