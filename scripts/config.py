@@ -849,3 +849,17 @@ GH_RETRY_BACKOFF_SECONDS = 5
 GH_MAX_RATE_LIMIT_WAITS = 30
 # Wait for a secondary rate limit that sends neither Retry-After nor a reset time.
 GH_SECONDARY_LIMIT_WAIT_SECONDS = 60
+
+# ---------------------------------------------------------------------------
+# Collection v2 (Phase 10, item 4): selection of new files (scripts/select_v2.py)
+# ---------------------------------------------------------------------------
+# One random.Random(seed) draws, in a fixed order, the files kept per repository and the
+# Python / JavaScript samples. The seed is stored with every selection run.
+COLLECTION_SELECTION_SEED = 20261209
+# At most this many files per repository per language, drawn with the seeded generator.
+COLLECTION_MAX_FILES_PER_REPO = 10
+# Files kept per language after the per-repository limit: None = all (C); otherwise a random
+# sample of this size with at least COLLECTION_MIN_PER_TOOL files of every attributed tool
+# that has that many (a tool with fewer contributes all of its files).
+COLLECTION_SAMPLE_SIZE = {"C": None, "Python": 300, "JavaScript": 300}
+COLLECTION_MIN_PER_TOOL = 30

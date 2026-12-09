@@ -98,3 +98,41 @@ CREATE TABLE IF NOT EXISTS content_checks (
     matched_line TEXT,
     UNIQUE(candidate_id, phrase)
 );
+
+-- One row per run of select_v2.py (item 4). params: JSON of the limits used.
+-- corpus_raw_files / corpus_max_id: raw_files row count and highest id of the corpus
+-- database the run compared against.
+CREATE TABLE IF NOT EXISTS selection_runs (
+    run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    seed INTEGER NOT NULL,
+    params TEXT NOT NULL,
+    corpus_db TEXT NOT NULL,
+    corpus_raw_files INTEGER NOT NULL,
+    corpus_max_id INTEGER,
+    created_at TEXT NOT NULL
+);
+
+-- Every downloaded file that passed the content check for at least one phrase, per run.
+-- primary_phrase: the phrase the file is filed under (TOOL before GENERIC, then the
+-- earliest matched line, then the order of config.collection_phrases()); its group, tool
+-- and query. skip_reason (NULL = new file):
+--   IN_RAW_FILES_PATH       same repository and path as a raw_files row
+--   IN_RAW_FILES_CONTENT    same whitespace-normalised content hash as a raw_files row
+--   SAME_PATH_OTHER_COMMIT  another commit of the same repository and path is kept
+--   DUPLICATE_CONTENT       same content hash as the kept file duplicate_of
+-- kept_by_repo_limit: new files only; 0 = dropped by the per-repository limit.
+-- selected: files kept by the limit only; 1 = in the final selection.
+CREATE TABLE IF NOT EXISTS selection (
+    run_id INTEGER NOT NULL REFERENCES selection_runs(run_id),
+    candidate_id INTEGER NOT NULL REFERENCES candidates(id),
+    language TEXT NOT NULL,
+    primary_phrase TEXT NOT NULL,
+    phrase_group TEXT NOT NULL,
+    attributed_tool TEXT NOT NULL,
+    query_id INTEGER NOT NULL,
+    skip_reason TEXT,
+    duplicate_of INTEGER,
+    kept_by_repo_limit INTEGER,
+    selected INTEGER,
+    UNIQUE(run_id, candidate_id)
+);
