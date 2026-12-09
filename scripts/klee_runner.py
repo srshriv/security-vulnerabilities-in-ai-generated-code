@@ -229,7 +229,8 @@ def main(argv=None):
     if not ok:
         print(f"ERROR: sandbox unavailable ({reason}); KLEE was not run.", file=sys.stderr)
         return 2
-    tools = {"image": image, "klee": sandbox.tool_version(image, ["klee", "--version"]),
+    tools = {"image": image, "base_image": (sandbox.image_info(image) or {}).get("base_image"),
+             "klee": sandbox.tool_version(image, ["klee", "--version"]),
              "clang": sandbox.tool_version(image, ["clang", "--version"])}
     klee_root = os.path.join(config.formal_run_dir(run_id), "klee")
     if os.path.exists(klee_root):

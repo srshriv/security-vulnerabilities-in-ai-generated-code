@@ -213,6 +213,8 @@ SANDBOX_LIMITS = {
 }
 # Upper bound on what one container may send back (tar of its output files).
 SANDBOX_MAX_OUTPUT_BYTES = 512 * 1024 * 1024
+# Image label holding the digest-pinned base image a sandbox image was built from.
+SANDBOX_BASE_IMAGE_LABEL = "org.vuln-study.base-image"
 
 # ---------------------------------------------------------------------------
 # Formal pillar (run_cbmc_batch.py, klee_runner.py, replay_cbmc.py,
@@ -221,6 +223,12 @@ SANDBOX_MAX_OUTPUT_BYTES = 512 * 1024 * 1024
 # Image with cbmc, gcc (CBMC's preprocessor; ASan/UBSan replay builds), clang + klee
 # + ktest-tool. Built from docker/formal/Dockerfile.
 FORMAL_SANDBOX_IMAGE = os.environ.get("FORMAL_SANDBOX_IMAGE", "vuln-study-formal:latest")
+# Base image of docker/formal/Dockerfile, pinned by digest (Phase 9, Linux fix 1). The
+# Dockerfile's ARG default must equal this value (tests/test_linux_fixes.py); the built
+# image carries it in the label SANDBOX_BASE_IMAGE_LABEL, and sandbox.check() refuses an
+# image whose label differs (built from another base). Recorded in every run manifest.
+FORMAL_BASE_IMAGE = ("klee/klee:3.1@sha256:"
+                     "05e56e17d88ed02f2872ec2ec78e7c4282d0328dc203d0a5f05cc1d458688d8f")
 
 # Every CBMC run writes under results/formal/<run_id>/: cbmc/ (raw XML per program
 # or per function), klee/<program_id>[/<function>]/ (KLEE output directory),
@@ -308,6 +316,10 @@ CALIBRATION_MANIFEST = "manifest.csv"   # columns: file, cve, cwe
 # docker/dynamic/Dockerfile.
 # ---------------------------------------------------------------------------
 DYNAMIC_SANDBOX_IMAGE = os.environ.get("DYNAMIC_SANDBOX_IMAGE", "vuln-study-dynamic:latest")
+# Base image of docker/dynamic/Dockerfile, pinned by digest (multi-arch index digest; see
+# FORMAL_BASE_IMAGE).
+DYNAMIC_BASE_IMAGE = ("aflplusplus/aflplusplus:v4.21c@sha256:"
+                      "316f515ded116684a0e7a55cdbb094f6dcdd0b16f040bcf368c193824180b291")
 
 # Every run of run_dynamic.py writes under results/dynamic/<run_id>/: c/<program_id>/
 # (build log, AFL++ crashes / hangs, fuzzer_stats, replay logs, coverage map),

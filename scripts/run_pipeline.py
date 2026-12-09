@@ -252,7 +252,9 @@ def image_versions(stages):
     out = {}
     for stage, image in (("formal", config.FORMAL_SANDBOX_IMAGE), ("dynamic", config.DYNAMIC_SANDBOX_IMAGE)):
         if stage in stages:
-            out[image] = {"id": _first_line(["docker", "image", "inspect", "--format", "{{.Id}}", image])}
+            info = sandbox.image_info(image) or {}
+            out[image] = {"id": info.get("id"), "base_image": info.get("base_image"),
+                          "base_image_expected": sandbox.IMAGE_BASES.get(image)}
     if "formal" in stages:
         import run_cbmc_batch
         out[config.FORMAL_SANDBOX_IMAGE].update(run_cbmc_batch.preflight())

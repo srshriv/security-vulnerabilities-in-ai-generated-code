@@ -606,7 +606,7 @@ def preflight(languages, image=None):
         print(f"ERROR: sandbox unavailable ({reason}). Corpus code is never compiled or run outside the "
               f"sandbox; nothing was run.", file=sys.stderr)
         sys.exit(2)
-    tools = {"image": image}
+    tools = {"image": image, "base_image": (sandbox.image_info(image) or {}).get("base_image")}
     if "C" in languages:
         tools["afl-clang-fast"] = sandbox.tool_version(image, [config.DYNAMIC_C_CC, "--version"])
         tools["llvm-symbolizer"] = sandbox.tool_version(image, ["llvm-symbolizer", "--version"])

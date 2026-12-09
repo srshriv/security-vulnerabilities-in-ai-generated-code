@@ -8,10 +8,13 @@
 # scripts/sandbox.py runs it with --network none, --read-only, a tmpfs /work and
 # --user 65534:65534.
 #
-# Not yet built or tested on the Linux machine: check that the AFL++ tag exists on
-# Docker Hub (https://hub.docker.com/r/aflplusplus/aflplusplus/tags) before the first build.
-ARG AFLPP_IMAGE=aflplusplus/aflplusplus:v4.21c
+# The base image is pinned by digest (config.DYNAMIC_BASE_IMAGE, a multi-arch index; tests
+# check that the two agree) and recorded in the label org.vuln-study.base-image, which
+# sandbox.check() and the run manifests read.
+ARG AFLPP_IMAGE=aflplusplus/aflplusplus:v4.21c@sha256:316f515ded116684a0e7a55cdbb094f6dcdd0b16f040bcf368c193824180b291
 FROM ${AFLPP_IMAGE}
+ARG AFLPP_IMAGE
+LABEL org.vuln-study.base-image="${AFLPP_IMAGE}"
 
 USER root
 RUN apt-get update \

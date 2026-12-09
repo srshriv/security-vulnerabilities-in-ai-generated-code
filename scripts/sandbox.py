@@ -47,6 +47,12 @@ IMAGE_DOCKERFILES = {
     config.FORMAL_SANDBOX_IMAGE: "docker/formal",
     config.DYNAMIC_SANDBOX_IMAGE: "docker/dynamic",
 }
+# Digest-pinned base image each image must be built from (its label
+# config.SANDBOX_BASE_IMAGE_LABEL). An image with another or no label is refused.
+IMAGE_BASES = {
+    config.FORMAL_SANDBOX_IMAGE: config.FORMAL_BASE_IMAGE,
+    config.DYNAMIC_SANDBOX_IMAGE: config.DYNAMIC_BASE_IMAGE,
+}
 DRIVER_NAME = "sb_driver.sh"
 
 # Extra wall-clock time, beyond the command's own timeout, for container start,
@@ -91,11 +97,30 @@ def check(image):
         return False, "'docker info' did not answer within 30 s"
     if r.returncode != 0:
         return False, f"Docker daemon not reachable: {(r.stderr or r.stdout).strip()[-500:]}"
-    r = subprocess.run([docker, "image", "inspect", image], capture_output=True, text=True, timeout=60)
-    if r.returncode != 0:
-        where = IMAGE_DOCKERFILES.get(image, "<its docker/ directory>")
+    where = IMAGE_DOCKERFILES.get(image, "<its docker/ directory>")
+    info = image_info(image)
+    if info is None:
         return False, f"image {image} not found; build it with 'docker build -t {image} {where}'"
+    want = IMAGE_BASES.get(image)
+    if want is not None and info["base_image"] != want:
+        return False, (f"image {image} was built from base {info['base_image'] or '(no label: an older Dockerfile)'}, "
+                       f"not from {want} (config); rebuild it with 'docker build -t {image} {where}'")
     return True, None
+
+
+def image_info(image):
+    """{"id", "base_image"} of a local image (base_image: the digest-pinned base recorded in
+    the label config.SANDBOX_BASE_IMAGE_LABEL, None without it), or None when it is absent."""
+    fmt = '{{.Id}}|{{index .Config.Labels "%s"}}' % config.SANDBOX_BASE_IMAGE_LABEL
+    try:
+        r = subprocess.run([shutil.which("docker") or "docker", "image", "inspect", "--format", fmt, image],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0 or "|" not in r.stdout:
+        return None
+    image_id, base = r.stdout.strip().split("|", 1)
+    return {"id": image_id, "base_image": base if base and base != "<no value>" else None}
 
 
 def require(image):

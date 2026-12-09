@@ -234,7 +234,7 @@ def preflight(image=None):
         print(f"ERROR: sandbox unavailable ({reason}). Corpus code is never compiled or run outside the "
               f"sandbox; nothing was run.", file=sys.stderr)
         sys.exit(2)
-    return {"image": image,
+    return {"image": image, "base_image": (sandbox.image_info(image) or {}).get("base_image"),
             "cbmc": sandbox.tool_version(image, ["cbmc", "--version"]),
             "clang": sandbox.tool_version(image, ["clang", "--version"]),
             "gcc": sandbox.tool_version(image, ["gcc", "--version"])}

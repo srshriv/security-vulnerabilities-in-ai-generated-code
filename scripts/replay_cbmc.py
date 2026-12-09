@@ -190,7 +190,8 @@ def main(argv=None):
     if not ok:
         print(f"ERROR: sandbox unavailable ({reason}); nothing was replayed.", file=sys.stderr)
         return 2
-    tools = {"image": image, "cc": sandbox.tool_version(image, [config.REPLAY_CC, "--version"])}
+    tools = {"image": image, "base_image": (sandbox.image_info(image) or {}).get("base_image"),
+             "cc": sandbox.tool_version(image, [config.REPLAY_CC, "--version"])}
     root = os.path.join(config.formal_run_dir(run_id), "replay")
     if os.path.exists(root):
         if not a.replace:

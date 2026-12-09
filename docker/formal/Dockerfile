@@ -8,15 +8,21 @@
 # --user 65534:65534. The KLEE base image keeps its LLVM build under /tmp, so the
 # sandbox leaves /tmp read-only and sets TMPDIR=/work/tmp.
 #
-# Not yet built or tested on the Linux machine: check the CBMC .deb name against
-# https://github.com/diffblue/cbmc/releases before the first build.
-ARG KLEE_IMAGE=klee/klee:3.1
+# The base image is pinned by digest (config.FORMAL_BASE_IMAGE; tests check that the two
+# agree) and recorded in the label org.vuln-study.base-image, which sandbox.check() and the
+# run manifests read.
+ARG KLEE_IMAGE=klee/klee:3.1@sha256:05e56e17d88ed02f2872ec2ec78e7c4282d0328dc203d0a5f05cc1d458688d8f
 FROM ${KLEE_IMAGE}
+ARG KLEE_IMAGE
+LABEL org.vuln-study.base-image="${KLEE_IMAGE}"
 
 ARG CBMC_VERSION=5.95.1
 ARG CBMC_DEB=ubuntu-22.04-cbmc-${CBMC_VERSION}-Linux.deb
 
 USER root
+# The base image lists the apt source apt.kitware.com, whose signing key it lacks
+# (NO_PUBKEY 65ADECD7A7039392): "apt-get update" exits 100. Nothing here needs it.
+RUN rm -f /etc/apt/sources.list.d/*kitware* && sed -i "/kitware/d" /etc/apt/sources.list
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates curl gcc libc6-dev coreutils tar \
