@@ -127,7 +127,28 @@ def block(rows, language):
                     env_exc[t] = env_exc.get(t, 0) + 1
                 for rule in sorted({x["env_rule"] for x in runs if x.get("outcome") == "ENV_ERROR"}):
                     env_rules[rule] = env_rules.get(rule, 0) + 1
+        # Phase 11.5a: ENV_ERROR subtypes (programs), how MISSING_THIRD_PARTY was checked for
+        # project modules, and the most frequent missing modules per subtype
+        env_rows = [r for r in rows if r["exec_status"] == "ENV_ERROR"]
+        subtype_programs = {k: 0 for k in config.ENV_ERROR_SUBTYPES}
+        third_party_check, modules = {}, {}
+        for r in env_rows:
+            sub = r.get("env_error_subtype")
+            subtype_programs[sub or "NOT_RECORDED"] = subtype_programs.get(sub or "NOT_RECORDED", 0) + 1
+            runs = [x for x in (fc.loads(r["exec_details"]) or {}).get("runs", []) if x.get("outcome") == "ENV_ERROR"]
+            first = (runs[0].get("env_evidence") or {}) if runs else {}
+            if sub == "MISSING_THIRD_PARTY":
+                chk = first.get("local_check") or "not_recorded"
+                third_party_check[chk] = third_party_check.get(chk, 0) + 1
+            if sub in ("MISSING_THIRD_PARTY", "MISSING_LOCAL"):
+                for m in fc.loads(r.get("missing_modules")) or []:
+                    top = m.split(".")[0]
+                    modules.setdefault(sub, {})[top] = modules.setdefault(sub, {}).get(top, 0) + 1
         out.update(
+            env_error_subtype_programs=subtype_programs,
+            missing_third_party_local_check=dict(sorted(third_party_check.items())),
+            missing_module_programs={k: dict(sorted(v.items(), key=lambda kv: (-kv[1], kv[0])))
+                                     for k, v in sorted(modules.items())},
             env_error=env_err, input_error=status.get("INPUT_ERROR", 0), exit_nonzero=status.get("EXIT_NONZERO", 0),
             env_error_not_executed=cr["env_error_not_executed"],
             crash_exception_type_programs=dict(sorted(exc.items())),
@@ -254,6 +275,10 @@ def main(argv=None):
               f"({_na(b['crash_rate_pct'])}%), timeout {b['timed_out']}; NOT_RUNNABLE {b['not_runnable']}; "
               + (f"ENV_ERROR (not executed) {b['env_error_not_executed']}; " if lang == "Python" else "")
               + f"statuses {b['status_counts']}")
+        if lang == "Python" and b.get("env_error"):
+            print("    ENV_ERROR subtypes: " + ", ".join(f"{k} {v}" for k, v in b["env_error_subtype_programs"].items())
+                  + (f"; MISSING_THIRD_PARTY checked against: {b['missing_third_party_local_check']}"
+                     if b["missing_third_party_local_check"] else ""))
     for name, p in paths.items():
         print(f"  {name}: {p}")
     return 0

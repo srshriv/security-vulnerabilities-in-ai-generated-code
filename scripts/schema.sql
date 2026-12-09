@@ -294,7 +294,13 @@ CREATE TABLE IF NOT EXISTS dynamic_results (
     region_coverage_pct REAL,
     functions_covered INTEGER,
     functions_total INTEGER,
-    function_coverage_pct REAL
+    function_coverage_pct REAL,
+    -- Phase 11.5: ENV_ERROR subtype of the program (config.ENV_ERROR_SUBTYPES), the modules
+    -- its ENV_ERROR runs could not import (JSON list), and whether it ran with its project
+    -- snapshot importable (project_context: SNAPSHOT_FULL / SNAPSHOT_PARTIAL / NONE)
+    env_error_subtype TEXT,
+    missing_modules TEXT,
+    project_context TEXT
 );
 
 -- One row per run of run_dynamic.py. complete = 1 when the run covered every language

@@ -108,7 +108,7 @@ COLUMNS = ("program_id", "run_id", "language", "compile_status", "exec_method", 
            "branches_covered", "branches_total", "branch_coverage_pct", "regions_covered", "regions_total",
            "region_coverage_pct", "functions_covered", "functions_total", "function_coverage_pct",
            "coverage_status",
-           "exec_details", "raw_path")
+           "exec_details", "raw_path", "env_error_subtype", "missing_modules", "project_context")
 # Columns of earlier versions that are no longer written: always NULL in new rows
 # (several have DEFAULT 0 in schema.sql, which would read as "measured, negative").
 LEGACY_NULL = ("dynamic_cwe", "hang_cwe", "hang_confirmed", "msan_result", "atheris_crashed",
@@ -560,6 +560,24 @@ if _path:
                      for c in typ.__mro__]
             with open(_path, "w") as f:
                 json.dump(names, f)
+            if isinstance(value, ImportError):
+                info = {"name": getattr(value, "name", None), "message": str(value)[:500]}
+                if info["name"]:
+                    top = info["name"].split(".")[0]
+                    info["stdlib"] = top in getattr(sys, "stdlib_module_names", ())
+                    root = os.environ.get("SB_PROJECT_ROOT")
+                    if root and os.path.isdir(root):
+                        hits, seen = [], 0
+                        for d, dirs, files in os.walk(root):
+                            seen += 1
+                            if seen > 20000 or len(hits) >= 5:
+                                break
+                            for n in dirs + files:
+                                if n == top or n == top + ".py" or (n.startswith(top + ".") and n.endswith(".so")):
+                                    hits.append(os.path.relpath(os.path.join(d, n), root))
+                        info["project_hits"] = hits[:5]
+                with open(_path + ".mod", "w") as f:
+                    json.dump(info, f)
         except Exception as e:
             sys.stderr.write("[sandbox excepthook failed: %r]\\n" % (e,))
         _previous(typ, value, tb)
@@ -630,6 +648,68 @@ def env_error_rule(exc, mro, message):
     return None
 
 
+NO_MODULE_RE = re.compile(r"No module named '([^']+)'")
+RELATIVE_IMPORT_MARKERS = ("attempted relative import", "relative import beyond top-level package")
+
+
+def env_error_subtype(detail, message, modinfo=None, local_names=None, local_check="none"):
+    """(subtype, evidence) of an ENV_ERROR run (config.ENV_ERROR_SUBTYPES); (None, None) for
+    other outcomes. detail: classify_run_detail's dict. message: the exception message.
+    modinfo: the sandbox excepthook's ImportError record (name, stdlib, project_hits), or None.
+    local_names: module / directory names found in the project (corpus files of the same
+    repository); local_check: where those came from."""
+    if detail.get("outcome") != "ENV_ERROR":
+        return None, None
+    if detail.get("env_rule") in ("display", "qt_display"):
+        return "DISPLAY", {"rule": detail["env_rule"]}
+    names = list(detail.get("mro") or [detail.get("type") or ""])
+    short = {n.rsplit(".", 1)[-1] if n.startswith("builtins.") else n for n in names}
+    msg = message or ""
+    if short & {"ImportError", "ModuleNotFoundError"}:
+        mod = (modinfo or {}).get("name")
+        if not mod:
+            m = NO_MODULE_RE.search(msg)
+            mod = m.group(1) if m else None
+        ev = {"module": mod, "local_check": local_check}
+        if any(k in msg for k in RELATIVE_IMPORT_MARKERS):
+            return "MISSING_LOCAL", dict(ev, evidence="relative_import")
+        if not mod:
+            return "OTHER", dict(ev, evidence="import_error_without_module_name")
+        top = mod.split(".")[0]
+        if (modinfo or {}).get("project_hits"):
+            return "MISSING_LOCAL", dict(ev, evidence="snapshot_file", local_check="snapshot",
+                                         hits=modinfo["project_hits"])
+        if local_names and top in local_names:
+            return "MISSING_LOCAL", dict(ev, evidence="corpus_file")
+        if (modinfo or {}).get("stdlib"):
+            return "OTHER", dict(ev, evidence="stdlib_module_missing")
+        if "ModuleNotFoundError" not in short:
+            return "OTHER", dict(ev, evidence="import_error_installed_module")
+        if modinfo is None:
+            return "OTHER", dict(ev, evidence="no_excepthook_record")     # stdlib membership unknown
+        return "MISSING_THIRD_PARTY", dict(ev, evidence="not_stdlib_not_found_in_project")
+    if detail.get("env_rule") == "package" or short & config.PYTHON_NETWORK_ERROR_CLASSES:
+        return "NETWORK", {"classes": sorted(short & config.PYTHON_NETWORK_ERROR_CLASSES) or None,
+                           "rule": detail.get("env_rule")}
+    if any(p in msg.lower() for p in config.PYTHON_NETWORK_ERROR_MESSAGES):
+        return "NETWORK", {"message": True}
+    return "OTHER", {"type": detail.get("type")}
+
+
+def local_module_names(repo_name, paths):
+    """Module and directory names in the corpus paths of one repository (Python files: the
+    file stem; every directory component). Empty for synthetic programs."""
+    out = set()
+    if repo_name in (None, "SYNTHETIC"):
+        return out
+    for p in paths:
+        parts = [x for x in p.replace("\\", "/").split("/") if x]
+        out.update(parts[:-1])
+        if parts and parts[-1].endswith(".py"):
+            out.add(parts[-1][:-3])
+    return out
+
+
 def oom_delta(text):
     """Memory kills during one Python run from the driver's "before after" counter line;
     None when the counter was not readable."""
@@ -691,7 +771,7 @@ def python_status(outcomes):
     return "NO_CRASH"
 
 
-def interpret_python(files, row, n_inputs):
+def interpret_python(files, row, n_inputs, local_names=None, local_check="none"):
     outcomes, excs, details, missing = [], {}, [], []
     for i in range(n_inputs):
         rc = _int(files, f"rc_{i}")
@@ -709,6 +789,18 @@ def interpret_python(files, row, n_inputs):
         d = classify_run_detail(rc, _int(files, f"ms_{i}"), _text(files, f"err_{i}"), mro,
                                 oom_delta(_text(files, f"oom_{i}")))
         d.update(input=i, exit_code=rc)
+        if d["outcome"] == "ENV_ERROR":
+            modinfo = None
+            if f"exc_{i}.mod" in files:
+                try:
+                    modinfo = json.loads(_text(files, f"exc_{i}.mod"))
+                except ValueError:
+                    modinfo = None
+                if not isinstance(modinfo, dict):
+                    modinfo = None
+            sub, ev = env_error_subtype(d, exception_line(_text(files, f"err_{i}"))[1], modinfo,
+                                        local_names, local_check)
+            d.update(env_subtype=sub, env_evidence=ev)
         details.append(d)
         outcomes.append(d["outcome"])
         if d["type"]:
@@ -731,6 +823,11 @@ def interpret_python(files, row, n_inputs):
             else:
                 lines_cov = lines_tot = None
                 cov_status = "NO_STATEMENTS"
+    env_runs = [d for d in details if d["outcome"] == "ENV_ERROR"]
+    if env_runs:
+        row["env_error_subtype"] = env_runs[0]["env_subtype"]
+        mods = sorted({(d.get("env_evidence") or {}).get("module") for d in env_runs} - {None})
+        row["missing_modules"] = mods or None
     row.update(exec_status=python_status(outcomes), inputs_run=n_inputs,
                outcome_counts={o: outcomes.count(o) for o in sorted(set(outcomes))},
                exception_types=excs or None, lines_covered=lines_cov, lines_total=lines_tot,
@@ -739,7 +836,30 @@ def interpret_python(files, row, n_inputs):
     return row
 
 
-def analyse_python(pid, source, row, run_dir, image=None):
+def python_context(db_path, pids):
+    """{program_id: {"repo_name", "file_path", "raw_file_id", "local_names", "local_check"}} for
+    Python programs: local_names from the corpus paths of the same repository (Phase 11.5a)."""
+    if not pids:
+        return {}
+    conn = config.connect(db_path, read_only=True)
+    marks = ",".join("?" * len(pids))
+    rows = conn.execute(f"SELECT program_id, repo_name, file_path, raw_file_id FROM {config.ANALYSIS_SET} "
+                        f"WHERE program_id IN ({marks})", list(pids)).fetchall()
+    repos = sorted({r[1] for r in rows if r[1] not in (None, "SYNTHETIC")})
+    paths = {}
+    for i in range(0, len(repos), 500):
+        chunk = repos[i:i + 500]
+        for repo, path in conn.execute(f"SELECT repo_name, file_path FROM raw_files WHERE repo_name IN "
+                                       f"({','.join('?' * len(chunk))})", chunk):
+            paths.setdefault(repo, []).append(path)
+    conn.close()
+    return {pid: {"repo_name": repo, "file_path": path, "raw_file_id": rid,
+                  "local_names": local_module_names(repo, paths.get(repo, [])),
+                  "local_check": "none" if repo in (None, "SYNTHETIC") else "corpus_files"}
+            for pid, repo, path, rid in rows}
+
+
+def analyse_python(pid, source, row, run_dir, image=None, context=None):
     inputs = config.DYNAMIC_SCRIPTED_INPUTS
     files = {"prog.py": source, ".covrc": COVERAGE_RC, ".sbsite/sitecustomize.py": EXC_HOOK}
     for i, data in enumerate(inputs):
@@ -755,7 +875,8 @@ def analyse_python(pid, source, row, run_dir, image=None):
     sandbox.write_outputs(r, out_dir, prefix="res")
     row["raw_path"] = fc.rel_results(out_dir)
     files = {k[len("res/"):]: v for k, v in r.files.items() if k.startswith("res/")}
-    row = interpret_python(files, row, len(inputs))
+    ctx = context or {}
+    row = interpret_python(files, row, len(inputs), ctx.get("local_names"), ctx.get("local_check", "none"))
     if isinstance(row.get("exec_details"), dict):
         row["exec_details"]["memory"] = r.memory
     return row
@@ -805,7 +926,7 @@ def plan_programs(db_path, languages, limit):
 def upsert(conn, row):
     data = dict(row)
     for k in ("outcome_counts", "exception_types", "crash_stacks", "dynamic_cwes", "unique_crash_hashes",
-              "exec_details"):
+              "exec_details", "missing_modules"):
         data[k] = fc.dumps(data[k])
     cols = list(COLUMNS) + list(LEGACY_NULL)
     values = [data[c] for c in COLUMNS] + [None] * len(LEGACY_NULL)
@@ -893,12 +1014,14 @@ def main(argv=None):
             record(dict(new_row(pid, lang, cs, run_id), exec_status=action, exec_error=reason,
                         coverage_status="NOT_RUN"))
 
+    py_context = python_context(a.db, [p[0] for p in to_run if p[4] == "python"])
+
     def work(item):
         pid, lang, cs, src, action, _ = item
         row = new_row(pid, lang, cs, run_id)
         if action == "c":
             return analyse_c(pid, src or "", row, run_dir, a.fuzz_seconds, a.seed_run)
-        return analyse_python(pid, src or "", row, run_dir)
+        return analyse_python(pid, src or "", row, run_dir, context=py_context.get(pid))
 
     with ThreadPoolExecutor(max_workers=max(1, a.workers)) as ex:
         futures = [ex.submit(work, item) for item in to_run]

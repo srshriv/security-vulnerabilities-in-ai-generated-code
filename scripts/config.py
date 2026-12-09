@@ -557,6 +557,39 @@ http.client.RemoteDisconnected smtplib.SMTPException smtplib.SMTPServerDisconnec
 smtplib.SMTPConnectError zipimport.ZipImportError
 """.split())
 PYTHON_INPUT_ERRORS = frozenset({"EOFError", "KeyboardInterrupt"})
+# ENV_ERROR subtypes (Phase 11.5a; trial run: 24 of 30 Python programs ENV_ERROR, every one a
+# ModuleNotFoundError). One per ENV_ERROR run (exec_details.runs[].env_subtype); a program's
+# subtype (dynamic_results.env_error_subtype) is that of its first ENV_ERROR run.
+#   DISPLAY              rule display / qt_display
+#   MISSING_LOCAL        an ImportError for a module with evidence that it belongs to the
+#                        program's project: a relative import, a file or directory of that name
+#                        in the project snapshot (when the run had one, 11.5c), or in the paths
+#                        of the corpus files of the same repository
+#   MISSING_THIRD_PARTY  a ModuleNotFoundError for a module that is not in the image Python's
+#                        sys.stdlib_module_names and has no such evidence. Without a snapshot
+#                        only the corpus files of the repository were searched (at most 10 per
+#                        repository), so a project module can land here: exec_details records
+#                        local_check ('snapshot' / 'corpus_files' / 'none' for SYNTHETIC) and
+#                        dynamic_summary.py counts each.
+#   NETWORK              a class in the MRO is in PYTHON_NETWORK_ERROR_CLASSES, or rule package
+#                        (requests / httpx / aiohttp), or the message contains one of
+#                        PYTHON_NETWORK_ERROR_MESSAGES (case-insensitive)
+#   OTHER                anything else (file system, permissions, a standard-library module
+#                        missing from the image, "cannot import name ..." from an installed
+#                        module)
+ENV_ERROR_SUBTYPES = ("MISSING_THIRD_PARTY", "MISSING_LOCAL", "NETWORK", "DISPLAY", "OTHER")
+PYTHON_NETWORK_ERROR_CLASSES = frozenset("""
+ConnectionError BrokenPipeError ConnectionAbortedError ConnectionRefusedError ConnectionResetError TimeoutError
+socket.error socket.gaierror socket.herror socket.timeout
+ssl.SSLError ssl.SSLZeroReturnError ssl.SSLWantReadError ssl.SSLWantWriteError ssl.SSLSyscallError
+ssl.SSLEOFError ssl.SSLCertVerificationError ssl.CertificateError
+urllib.error.URLError urllib.error.HTTPError urllib.error.ContentTooShortError
+http.client.HTTPException http.client.RemoteDisconnected
+smtplib.SMTPException smtplib.SMTPServerDisconnected smtplib.SMTPConnectError
+""".split())
+PYTHON_NETWORK_ERROR_MESSAGES = ("name or service not known", "temporary failure in name resolution",
+                                 "network is unreachable", "no route to host", "nodename nor servname",
+                                 "failed to establish a new connection", "max retries exceeded")
 # compile_status values: Python with SYNTAX_OK is executed, SYNTAX_FAIL is NOT_RUNNABLE;
 # any other value stops the run (run compile_check.py first).
 SYNTAX_FAIL = "SYNTAX_FAIL"
