@@ -29,6 +29,7 @@ import sys
 
 import config
 import formal_common as fc
+import run_scope
 
 # Used only when KLEE gave no stdin test case; always recorded as seed_type 'default'.
 DEFAULT_SEEDS = (b"A" * 64, b"A" * 256, b"\x00" * 32, b"\xff" * 32, b"-1\n0\n100000\n",
@@ -106,7 +107,7 @@ def seeds_for(run_id, pid, entry, status, expected_tests=None):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=config.CORPUS_DB)
-    ap.add_argument("--limit", type=int)
+    ap.add_argument("--limit", type=int, help="first N programs of the analysis set per language (run_scope.py; smoke test)")
     ap.add_argument("--replace", action="store_true", help="discard seeds written earlier for this run")
     a = ap.parse_args(argv)
 
@@ -114,9 +115,8 @@ def main(argv=None):
     run_id = fc.current_run(conn)
     rows = conn.execute("SELECT program_id, klee_entry, klee_status, klee_test_cases FROM formal_results WHERE run_id=? "
                         "AND cbmc_status != 'NOT_RUN' ORDER BY program_id", (run_id,)).fetchall()
+    rows = run_scope.keep(rows, run_scope.scope_set(conn, a.limit, "C"))
     conn.close()
-    if a.limit:
-        rows = rows[:a.limit]
     root = os.path.join(config.formal_run_dir(run_id), "afl_seeds")
     if os.path.exists(root):
         if not a.replace:

@@ -48,6 +48,7 @@ from datetime import datetime, timezone
 
 import config
 import formal_common as fc
+import run_scope
 import sandbox
 import deduplicate_crashes as dd
 from c_functions import plan_replay, report_matches
@@ -250,8 +251,7 @@ def load(db_path, limit):
     rows = conn.execute("SELECT program_id, cbmc_entry, counterexample_json, cbmc_no_body_functions "
                         "FROM formal_results WHERE run_id=? AND cbmc_status='SAT' ORDER BY program_id",
                         (run_id,)).fetchall()
-    if limit:
-        rows = rows[:limit]
+    rows = run_scope.keep(rows, run_scope.scope_set(conn, limit, "C"))
     progs = []
     for pid, entry, ce, nobody in rows:
         if pid not in src:
@@ -294,7 +294,7 @@ def store(db_path, run_id, results, reset):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=config.CORPUS_DB)
-    ap.add_argument("--limit", type=int)
+    ap.add_argument("--limit", type=int, help="first N programs of the analysis set per language (run_scope.py; smoke test)")
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--replace", action="store_true", help="discard earlier replay results of this run")
     a = ap.parse_args(argv)

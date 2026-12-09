@@ -87,6 +87,7 @@ import config
 import deduplicate_crashes as dd
 import dynamic_common as dc
 import formal_common as fc
+import run_scope
 import klee_seed_prep
 import sandbox
 
@@ -965,11 +966,11 @@ def plan_programs(db_path, languages, limit):
     marks = ",".join("?" * len(languages))
     rows = conn.execute(f"SELECT program_id, language, compile_status, file_content FROM {config.ANALYSIS_SET} "
                         f"WHERE language IN ({marks}) ORDER BY language, program_id", languages).fetchall()
+    scope = run_scope.scope_set(conn, limit)
     conn.close()
-    plan, per_lang, unchecked = [], {}, []
+    plan, unchecked = [], []
     for pid, lang, cs, src in rows:
-        per_lang[lang] = per_lang.get(lang, 0) + 1
-        if limit and per_lang[lang] > limit:
+        if scope is not None and pid not in scope:
             continue
         if lang == "C":
             if pid in runnable:

@@ -40,7 +40,9 @@ problem printed with what to do) when:
   - report: matplotlib / pandas are not installed
 With --stage all every check applies.
 
---limit N is passed to every step that takes it (a smoke test): the dynamic and probe runs
+--limit N is passed to every step that takes it (a smoke test). Every step then covers the
+same programs: the first N of the analysis set per language, by program_id (run_scope.py,
+Phase 11.7); C programs outside analysis_set_c_runnable are NOT_RUN, never replaced. The dynamic and probe runs
 are then incomplete, the matrix reads this run's dynamic run (--dynamic-run) when the
 dynamic stage ran in the same invocation, and the
 headline metrics report the LLM review as NOT RUN (they read complete review runs only).
@@ -514,7 +516,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=config.CORPUS_DB, help="database path (default: CORPUS_DB)")
     ap.add_argument("--stage", default="all", help=f"'all' or a comma-separated subset of {','.join(STAGES)}")
-    ap.add_argument("--limit", type=int, default=None, help="first N programs per step (smoke test)")
+    ap.add_argument("--limit", type=int, default=None, help="first N programs per language of the analysis set, the same in every step (smoke test)")
     ap.add_argument("--run-id", default=None, help="default: UTC start time, e.g. 20261208T101500Z")
     a = ap.parse_args(argv)
     if a.limit is not None and a.limit < 1:

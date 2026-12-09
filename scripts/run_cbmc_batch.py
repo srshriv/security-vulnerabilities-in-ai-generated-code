@@ -47,6 +47,7 @@ from datetime import datetime, timezone
 
 import config
 import formal_common as fc
+import run_scope
 import sandbox
 from c_functions import functions_from_ast
 import parse_cbmc_xml
@@ -219,15 +220,17 @@ def formal_flags(status, entry):
 
 
 def load_programs(db_path, limit):
+    """(runnable [(pid, source)], not runnable [(pid, compile_status)]) of the run's scope:
+    every C program of the analysis set, or with --limit N its first N C programs
+    (run_scope.py; Phase 11.7), runnable or not (those become NOT_RUN)."""
     conn = config.connect(db_path, read_only=True)
     fc.require_view(conn, config.ANALYSIS_SET)
-    runnable = fc.runnable_sources(conn, limit)
-    others = conn.execute(
+    scope = run_scope.scope_set(conn, limit, "C")
+    runnable = run_scope.keep(fc.runnable_sources(conn), scope)
+    others = run_scope.keep(conn.execute(
         f"SELECT program_id, compile_status FROM {config.ANALYSIS_SET} WHERE language = 'C' AND program_id "
-        f"NOT IN (SELECT program_id FROM {config.ANALYSIS_SET_C_RUNNABLE}) ORDER BY program_id").fetchall()
+        f"NOT IN (SELECT program_id FROM {config.ANALYSIS_SET_C_RUNNABLE}) ORDER BY program_id").fetchall(), scope)
     conn.close()
-    if limit:
-        others = []          # a smoke test covers runnable programs only
     return runnable, others
 
 
@@ -297,7 +300,7 @@ def preflight(image=None):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=config.CORPUS_DB)
-    ap.add_argument("--limit", type=int, help="first N runnable programs by program_id (smoke test)")
+    ap.add_argument("--limit", type=int, help="first N C programs of the analysis set (run_scope.py; smoke test)")
     ap.add_argument("--workers", type=int, default=2, help="programs analysed in parallel")
     ap.add_argument("--run-id", help="default: UTC start time, e.g. 20261208T101500Z")
     a = ap.parse_args(argv)

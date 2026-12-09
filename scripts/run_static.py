@@ -64,6 +64,7 @@ from datetime import datetime, timezone
 
 import config
 from cwe_util import cwe_from_text, program_id_from_path, sarif_rule_cwes, semgrep_cwe
+import run_scope
 import sandbox
 import semgrep_rules
 import static_flag
@@ -758,7 +759,7 @@ def load_programs(db_path, limit):
                         (config.ANALYSIS_SET,)).fetchone():
         sys.exit(f"ERROR: view {config.ANALYSIS_SET} missing. Run scripts/build_analysis_set.py first.")
     sql = f"SELECT program_id, language, file_content FROM {config.ANALYSIS_SET} ORDER BY program_id"
-    rows = conn.execute(sql + (" LIMIT ?" if limit else ""), (limit,) if limit else ()).fetchall()
+    rows = run_scope.keep(conn.execute(sql).fetchall(), run_scope.scope_set(conn, limit))
     conn.close()
     unknown = sorted({l for _, l, _ in rows if l not in config.STATIC_TOOLS})
     if unknown:
@@ -771,7 +772,7 @@ def load_programs(db_path, limit):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=config.CORPUS_DB)
-    ap.add_argument("--limit", type=int, help="first N programs by program_id (smoke test)")
+    ap.add_argument("--limit", type=int, help="first N programs per language (run_scope.py; smoke test)")
     ap.add_argument("--workers", type=int, default=4, help="parallel per-file tool runs")
     ap.add_argument("--run-id", help="default: UTC start time, e.g. 20261208T101500Z")
     a = ap.parse_args(argv)

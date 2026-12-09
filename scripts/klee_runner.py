@@ -43,6 +43,7 @@ from datetime import datetime, timezone
 
 import config
 import formal_common as fc
+import run_scope
 import sandbox
 from c_functions import klee_function_harness
 
@@ -216,8 +217,7 @@ def load(db_path, limit):
     src = dict(fc.runnable_sources(conn))
     rows = conn.execute("SELECT program_id, cbmc_entry FROM formal_results WHERE run_id=? "
                         "AND cbmc_status != 'NOT_RUN' ORDER BY program_id", (run_id,)).fetchall()
-    if limit:
-        rows = rows[:limit]
+    rows = run_scope.keep(rows, run_scope.scope_set(conn, limit, "C"))
     progs = []
     for pid, entry in rows:
         if pid not in src:
@@ -245,7 +245,7 @@ def reset(db_path, run_id):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=config.CORPUS_DB)
-    ap.add_argument("--limit", type=int, help="first N programs (smoke test)")
+    ap.add_argument("--limit", type=int, help="first N programs of the analysis set per language (run_scope.py; smoke test)")
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--replace", action="store_true",
                     help="discard KLEE results and output of this formal run and run KLEE again")

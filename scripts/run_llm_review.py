@@ -46,6 +46,7 @@ from dotenv import load_dotenv
 
 import config
 import formal_common as fc
+import run_scope
 
 http_post = requests.post      # replaced by tests (mocked HTTP layer)
 sleep = time.sleep
@@ -501,7 +502,9 @@ def run(run_id=None, resume=None, limit=None):
     todo = [(pid, lang, tool, m) for pid, lang, tool in sample for m in models if (pid, m["model"]) not in answered]
     skipped = len(sample) * len(models) - len(todo)
     if limit is not None:
-        todo = todo[:limit]
+        # Phase 11.7: the run's scope (run_scope.py), the sampled programs inside it
+        scope = run_scope.scope_set(conn, limit)
+        todo = [t for t in todo if t[0] in scope]
     print(f"LLM security review run {run_id} (mode {config.REVIEW_MODE})")
     print(f"  reviewers: {', '.join(m['provider'] + ':' + m['model'] for m in models)}")
     print(f"  sample: {len(sample)} programs ({sample_csv}); "
@@ -572,7 +575,7 @@ def run(run_id=None, resume=None, limit=None):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", default=None, help="database path (default: CORPUS_DB)")
-    ap.add_argument("--limit", type=int, default=None, help="ask at most N (program, reviewer) pairs; run incomplete")
+    ap.add_argument("--limit", type=int, default=None, help="only the sampled programs among the first N per language of the analysis set (run_scope.py); run incomplete")
     ap.add_argument("--run-id", default=None, help="ID of a new run (default: review-<UTC time>)")
     ap.add_argument("--resume", default=None, metavar="RUN_ID", help="continue an existing run")
     a = ap.parse_args()
