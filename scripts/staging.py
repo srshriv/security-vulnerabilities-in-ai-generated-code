@@ -32,6 +32,14 @@ def require_staging_path(path):
     return path
 
 
+def connect_read_only(path=None):
+    """Open an existing staging database without writing to it."""
+    path = require_staging_path(path)
+    if not os.path.isfile(path):
+        sys.exit(f"ERROR: staging database not found: {path}")
+    return sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=60.0)
+
+
 def connect(path=None, create=False):
     """Open the staging database. create=True makes the file and its directory when absent;
     otherwise a missing file is an error. The schema is (re)applied with CREATE ... IF NOT EXISTS."""

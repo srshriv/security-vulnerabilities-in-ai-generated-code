@@ -15,6 +15,21 @@ CREATE TABLE IF NOT EXISTS raw_files (
     -- synthetic_generate.py only: model ID sent to the API and model ID its reply names
     generator_model_requested TEXT,
     generator_model_reported TEXT,
+    -- collection v2 (FIX_PLAN Phase 10), written only by scripts/import_v2.py:
+    -- collection_batch 2; NULL on rows of the first collection (never back-filled).
+    -- licence: SPDX id of the repository when the file was retrieved ('NONE' = no licence named).
+    -- phrase_group TOOL / GENERIC (search_keyword is the phrase, ai_tool its attributed tool,
+    -- 'unspecified' for GENERIC); matched_line / matched_line_number: the line that passed the
+    -- content check; content_sha256: SHA-256 of the downloaded bytes; staging_candidate_id /
+    -- selection_run_id: the staging rows the file came from.
+    collection_batch INTEGER,
+    licence TEXT,
+    phrase_group TEXT,
+    matched_line TEXT,
+    matched_line_number INTEGER,
+    content_sha256 TEXT,
+    staging_candidate_id INTEGER,
+    selection_run_id INTEGER,
     UNIQUE(repo_name, file_path, commit_sha)
 );
 
