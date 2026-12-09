@@ -241,6 +241,68 @@ set.
 
 ---
 
+## Phase 9: Linux test findings
+
+Evidence: commit `b185ea0` on Ubuntu 24.04 (WSL2, kernel 6.18, Docker, both images, CodeQL
+2.27.6): 344 passed, 4 failed (`test_dynamic.py:696`, `:702`, `test_formal.py:854`,
+`test_pipeline_e2e.py:117`), 2 skipped.
+
+Where Phase 9 was done: macOS (Apple silicon), Docker Desktop (linux/arm64, 4 GB VM, 19 GB
+free disk). The AFL++ base image has an arm64 variant, so the **dynamic image was built from
+the pinned digest and its tests ran on real AFL++ / clang 16 sanitizers (arm64, not
+x86-64)**. `klee/klee:3.1` is amd64-only and the disk cannot hold both images, so **the
+formal image was not built: nothing that needs CBMC, KLEE or the formal image's gcc was run
+here.** "Verified" below means run on real tools here; everything else is unit-tested only
+and has to be checked on the Linux machine.
+
+| # | Item | Fix | Commit | Status |
+|---|------|-----|--------|--------|
+| 1 | kitware apt source; base images not pinned | Dockerfile drops the kitware source before `apt-get update`; both bases pinned by digest (`config.FORMAL_BASE_IMAGE`, `DYNAMIC_BASE_IMAGE`); built image carries label `org.vuln-study.base-image`; `sandbox.check()` refuses another base; all manifests record it | `144aca4` | Dynamic: digest pulled, image built, label read back. Formal: **not built here** (kitware fix is the user's verified fix) |
+| 2 | `edges_total` never captured | Total from `fuzzer_stats` `total_edges`, else afl-showmap `map size N`; both must agree (`EDGES_TOTAL_MISMATCH`); never the rounded "out of N existing". Unit fixture changed to real-run shape (it imitated a build log a real run never writes) | `753f0e5` | **Verified** on AFL++: clean.c 3/13 = 23.08 % `MEASURED`; `test_dynamic.py:696`, `:702` pass |
+| 3 | Coverage diluted by sanitizers? | Measured only; **no change. Waiting for an author decision** (numbers below) | none | Measured on AFL++ (arm64) |
+| 4a | Random sanitizer start-up crashes | Self-test: trivial program, stage's compiler + flags, 50 starts in the sandbox; any failure refuses with the `vm.mmap_rnd_bits=28` instruction; result in step and pipeline manifests | `dc01d55` | Dynamic **verified** (50/50 pass; failing program refused). The crash itself could not be reproduced here (arm64 kernel). Formal not run |
+| 4b | Bare signal counted as crash | Bare signal in a sanitizer build is never CRASH/CONFIRMED: 3 re-runs, a re-run's report is used, else `UNEXPLAINED_SIGNAL` with counts (seeds, AFL++ crash and hang inputs, `replay_cbmc.py`). C `UNEXPLAINED_SIGNAL` is not executed (pillar NOT_RUN); precedence CRASH > UNEXPLAINED_SIGNAL > TIMEOUT. Old unit test expecting "signal = crash" replaced (decision changed) | `dc01d55`, `8448c48` | Dynamic **verified** (both re-run paths on real ASan). `replay_cbmc.py` path not run |
+| 5 | UBSan reports before ASan | `test_formal.py:854` accepts either sanitizer (evidence: UBSan's bounds check fires first; reproduced with gcc and clang). Author mapping: `UBSan:out-of-bounds-index` → CWE-119, `UBSan:integer-divide-by-zero` → CWE-369 (strings from a real run) | `8492143` | Strings and mapping **verified** on AFL++ clang (dynamic). Formal replay test not run |
+| 6 | KLEE "sandbox output lacks exit status" | a. `--max-memory=1024 --only-output-states-covering-new` (`config.KLEE_BOUND_OPTIONS`). b. Wrapper status files on a separate 1 MB tmpfs `/sb`; full `/work` gives `WORK_DIR_FULL` (`klee_status WORK_DIR_FULL`); wrapper uses `timeout -k` and one tar root | `f6b7077` | Mechanism **verified** in Docker: on a full tmpfs `echo $? >/work/.sb_rc` leaves an empty file, which is exactly "lacks exit status"; `/sb` survives; real `WORK_DIR_FULL` test passes. **That KLEE filled /work is not confirmed** (no KLEE here); the KLEE flags are not run |
+| 7 | One sandbox failure stops the pipeline | Retry once; store and continue; step fails only above `SANDBOX_ERROR_MAX_SHARE` (0.01); counts printed, in step manifests and pipeline manifest (`step.sandbox`); applies to cbmc, klee, replay, dynamic, calibration, compile_check; a dynamic run within the share is complete | `f349146` | Unit-tested; counts **verified** in a real dynamic run (9 calls, 0 errors). e2e test not run (needs formal image) |
+| 8 | Semgrep rules downloaded at run time | `semgrep_rules.py`: fetch once per run or read snapshot (`SEMGREP_RULES_SNAPSHOT`, SHA-256 checked), save to `raw/Semgrep/rules/`, Semgrep runs on those files; manifest: rule count + SHA-256 per config; clear exit 2 when unreachable. PyYAML pinned | `71eabef` | Unit-tested only (no Semgrep here; host DNS failed, so the registry URL format `https://semgrep.dev/c/<config>` is **not checked**) |
+| 9 | Two tests skip without host clang | Both use the formal sandbox's clang | `960be0f` | Not run (no formal image); they skip here now |
+| 10 | `.venv/` not ignored | Added | `5fd0ffe` | Done |
+| 11 | README install | Ubuntu 24.04 Python/venv, Node 22, CodeQL outside home root, ~25 GB, mmap_rnd_bits, Semgrep snapshot, WSL2 (DNS, `sudo service docker start`) | `6f665df` | Done |
+
+**Item 3 numbers** (AFL++ v4.21c, clang 16, arm64; binary edge map size from afl-showmap;
+`-fno-omit-frame-pointer -g -O1`, with or without `-fsanitize=address,undefined
+-fno-sanitize-recover=all`):
+
+| fixture | plain | ASan+UBSan | ASan only | UBSan only |
+|---|---|---|---|---|
+| dynamic/clean | 10 | 13 | 10 | 13 |
+| dynamic/stack_overflow | 10 | 17 | 10 | 17 |
+| formal/bounded_safe | 7 | 11 | 7 | 11 |
+| formal/oob_write | 7 | 11 | 7 | 11 |
+| formal/ptr_out_of_bounds | 7 | 9 | 7 | 9 |
+| formal/use_after_free | 9 | 10 | 9 | 10 |
+| formal/dead_object | 8 | 8 | 8 | 8 |
+| static/strcpy_overflow | 9 | 21 | 9 | 21 |
+| formal/div_by_zero, null_deref, signed_overflow | 7 | n/a* | 7 | n/a* |
+
+\* aborts at start, so afl-showmap reports no real map size. The added edges come from
+UBSan only (ASan adds none). The compiler's own count (AFL_DEBUG, measurement only) is 6
+lower on every fixture (clean.c: 4 plain / 7 sanitizer), so `total_edges` includes 6 map
+entries that are not edges of prog.c. Fuzzing the sanitizer build 60 s and replaying the
+queue on both builds: clean.c 3 of 13 (23 %) vs 3 of 10 (30 %); stack_overflow.c 4 of 17
+(24 %) vs 4 of 10 (40 %). A sanitizer-free coverage build raises the percentages but leaves
+both far below the 80 % CLEARED threshold. **Decision needed** (see the Phase 9 report).
+
+Other findings: prog_000202 (use_after_free.c) gets `SHOWMAP_ERROR` in a real run
+(afl-showmap fails on a queue holding crashing inputs). Present before Phase 9, not changed.
+UBSan error types seen in the fixtures without a mapping: `null-pointer-use`
+(`asan_to_cwe.json` has `UBSan:null-pointer-dereference`, a string UBSan never prints) and
+`insufficient-object-size`; `UBSan:shift-exponent` is also not a string UBSan prints
+(`invalid-shift-exponent`). Not changed: author mapping.
+
+---
+
 ## Not fixable in code (authors must do these)
 
 - **Not done.** Add the 50 Big-Vul files and their manifest to `calibration_set/` (4.11).
