@@ -619,3 +619,13 @@ def test_snapshot_without_index_or_rule_set_is_refused(monkeypatch, tmp_path):
     (tmp_path / "snapshot.json").write_text('{"configs": {}}')
     with pytest.raises(SystemExit, match="lacks the rule set p/security-audit"):
         semgrep_rules.resolve()
+
+
+# ---------------------------------------------------------------- 9. no host clang
+
+def test_formal_tests_never_need_a_host_compiler():
+    text = read("tests", "test_formal.py")
+    assert "shutil.which(\"clang\")" not in text and "HOST_CLANG" not in text and "subprocess.run" not in text
+    for name in ("test_functions_from_real_clang_ast", "test_klee_harness_compiles"):
+        head = text[:text.index(f"def {name}(")].rstrip().splitlines()[-1]
+        assert head == "@needs_sandbox", name

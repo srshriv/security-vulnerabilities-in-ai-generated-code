@@ -12,7 +12,6 @@ import os
 import shutil
 import sqlite3
 import struct
-import subprocess
 
 import pytest
 
@@ -32,7 +31,6 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIX = os.path.join(REPO, "tests", "fixtures", "formal")
 SANDBOX_OK, SANDBOX_REASON = sandbox.check(config.FORMAL_SANDBOX_IMAGE)
 needs_sandbox = pytest.mark.skipif(not SANDBOX_OK, reason=f"formal sandbox unavailable: {SANDBOX_REASON}")
-HOST_CLANG = shutil.which("clang")
 
 
 def fixture(name):
@@ -224,15 +222,16 @@ def test_functions_from_ast_lists_main_file_definitions_only():
     assert fns[1]["static"] and fns[1]["params"][0]["type"] == "unsigned char"
 
 
-@pytest.mark.skipif(HOST_CLANG is None, reason="clang not installed")
-def test_functions_from_real_clang_ast(tmp_path):
-    # Our own fixture code, not corpus code.
-    src = tmp_path / "prog.c"
-    src.write_text("#include <stdio.h>\n#include <string.h>\nstatic int helper(const char *s) { return (int)strlen(s); }\n"
-                   "int api(int n, char *buf);\n" + fixture("no_main.c"))
-    out = subprocess.run([HOST_CLANG, "-Xclang", "-ast-dump=json", "-fsyntax-only", "-w", str(src)],
-                         capture_output=True, text=True, check=True).stdout
-    fns = c_functions.functions_from_ast(out)
+@needs_sandbox
+def test_functions_from_real_clang_ast():
+    # Phase 9 (Linux fix 9): the clang of the formal sandbox, which the pipeline uses
+    # (run_cbmc_batch.list_functions), not a host clang; so no skip on a prepared machine.
+    src = ("#include <stdio.h>\n#include <string.h>\nstatic int helper(const char *s) { return (int)strlen(s); }\n"
+           "int api(int n, char *buf);\n" + fixture("no_main.c"))
+    r = sandbox.run(config.FORMAL_SANDBOX_IMAGE, ["clang", "-Xclang", "-ast-dump=json", "-fsyntax-only", "-w", "prog.c"],
+                    {"prog.c": src}, timeout=120)
+    assert r.error is None and r.returncode == 0, r.error or r.stderr[-2000:]
+    fns = c_functions.functions_from_ast(r.stdout)
     assert [f["name"] for f in fns] == ["helper", "write_at", "add_small"]
     assert fns[0]["params"] == [{"name": "s", "type": "const char *", "desugared": "const char *"}]
 
@@ -254,17 +253,19 @@ def test_klee_function_harness():
         assert h is None and "g" in why
 
 
-@pytest.mark.skipif(HOST_CLANG is None, reason="clang not installed")
-def test_klee_harness_compiles(tmp_path):
-    # Syntax check of fixture code + generated harness (no KLEE needed, nothing is run).
+@needs_sandbox
+def test_klee_harness_compiles():
+    # Syntax check of fixture code + generated harness with the formal sandbox's clang (Linux
+    # fix 9; no KLEE needed, nothing is run).
     fns = [{"name": "write_at", "params": [{"name": "i", "type": "int"}]},
            {"name": "add_small", "params": [{"name": "a", "type": "unsigned char"},
                                             {"name": "b", "type": "unsigned char"}]}]
     for fn in fns:
         h, _ = c_functions.klee_function_harness(fn)
-        src = tmp_path / f"{fn['name']}.c"
-        src.write_text(fixture("no_main.c") + h)
-        subprocess.run([HOST_CLANG, "-fsyntax-only", "-Werror=implicit-function-declaration", str(src)], check=True)
+        r = sandbox.run(config.FORMAL_SANDBOX_IMAGE,
+                        ["clang", "-fsyntax-only", "-Werror=implicit-function-declaration", "prog.c"],
+                        {"prog.c": fixture("no_main.c") + h}, timeout=120)
+        assert r.error is None and r.returncode == 0, (fn["name"], r.error or r.stderr[-2000:])
 
 
 def test_klee_interpret(tmp_path):
