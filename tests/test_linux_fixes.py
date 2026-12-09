@@ -629,3 +629,9 @@ def test_formal_tests_never_need_a_host_compiler():
     for name in ("test_functions_from_real_clang_ast", "test_klee_harness_compiles"):
         head = text[:text.index(f"def {name}(")].rstrip().splitlines()[-1]
         assert head == "@needs_sandbox", name
+
+
+# ---------------------------------------------------------------- 10. .venv
+
+def test_virtualenv_is_ignored():
+    assert ".venv/" in read(".gitignore").splitlines()
