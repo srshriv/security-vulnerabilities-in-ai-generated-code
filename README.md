@@ -44,31 +44,63 @@ review of a sample of the programs, and written to `results/`.
 
 ## Install
 
-The full pipeline needs Linux (x86-64) with Docker. Everything except the formal and
-dynamic stages (and their tests) also works on macOS.
+The full pipeline needs Linux (x86-64) with Docker; it was tested on Ubuntu 24.04 (also
+under WSL2). Everything except the formal and dynamic stages (and their tests) also works
+on macOS.
 
 ```bash
-# Python 3.12 or newer
+# Python (Ubuntu 24.04 ships 3.12; pip installs only into a virtual environment)
+sudo apt install python3-venv python3-pip
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt        # bandit, flawfinder, semgrep, coverage, matplotlib, pytest, ...
 
-# Node.js 18 or newer: ESLint and eslint-plugin-security, versions pinned in package-lock.json
+# Node.js 22 (Ubuntu 24.04's own nodejs package is older; use NodeSource or nvm), then
+# ESLint and eslint-plugin-security, versions pinned in package-lock.json
 npm ci
 
 # CodeQL CLI (Python and JavaScript query packs included in the bundle):
 #   https://github.com/github/codeql-action/releases  (codeql-bundle-linux64.tar.gz)
-# put `codeql` on PATH, or set CODEQL=/path/to/codeql
+# Unpack it outside the root of your home directory, e.g.
+sudo tar -xzf codeql-bundle-linux64.tar.gz -C /opt
+export PATH=/opt/codeql:$PATH          # or set CODEQL=/opt/codeql/codeql
 
-# Docker sandbox images (need Docker and network access; build once)
+# Docker sandbox images (need Docker and network access; build once; about 25 GB of disk)
 docker build -t vuln-study-formal:latest docker/formal      # cbmc, gcc, clang, klee
 docker build -t vuln-study-dynamic:latest docker/dynamic    # AFL++, gcc, python3 + coverage, node
 ```
 
 Tool lookup: `PATH`, or the variables `BANDIT`, `FLAWFINDER`, `SEMGREP`, `CODEQL`, `ESLINT`
 (ESLint is also found in `node_modules/.bin`). Image names can be changed with
-`FORMAL_SANDBOX_IMAGE` / `DYNAMIC_SANDBOX_IMAGE`. The Dockerfiles name the CBMC `.deb`
-and the AFL++ base tag; check both exist before the first build (see the comments in the
-Dockerfiles).
+`FORMAL_SANDBOX_IMAGE` / `DYNAMIC_SANDBOX_IMAGE`. Both Dockerfiles pin their base image
+by digest (`config.FORMAL_BASE_IMAGE`, `config.DYNAMIC_BASE_IMAGE`); a built image records
+its base in a label, and the pipeline refuses an image built from another base (rebuild it).
+
+**Sanitizer start-up (`vm.mmap_rnd_bits`).** On kernels with high mmap ASLR entropy
+(`vm.mmap_rnd_bits=32`, the default of recent Ubuntu kernels) programs built with ASan /
+UBSan die at start-up with a bare `Segmentation fault` on some starts (Linux test: 8 of
+40). Every step that runs sanitizer builds first starts a trivial sanitizer build 50 times
+in the sandbox and refuses to run if any start fails. The fix, on the host:
+
+```bash
+sudo sysctl -w vm.mmap_rnd_bits=28
+echo vm.mmap_rnd_bits=28 | sudo tee /etc/sysctl.d/90-mmap-rnd-bits.conf   # keep it after reboot
+```
+
+**Semgrep rules.** Semgrep's registry rule sets are downloaded at the start of each static
+run, saved with the run's raw output and recorded (rule count, SHA-256) in its manifest.
+Without network access, make a frozen snapshot where the network works and point the run
+at it:
+
+```bash
+python3 scripts/semgrep_rules.py snapshot /path/to/semgrep-rules
+export SEMGREP_RULES_SNAPSHOT=/path/to/semgrep-rules
+```
+
+**WSL2.** Start Docker in the distribution with `sudo service docker start` (after each
+start of WSL). If downloads fail with name-resolution errors (apt, pip, `docker build`,
+Semgrep rules), DNS inside WSL2 is broken: check `/etc/resolv.conf`, and if WSL rewrites
+it, set `generateResolvConf = false` under `[network]` in `/etc/wsl.conf` and write a
+working `nameserver` line yourself.
 
 LLM security review: API keys in the environment or in `<repo>/.env` (ignored by git), one per
 provider used in `config.REVIEWER_MODELS`: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
@@ -123,14 +155,20 @@ python3 scripts/run_pipeline.py [--db PATH] [--stage all|STAGE[,STAGE...]] [--li
 | probe   | `run_llm_review.py`, `llm_review_summary.py` |
 | report  | `compute_headline_metrics.py`, `kappa_report.py`, `final_corpus_table_pure.py`, `coverage_violin.py`, `upset_plot.py`, `cwe_heatmap.py`, `static_overlap.py`, `generate_final_result_doc.py`, `list_all_outputs.py` |
 
-Stages always run in this order; the first step that fails stops the run (exit 1).
+Stages always run in this order; the first step that fails stops the run (exit 1). A
+failed sandbox call is retried once; if it fails again the error is stored with its
+program and the step goes on. A step fails only when such errors exceed
+`config.SANDBOX_ERROR_MAX_SHARE` (1%) of its sandbox calls; the counts are in each step's
+manifest and with the step in the pipeline manifest.
 
 **Refusals.** Before anything runs, the pipeline checks what the selected stages need and
 refuses to start (exit 2, nothing run or written, every problem printed with what to do) when:
 
 - table `final_labels` is missing or empty (every stage), or the `analysis_set` views are missing;
 - `config.REVIEWER_MODELS` still holds the placeholder entry (probe), or an API key is missing;
-- a Docker sandbox image is not built or Docker is not running (formal, dynamic);
+- a Docker sandbox image is not built, was built from another base image, or Docker is not
+  running (formal, dynamic);
+- the sanitizer start-up self-test fails (formal, dynamic; see Install, `vm.mmap_rnd_bits`);
 - a program of the analysis set has no `compile_status` (formal, dynamic);
 - a static tool is missing (static); matplotlib / pandas are missing (report).
 
@@ -296,8 +334,12 @@ CBMC runs in the formal sandbox as `cbmc prog.c --xml-ui --trace --unwind 10
 function (`cbmc --function`); that result sets `formal_function_flag`, kept apart from the
 whole-program `formal_flag`, and every formal number is reported twice (whole program;
 plus functions). KLEE uses the POSIX runtime with symbolic arguments and stdin, or a
-per-function harness. SAT counterexamples are replayed with ASan/UBSan
-(`asan_harness_result`: `CONFIRMED`, `NOT_CONFIRMED`, `HARNESS_ERROR`, `TIMEOUT`). KLEE test
+per-function harness, bounded by `--max-memory` and `--only-output-states-covering-new`
+(`config.KLEE_BOUND_OPTIONS`); output that fills the sandbox work directory gives
+`WORK_DIR_FULL`. SAT counterexamples are replayed with ASan/UBSan
+(`asan_harness_result`: `CONFIRMED`, `UNEXPLAINED_SIGNAL`, `NOT_CONFIRMED`, `HARNESS_ERROR`,
+`TIMEOUT`). A run killed by a signal without a sanitizer report is never `CONFIRMED`: it is
+run three more times, and a re-run's report is used, else `UNEXPLAINED_SIGNAL`. KLEE test
 cases become AFL++ seeds (`klee_seed_prep.py`, `seed_type` klee / default).
 
 ### Dynamic (`run_dynamic.py`)
@@ -305,9 +347,12 @@ cases become AFL++ seeds (`klee_seed_prep.py`, `seed_type` klee / default).
 C programs of `analysis_set_c_runnable`: `afl-clang-fast` build with ASan + UBSan (a failed
 build is `BUILD_FAILED`; never built without sanitizers), `NO_ENTRY_POINT` without `main`,
 `afl-fuzz -V 60` on stdin, replay of seeds, crash and hang inputs with symbolized sanitizer
-output. Crashes are de-duplicated by the top three program frames; the CWE comes from the
-sanitizer error type (`asan_to_cwe.json`), else `UNMAPPED`. Edge coverage = edges of the
-AFL++ queue over instrumented edges. Python (`SYNTAX_OK`): each of five fixed stdin inputs,
+output. A replay killed by a signal without a sanitizer report is never a crash: it is run
+three more times; a re-run's report is used, else the program is `UNEXPLAINED_SIGNAL` (not
+counted as executed). Crashes are de-duplicated by the top three program frames; the CWE
+comes from the sanitizer error type (`asan_to_cwe.json`), else `UNMAPPED`. Edge coverage =
+edges of the AFL++ queue (`afl-showmap`) over the binary's edge map size (`total_edges` of
+`fuzzer_stats`). Python (`SYNTAX_OK`): each of five fixed stdin inputs,
 10 s each, under coverage.py; statuses `CRASH`, `TIMEOUT`, `ENV_ERROR` (caused by the
 sandbox: `OSError` / `ImportError` subclasses, network-library and no-display errors; not
 counted as executed), `INPUT_ERROR`, `EXIT_NONZERO`, `NO_CRASH`; line coverage over all

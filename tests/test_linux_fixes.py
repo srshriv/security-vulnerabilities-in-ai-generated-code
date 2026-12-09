@@ -635,3 +635,14 @@ def test_formal_tests_never_need_a_host_compiler():
 
 def test_virtualenv_is_ignored():
     assert ".venv/" in read(".gitignore").splitlines()
+
+
+# ---------------------------------------------------------------- 11. README
+
+def test_readme_install_covers_the_linux_machine():
+    text = read("README.md")
+    install = text[text.index("## Install"):text.index("## Tests and the fixture database")]
+    for needed in ("python3-venv", "Node.js 22", "outside the root of your home directory", "25 GB",
+                   "sudo sysctl -w vm.mmap_rnd_bits=28", "WSL2", "sudo service docker start", "resolv.conf",
+                   "SEMGREP_RULES_SNAPSHOT"):
+        assert needed in install, needed
