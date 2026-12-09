@@ -24,6 +24,10 @@ import config
 import formal_common as fc
 
 
+def _adapted(details_json):
+    return fc.input_adapted(fc.loads(details_json))
+
+
 def _counts(rows):
     return dict(sorted(Counter("NULL (not run)" if r is None else r for r in rows).items()))
 
@@ -56,6 +60,8 @@ def _section(rows, fn_rows, view):
     paths = [r["klee_paths_explored"] for r in analysed if r["klee_paths_explored"] is not None]
     reasons = Counter((r["not_confirmed_reason"] or "").split(":")[0][:120]
                       for r in sat if r["asan_harness_result"] == "HARNESS_ERROR")
+    adapted = [r for r in sat if _adapted(r["replay_details"])]
+    fn_adapted = [r for r in fn_rows if r[0] == "SAT" and _adapted(r[3])]
     return {
         "programs": len(rows),
         "denominator": VIEWS[view],
@@ -90,6 +96,16 @@ def _section(rows, fn_rows, view):
             "result_counts": _counts(r["asan_harness_result"] for r in sat),
             "harness_error_reasons": dict(reasons.most_common()),
             "function_result_counts": _counts(r[2] for r in fn_rows if r[0] == "SAT"),
+            "adapted_input": {
+                "denominator": "SAT programs (functions) of this view whose replay stdin holds a scanf %s "
+                               "value adapted from CBMC's choice (replay_inputs.py); also in result_counts",
+                "programs": len(adapted),
+                "result_counts": _counts(r["asan_harness_result"] for r in adapted),
+                "functions": len(fn_adapted),
+                "function_result_counts": _counts(r[2] for r in fn_adapted),
+            },
+            "trace_input_result_counts": _counts(r["asan_harness_result"] for r in sat
+                                                 if not _adapted(r["replay_details"])),
         },
         "klee_replay": {
             "denominator": "programs of this view analysed by CBMC",
@@ -104,10 +120,10 @@ def compute(conn):
     rows = conn.execute(
         "SELECT program_id, cbmc_status, cbmc_entry, cbmc_unwinding_complete, property_type, cbmc_cwes, "
         "cbmc_failures, formal_flag, formal_function_flag, klee_status, klee_error, klee_test_cases, "
-        "klee_paths_explored, asan_harness_result, not_confirmed_reason, klee_replay_result "
+        "klee_paths_explored, asan_harness_result, not_confirmed_reason, klee_replay_result, replay_details "
         "FROM formal_results WHERE run_id=? ORDER BY program_id", (run_id,)).fetchall()
     conn.row_factory = None
-    fn_rows = conn.execute("SELECT cbmc_status, klee_status, replay_result FROM formal_function_results "
+    fn_rows = conn.execute("SELECT cbmc_status, klee_status, replay_result, replay_details FROM formal_function_results "
                            "WHERE run_id=?", (run_id,)).fetchall()
     return {
         "run_id": run_id,
@@ -130,7 +146,8 @@ def print_summary(s):
                                         "unsat_bounded_unwinding_complete", "function_status_counts")),
                               ("klee", ("status_counts", "programs_per_error_kind", "test_cases_total",
                                         "paths_completed_total")),
-                              ("replay", ("result_counts", "harness_error_reasons")),
+                              ("replay", ("result_counts", "harness_error_reasons", "adapted_input",
+                                          "trace_input_result_counts")),
                               ("klee_replay", ("result_counts",))):
             print(f"{section.upper()}")
             for k in keys:

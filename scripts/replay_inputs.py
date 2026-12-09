@@ -12,7 +12,7 @@ objects, then the return. For each read, in trace order:
   scanf family   the format string is read from the source at the call site (a string
                  literal; anything else is not converted). Each conversion's target value
                  is rendered as text: %d %i %u %x %X %o (length modifiers hh h l ll j z t
-                 L q), %c (width 1), %s (no white space, not empty), %f %e %g %a. Literal
+                 L q), %c (width 1), %s (see below), %f %e %g %a. Literal
                  format characters are written as they are, format white space as one
                  space; consecutive conversions that skip white space get one space between
                  them; a newline ends each call's input.
@@ -25,6 +25,22 @@ objects, then the return. For each read, in trace order:
   descriptor 0 (or STDIN_FILENO) in the call's source text; otherwise the program reads a
   file: FILE_INPUT.
 After an EOF no later read may need bytes (STDIN_UNCONVERTIBLE).
+
+Target values (real CBMC 5.95.1 traces, Phase 11 Linux round 2): the scanf model havocs each
+target object inside __isoc99_vfscanf (a hidden assignment of the whole object), and may
+follow it with visible writes of single elements (name[0l] = ...). Each program object is one
+target, in the order it is first written; its value is the last whole-object value with the
+later element writes applied. goto_symex::return_value::* (a library function's return slot)
+is not a program object.
+
+%s and bytes scanf cannot deliver: CBMC's model may choose any bytes for a %s target, also
+ones that scanf %s never stores (white space, an empty string, bytes after the NUL). The
+input is then adapted: cut at the first NUL byte, each white space byte (C isspace) replaced
+by 'A'. The read's details get "adapted": [{conversion, target, original (hex of the bytes
+CBMC chose), delivered (hex)}]. A value is adapted when white space was replaced or a
+non-zero byte after the first NUL was dropped. A value that is empty after the cut stays
+STDIN_UNCONVERTIBLE. An adapted input changes nothing in how a replay is judged: CONFIRMED
+still needs a sanitizer report that matches the CBMC property.
 
 argc / argv: CBMC's entry point gives argc as input "argc'". argc' = 1 needs no argument.
 For argc' > 1 every argv[1..argc'-1] string must be in the trace (input or assignment of an
@@ -266,8 +282,13 @@ def float_text(value, binary):
     return t
 
 
-def render(conv, length, width, step):
-    """Text a scanf conversion reads to give the value of one assignment step."""
+WHITE_SPACE = b" \t\n\r\v\f"
+
+
+def render(conv, length, width, step, adapted=None):
+    """Text a scanf conversion reads to give the value of one assignment step. A %s value
+    that scanf cannot deliver as it is gets adapted (module docstring); adapted, a list,
+    then receives {target, original, delivered}."""
     if conv in "diouxX":
         v = integer_value(step["value"], step.get("binary"), 64, conv in "di")
         if v is None:
@@ -288,14 +309,18 @@ def render(conv, length, width, step):
             b = bytes([v & 0xFF])
         return b[:1]
     elif conv == "s":
-        b = array_bytes(step["value"])
-        if b is None:
+        raw = array_bytes(step["value"])
+        if raw is None:
             raise ReplayInputError("STDIN_UNCONVERTIBLE", f"unreadable string {step['value']!r} for %s")
-        b = b.split(b"\0", 1)[0]
-        if not b or any(ch in b" \t\n\r\v\f" for ch in b):
-            raise ReplayInputError("STDIN_UNCONVERTIBLE", "%s value is empty or holds white space")
+        cut, _, rest = raw.partition(b"\0")
+        if not cut:
+            raise ReplayInputError("STDIN_UNCONVERTIBLE", f"%s value is empty after cutting at the first NUL "
+                                   f"(CBMC chose {raw.hex() or 'no bytes'} for {step.get('identifier')})")
+        b = bytes(ord("A") if ch in WHITE_SPACE else ch for ch in cut)
         if width and len(b) > width:
             raise ReplayInputError("STDIN_UNCONVERTIBLE", f"%s value longer than width {width}")
+        if adapted is not None and (b != cut or any(rest)):
+            adapted.append({"target": step.get("identifier"), "original": raw.hex(), "delivered": b.hex()})
         return b
     else:
         text = float_text(step["value"], step.get("binary"))
@@ -317,7 +342,35 @@ def _is_program_object(step, library):
     if not ident or "#return_value" in ident or ident.startswith("__CPROVER") or "'" in ident:
         return False
     scope = _scope(ident)
-    return scope not in library
+    return scope not in library and scope != "goto_symex"
+
+
+_ELEMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*\[(\d+)[lLuU]*\]")
+
+
+def target_objects(targets):
+    """One step per program object written in a read, in the order of first write: the last
+    whole-object value with the later single-element writes (lhs 'name[3l]') applied. An
+    element write that cannot be applied (no readable whole value, index out of range, value
+    not a byte) makes the object's value unreadable (None), so its conversion is refused."""
+    objs = {}
+    for st in targets:
+        ident = st.get("identifier")
+        m = _ELEMENT.fullmatch((st.get("lhs") or "").replace(" ", ""))
+        if not m:
+            objs[ident] = dict(st)
+            continue
+        cur = objs.setdefault(ident, dict(st, value=None))
+        b = array_bytes(cur["value"]) if cur["value"] is not None else None
+        v = integer_value(st["value"], st.get("binary"), 8, True)
+        i = int(m.group(1))
+        if b is None or v is None or i >= len(b):
+            cur["value"], cur["binary"] = None, None
+            continue
+        b = bytearray(b)
+        b[i] = v & 0xFF
+        cur["value"], cur["binary"] = "{ " + ", ".join(str(x) for x in b) + " }", None
+    return list(objs.values())
 
 
 def _return_value(window, after, function, call_line):
@@ -372,7 +425,8 @@ def _library_scopes(window, function):
 def stdin_bytes(ce, source):
     """(stdin bytes, details) for a counterexample whose trace reads input, or raises
     ReplayInputError. details: [{function (source name), trace_function, line, bytes,
-    return_value, read}] per read."""
+    return_value, read[, adapted]}] per read; adapted only for a scanf read whose %s input was
+    adapted (module docstring)."""
     reads = stdin_reads((ce or {}).get("steps") or [])
     data, details, eof = b"", [], False
     for k, rd in enumerate(reads):
@@ -389,11 +443,12 @@ def stdin_bytes(ce, source):
             shown = fn if fn == traced else f"{fn} (trace: {traced})"
             raise ReplayInputError("STDIN_UNCONVERTIBLE", f"no call of {shown} found at line {line} of the source")
         lib = _library_scopes(rd["window"], traced)
-        targets = [st for st in rd["window"] if st["kind"] == "assign" and _is_program_object(st, lib)]
+        targets = target_objects([st for st in rd["window"]
+                                  if st["kind"] == "assign" and _is_program_object(st, lib)])
         ret = _return_value(rd["window"], rd["after"], traced, line)
         if fn in VSCANF_FUNCTIONS:
             raise ReplayInputError("STDIN_UNCONVERTIBLE", f"{fn}: the format comes from the caller")
-        piece = None
+        piece, adapted = None, []
         if fn in SCANF_FUNCTIONS:
             stream_pos = 0 if fn.endswith("fscanf") else None
             if stream_pos is not None and not names_stdin(args[0] if args else ""):
@@ -424,7 +479,10 @@ def stdin_bytes(ce, source):
                         lit_b = b" "
                     if not lit_b and prev_conv in tuple("diouxXfeEgGaAs") and conv == "c":
                         raise ReplayInputError("STDIN_UNCONVERTIBLE", "%c directly after a number or string")
-                    piece += lit_b + render(conv, length, width, targets[ti])
+                    before = len(adapted)
+                    piece += lit_b + render(conv, length, width, targets[ti], adapted)
+                    for a in adapted[before:]:
+                        a["conversion"] = ti + 1
                     ti += 1
                     prev_conv = conv
                 piece += b"\n"
@@ -477,8 +535,12 @@ def stdin_bytes(ce, source):
             raise ReplayInputError("STDIN_UNCONVERTIBLE", f"{fn} at line {line} reads after an end of input")
         eof = eof or eof_here
         data += piece
-        details.append({"function": fn, "trace_function": traced, "line": line, "bytes": len(piece),
-                        "return_value": ret, "read": k})
+        d = {"function": fn, "trace_function": traced, "line": line, "bytes": len(piece), "return_value": ret,
+             "read": k}
+        if adapted:
+            d["adapted"] = [{"conversion": a["conversion"], "target": a["target"], "original": a["original"],
+                             "delivered": a["delivered"]} for a in adapted]
+        details.append(d)
     return data, details
 
 

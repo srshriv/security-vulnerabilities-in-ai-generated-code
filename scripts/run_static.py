@@ -349,6 +349,18 @@ def host_tools(lang):
     return [t for t in config.STATIC_TOOLS[lang] if not (lang == "C" and t in config.STATIC_C_SANDBOXED_TOOLS)]
 
 
+def semgrep_version_problems(found, found_c):
+    """Python and JavaScript are scanned by Semgrep on the host, C by Semgrep in the static C
+    image, with the same rule files: the two must be the same version (Linux round 2;
+    docker/static_c/Dockerfile SEMGREP_VERSION = the semgrep pin of requirements.txt)."""
+    host = (found.get("Semgrep") or {}).get("version")
+    image = (found_c.get("Semgrep") or {}).get("version")
+    if host and image and host.strip() != image.strip():
+        return [f"Semgrep: host version {host} differs from the static C image's {image}; C must be scanned "
+                f"with the host's version (rebuild {config.STATIC_C_SANDBOX_IMAGE} from docker/static_c)"]
+    return []
+
+
 def check_c(image=None):
     """({tool: {'path', 'version'}}, problems) for the C tools in the static C sandbox image.
     CodeQL must resolve the C/C++ suite offline (query packs from the bundle)."""
@@ -416,6 +428,7 @@ def preflight(languages):
     if "C" in languages:
         found_c, more = check_c()
         problems += more
+        problems += semgrep_version_problems(found, found_c)
     if problems:
         sys.exit("ERROR: static preflight failed; nothing was run or written.\n  " + "\n  ".join(problems))
     return found, found_c

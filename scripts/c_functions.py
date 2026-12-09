@@ -199,12 +199,17 @@ def plan_replay(entry, counterexample, function=None, no_body_functions=(), sour
       require_match      True for any route: CONFIRMED needs a sanitizer report of the
                          same failure class (config.REPLAY_CLASS_MATCH) at the same place
       place, property_class, libc_functions, stdin_reads, argc
+      input_adapted      True when replay_inputs adapted a scanf %s value CBMC chose that scanf
+                         cannot deliver (white space, bytes after the NUL); adapted_inputs:
+                         [{read, function, line, conversion, target, original, delivered}]
+                         (original/delivered: hex bytes). It does not change how the replay
+                         is judged.
     """
     import replay_inputs as ri
     ce = counterexample or {}
     plan = {"ok": False, "code": None, "reason": None, "harness": None, "stdin": b"", "args": [], "routes": [],
             "require_match": False, "place": failure_place(ce), "property_class": None,
-            "libc_functions": [], "stdin_reads": [], "argc": None}
+            "libc_functions": [], "stdin_reads": [], "argc": None, "input_adapted": False, "adapted_inputs": []}
 
     def fail(code, reason):
         plan.update(ok=False, code=code, reason=f"{code}: {reason}")
@@ -229,6 +234,9 @@ def plan_replay(entry, counterexample, function=None, no_body_functions=(), sour
                             f"{', '.join(sorted(called & ri.STDIN_FUNCTIONS))} and no source was given")
             plan["stdin"], plan["stdin_reads"] = ri.stdin_bytes(ce, source)
             plan["routes"].append("stdin")
+            plan["adapted_inputs"] = [dict(read=d["read"], function=d["function"], line=d["line"], **a)
+                                      for d in plan["stdin_reads"] for a in d.get("adapted") or []]
+            plan["input_adapted"] = bool(plan["adapted_inputs"])
         args, argd = ri.argv_strings(ce) if entry == "main" else ([], {"argc": None})
     except ri.ReplayInputError as e:
         return fail(e.code, e.message)

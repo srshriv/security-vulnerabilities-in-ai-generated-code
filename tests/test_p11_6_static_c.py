@@ -2,8 +2,8 @@
 Semgrep on C; every tool that reads C runs in the static C sandbox image; agreement between
 the C tools is reported.
 
-The static C image could not be built on this machine (no ubuntu base cached, DNS failures
-reaching github.com for the CodeQL bundle); the real-image test skips until it is built.
+The real-image tests skip until the image is built (Linux round 2: built and run on macOS
+arm64 as well).
 The cppcheck XML below follows cppcheck's --xml-version=2 format.
 """
 import json
@@ -201,3 +201,82 @@ def test_real_static_c_image(tmp_path):
     assert all(ok.values()), {k: v["error"] for k, v in recs.items() if v["status"] != "OK"}
     assert any(f["cwe"] == "CWE-788" for f in recs[("prog_000001", "Cppcheck")]["findings"])
     assert recs[("prog_000001", "Flawfinder")]["findings"]
+
+
+# ---------------------------------------------------------------- Linux round 2: Semgrep in the static C image
+
+def test_static_c_image_pins_the_host_semgrep_version():
+    # Python and JavaScript are scanned with the host's Semgrep (requirements.txt), C in the
+    # static C image: same version, same rules
+    with open(os.path.join(REPO, "requirements.txt")) as f:
+        host = re.search(r"^semgrep==(\S+)\s*$", f.read(), re.MULTILINE).group(1)
+    with open(os.path.join(REPO, "docker", "static_c", "Dockerfile")) as f:
+        image = re.search(r"^ARG SEMGREP_VERSION=(\S+)\s*$", f.read(), re.MULTILINE).group(1)
+    assert host == image == "1.188.0"
+    assert run_static.semgrep_version_problems({"Semgrep": {"version": "1.188.0"}},
+                                               {"Semgrep": {"version": "1.188.0"}}) == []
+    (p,) = run_static.semgrep_version_problems({"Semgrep": {"version": "1.188.0"}}, {"Semgrep": {"version": "1.150.0"}})
+    assert "host version 1.188.0 differs from the static C image's 1.150.0" in p
+    assert run_static.semgrep_version_problems({}, {"Semgrep": {"version": "1.150.0"}}) == []
+
+
+def test_failed_version_check_shows_the_last_lines_of_stderr(monkeypatch):
+    err = "\n".join(f"  line {i}" for i in range(30)) + \
+        "\nFileNotFoundError: No usable temporary directory found in ['/tmp', '/var/tmp', '/usr/tmp', '/']\n"
+    monkeypatch.setattr(sandbox, "run", lambda *a, **k: sandbox.Result(1, "", err, False, 0.1))
+    with pytest.raises(SystemExit) as e:
+        sandbox.tool_version("img", ["semgrep", "--version"])
+    msg = str(e.value.code)
+    assert "'semgrep --version' failed in sandbox image img: exit status 1" in msg
+    assert "No usable temporary directory found" in msg and "line 29" in msg and "line 5\n" not in msg
+    assert "stdout: empty" in msg and "no output" not in msg
+    monkeypatch.setattr(sandbox, "run", lambda *a, **k: sandbox.Result(137, "", "", False, 0.1, oom_kills=1,
+                                                                       memory={"cgroup": "v2"}))
+    with pytest.raises(SystemExit) as e:
+        sandbox.tool_version("img", ["semgrep", "--version"])
+    msg = str(e.value.code)
+    assert "exit status 137" in msg and "stderr: empty" in msg and "oom_kill +1" in msg
+    monkeypatch.setattr(sandbox, "run", lambda *a, **k: sandbox.Result(None, "", "", False, 0.1, error="docker died"))
+    with pytest.raises(SystemExit) as e:
+        sandbox.tool_version("img", ["x"])
+    assert "sandbox error: docker died" in str(e.value.code)
+
+
+def test_static_c_image_commands_write_under_work_only():
+    # every command in the static C image gets HOME, TMPDIR, the Semgrep version check off and
+    # Java's temp directory (CodeQL) under /work; each variable is passed once
+    cmd = sandbox.docker_command(config.STATIC_C_SANDBOX_IMAGE, "n", 10)
+    envs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-e"]
+    for k, v in {"HOME": "/work", "TMPDIR": "/work", "SEMGREP_ENABLE_VERSION_CHECK": "0",
+                 "JAVA_TOOL_OPTIONS": "-Djava.io.tmpdir=/work"}.items():
+        assert f"{k}={v}" in envs
+    names = [e.split("=", 1)[0] for e in envs]
+    assert len(names) == len(set(names))
+    # the caller's env still wins
+    assert "TMPDIR=/x" in sandbox.docker_command(config.STATIC_C_SANDBOX_IMAGE, "n", 10, env={"TMPDIR": "/x"})
+    # formal and dynamic images unchanged: the sandbox defaults only
+    for image in (config.FORMAL_SANDBOX_IMAGE, config.DYNAMIC_SANDBOX_IMAGE):
+        cmd = sandbox.docker_command(image, "n", 10)
+        envs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-e"]
+        assert "HOME=/work" in envs and "TMPDIR=/work/tmp" in envs
+        assert not any(e.startswith(("SEMGREP_", "JAVA_TOOL_OPTIONS")) for e in envs)
+
+
+@pytest.mark.skipif(not IMG_OK, reason=f"static C sandbox unavailable: {IMG_REASON}")
+def test_real_static_c_tools_leave_nothing_outside_work():
+    # Semgrep's version command returns at once (no network: the version check hung) and
+    # CodeQL analyses without /tmp; no tool leaves a file on the writable mounts beside /work
+    import time
+    t = time.time()
+    assert sandbox.tool_version(config.STATIC_C_SANDBOX_IMAGE, ["semgrep", "--version"]) == "1.188.0"
+    assert time.time() - t < 50
+    src = {"src/prog_000001.c": "#include <string.h>\nint main(int c, char **v) {\n    char b[4];\n"
+                                "    strcpy(b, v[1]);\n    b[9] = 0;\n    return 0;\n}\n"}
+    script = (run_static.c_per_file_script().replace("exit 0\n", "")
+              + run_static.c_codeql_script().replace("set -u\n", "").replace("exit 0\n", "")
+              + "cat out/Flawfinder/prog_000001.rc out/Cppcheck/prog_000001.rc out/codeql.rc >out/rcs\n"
+                "ls -A /dev/shm >out/shm\n")
+    r = sandbox.run_script(config.STATIC_C_SANDBOX_IMAGE, script, src, timeout=900, outputs=("out",),
+                           limits=config.STATIC_C_SANDBOX_LIMITS)
+    assert r.files["out/rcs"].split() == [b"0", b"0", b"0"], r.files.get("out/codeql_analyze.log", b"")[-2000:]
+    assert r.files["out/shm"] == b""

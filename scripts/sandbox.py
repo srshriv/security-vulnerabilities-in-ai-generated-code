@@ -218,6 +218,16 @@ def _input_tar(files, executables=()):
     return buf.getvalue()
 
 
+# Environment of every sandbox command; image_env, then the caller's env, override it.
+DEFAULT_ENV = {"HOME": "/work", "TMPDIR": "/work/tmp"}
+
+
+def image_env(image):
+    """Environment every command in `image` gets on top of DEFAULT_ENV (the caller's env goes
+    on top of this): config.STATIC_C_TOOL_ENV in the static C image, nothing elsewhere."""
+    return dict(config.STATIC_C_TOOL_ENV) if image == config.STATIC_C_SANDBOX_IMAGE else {}
+
+
 def docker_command(image, name, timeout, outputs=(), stdin_name=None, env=None, argv=(), limits=None,
                    volumes=()):
     """volumes: [(docker volume name, mount point)], each mounted read-only (project_volume)."""
@@ -235,11 +245,10 @@ def docker_command(image, name, timeout, outputs=(), stdin_name=None, env=None, 
            "--cpus", str(lim["cpus"]),
            "--ulimit", "core=0",
            "--workdir", "/work",
-           "-e", "HOME=/work", "-e", "TMPDIR=/work/tmp",
            "-e", f"SB_TIMEOUT={int(timeout)}",
            "-e", f"SB_STDIN={_safe_rel(stdin_name) if stdin_name else '/dev/null'}",
            "-e", "SB_OUTPUTS=" + " ".join(_safe_rel(o) for o in outputs)]
-    for k, v in sorted((env or {}).items()):
+    for k, v in sorted({**DEFAULT_ENV, **image_env(image), **(env or {})}.items()):
         cmd += ["-e", f"{k}={v}"]
     for vol, dst in volumes or ():
         if not vol.startswith(PROJECT_VOLUME_PREFIX) or not dst.startswith("/") or "," in dst:
@@ -632,11 +641,31 @@ def require_dynamic_versions(image=None):
     return got
 
 
+def last_lines(text, n=12, limit=2000):
+    """The last n non-empty lines of a command's output (at most `limit` characters)."""
+    lines = [ln.rstrip() for ln in (text or "").splitlines() if ln.strip()]
+    return "\n".join(lines[-n:])[-limit:]
+
+
+def failure_text(r):
+    """Why a sandbox command failed, for error messages: the sandbox error or the exit status,
+    then the last lines of stderr and of stdout (each said to be empty when it is), and a
+    memory note when the kernel killed a process at the memory limit."""
+    parts = [f"sandbox error: {r.error}" if r.error else
+             ("timed out" if r.timed_out else f"exit status {r.returncode}")]
+    for name, text in (("stderr", r.stderr), ("stdout", r.stdout)):
+        tail = last_lines(text)
+        parts.append(f"{name} (last lines):\n    " + tail.replace("\n", "\n    ") if tail else f"{name}: empty")
+    if r.out_of_memory:
+        parts.append(memory_note(r))
+    return "; ".join(parts)
+
+
 def tool_version(image, argv):
-    """First output line of a version command run in the sandbox, or exit non-zero."""
+    """First output line of a version command run in the sandbox, or exit non-zero with
+    failure_text (exit status, last lines of stderr and stdout)."""
     r = run(image, argv, {".keep": ""}, timeout=60)
     text = (r.stdout or r.stderr).strip()
     if r.error or r.returncode != 0 or not text:
-        sys.exit(f"ERROR: '{' '.join(argv)}' failed in sandbox image {image}: "
-                 f"{r.error or (r.stderr or r.stdout).strip()[-500:] or 'no output'}")
+        sys.exit(f"ERROR: '{' '.join(argv)}' failed in sandbox image {image}: {failure_text(r)}")
     return text.splitlines()[0]

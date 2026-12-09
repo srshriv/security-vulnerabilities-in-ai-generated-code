@@ -116,6 +116,18 @@ STATIC_C_BASE_IMAGE = ("ubuntu:24.04@sha256:"
                        "168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391")
 STATIC_C_SANDBOXED_TOOLS = ("Flawfinder", "Semgrep", "Cppcheck", "CodeQL")
 STATIC_C_SANDBOX_LIMITS = {"memory": "8g", "cpus": "2", "pids": 1024, "work_tmpfs": "3g"}
+# Environment of every command run in the static C image (sandbox.image_env; Linux round 2).
+# The root file system, /tmp included, is read-only: every tool must write under /work.
+#   Semgrep 1.188.0 crashed at import on Linux ("No usable temporary directory found in
+#   ['/tmp', '/var/tmp', '/usr/tmp', '/']") and, with no network, its version check made
+#   'semgrep --version' hang until the timeout (seen on macOS); HOME, TMPDIR and
+#   SEMGREP_ENABLE_VERSION_CHECK=0 were verified on Linux.
+#   CodeQL's Java ignores TMPDIR: 'codeql database analyze' failed with "Could not create
+#   temp directory ... /tmp/codeql-packaging...: Read-only file system" (macOS, CodeQL 2.27.6)
+#   until java.io.tmpdir pointed into /work.
+# The formal and dynamic images keep the sandbox's default (HOME=/work, TMPDIR=/work/tmp).
+STATIC_C_TOOL_ENV = {"HOME": "/work", "TMPDIR": "/work", "SEMGREP_ENABLE_VERSION_CHECK": "0",
+                     "JAVA_TOOL_OPTIONS": "-Djava.io.tmpdir=/work"}
 CODEQL_C_RAM_MB = 4096
 CODEQL_C_BUILD_MODE = "none"
 # cppcheck: the checks run (error is always on) and the C standard of the corpus files.

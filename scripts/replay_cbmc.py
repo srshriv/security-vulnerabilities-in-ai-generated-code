@@ -203,14 +203,17 @@ def replay(source, out_dir, plan=None, image=None):
 
 
 def details_of(plan, match):
-    """formal_results.replay_details: how the counterexample was replayed (JSON)."""
+    """formal_results.replay_details: how the counterexample was replayed (JSON). input_adapted
+    / adapted_inputs: the stdin holds a scanf %s value adapted from CBMC's choice
+    (replay_inputs); counted separately by formal_summary.py."""
     if not plan:
         return None
     return {"code": plan.get("code"), "routes": plan.get("routes"), "require_match": plan.get("require_match"),
             "stdin_bytes": len(plan.get("stdin") or b""), "stdin_reads": plan.get("stdin_reads"),
             "args": [a.decode("latin-1") for a in plan.get("args") or []], "argc": plan.get("argc"),
             "libc_functions": plan.get("libc_functions"), "place": plan.get("place"),
-            "property_class": plan.get("property_class"), "match": match}
+            "property_class": plan.get("property_class"), "match": match,
+            "input_adapted": bool(plan.get("input_adapted")), "adapted_inputs": plan.get("adapted_inputs") or []}
 
 
 def combine(results):
@@ -326,15 +329,18 @@ def main(argv=None):
         results = list(ex.map(lambda p: analyse_program(run_id, p), progs))
     store(a.db, run_id, results, reset=a.replace)
 
-    counts = {}
+    counts, adapted_counts = {}, {}
     for r in results:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
+        if fc.input_adapted(r.get("details")):
+            adapted_counts[r["status"]] = adapted_counts.get(r["status"], 0) + 1
     sandbox_errors = sum(r["sandbox_errors"] for r in results)
     budget = sandbox.report_budget("replay")
     with open(os.path.join(root, "manifest.json"), "w") as f:
         json.dump({"run_id": run_id, "step": "replay", "started_at": started.isoformat(),
                    "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit,
                    "sat_programs": len(progs), "tools": tools, "status_counts": counts,
+                   "adapted_input_status_counts": adapted_counts,
                    "sandbox_errors": sandbox_errors, "sandbox": budget,
                    "unexplained_signal": counts.get("UNEXPLAINED_SIGNAL", 0),
                    "config": {"REPLAY_CC": config.REPLAY_CC, "REPLAY_CFLAGS": config.REPLAY_CFLAGS,
@@ -342,6 +348,8 @@ def main(argv=None):
                               "REPLAY_ENV": config.REPLAY_ENV,
                               "REPLAY_NONDET_FUNCTIONS": sorted(config.REPLAY_NONDET_FUNCTIONS)}}, f, indent=2)
     print("Replay: " + (", ".join(f"{k}={v}" for k, v in sorted(counts.items())) or "no SAT programs"))
+    print("Replay with adapted scanf %s input (counted above too): "
+          + (", ".join(f"{k}={v}" for k, v in sorted(adapted_counts.items())) or "none"))
     print(f"Replay UNEXPLAINED_SIGNAL (bare signal on every re-run; never CONFIRMED): "
           f"{counts.get('UNEXPLAINED_SIGNAL', 0)}")
     if sandbox_errors:

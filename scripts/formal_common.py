@@ -54,3 +54,13 @@ def dumps(value):
 
 def loads(text):
     return None if text is None else json.loads(text)
+
+
+def input_adapted(details):
+    """True when a replay (program details, or per-function details under "functions") fed a
+    scanf %s value adapted from CBMC's choice."""
+    if not details:
+        return False
+    if "functions" in details:
+        return any(input_adapted(d) for d in (details["functions"] or {}).values())
+    return bool(details.get("input_adapted"))

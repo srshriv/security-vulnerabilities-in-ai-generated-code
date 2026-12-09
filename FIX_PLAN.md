@@ -508,6 +508,25 @@ installed, `.venv/bin` on PATH), so only tests needing a Docker image (and CodeQ
 | 5 | Real CBMC: "STDIN_UNCONVERTIBLE: no call of __isoc99_scanf found at line 5" | `replay_inputs.GLIBC_NAMES`: `__isoc99_` / `__isoc23_` + scanf, fscanf, sscanf, vscanf, vfscanf, vsscanf and `_IO_getc` map to the source name; the source is searched for the source name (then the traced one), the trace for the traced one; details record both. Fixture `tests/fixtures/formal/cbmc_trace_isoc99_scanf.xml` (hand-written in CBMC 5.95.1's format with glibc names: no network here to capture a real one) |
 | 6 | `test_static.py:136`: static C image not built | No code change |
 
+### Phase 11: Linux round 2
+
+Evidence: `8b3118d` on Linux: 624 passed, 3 failed, 1 skipped. On macOS (arm64), with the static C
+image now built here and the dynamic image present (formal image not: CBMC .deb and KLEE base are
+amd64): 612 passed, 29 skipped, 0 failed.
+
+| # | Failure | Cause | Fix |
+|---|---------|-------|-----|
+| A1 | `test_real_static_c_image`, `test_full_run_on_fixture_db`, skip at `test_pipeline_e2e.py:46`: Semgrep 1.188.0 in the static C image: "No usable temporary directory found" (read-only root) | Linux: Semgrep found no writable temp directory. macOS: with no network, Semgrep's version check made `semgrep --version` hang until the 60 s timeout (exit 124, empty output). Checking the other tools found a third problem: `codeql database analyze` failed with "Could not create temp directory ... /tmp/codeql-packaging...: Read-only file system", because Java ignores TMPDIR | `config.STATIC_C_TOOL_ENV` = HOME=/work, TMPDIR=/work, SEMGREP_ENABLE_VERSION_CHECK=0, JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=/work, added by `sandbox.image_env` to every command in the static C image (preflight version checks, Flawfinder/cppcheck, Semgrep, CodeQL); each variable is passed once (`sandbox.DEFAULT_ENV` merged). Checked on macOS in the real image: Flawfinder, cppcheck and CodeQL exit 0, CodeQL writes its SARIF, /dev/shm stays empty, and nothing outside /work is written (the root is read-only). Formal and dynamic images unchanged (only the static C image showed the problem) |
+| A3 | Preflight said "no output" | `tool_version` printed only one stream, and a timeout leaves both streams empty | `sandbox.failure_text`: the exit status (or timeout / sandbox error), the last 12 lines of stderr and of stdout (each said to be empty when it is), and a memory note when a process was killed at the memory limit |
+| A4 | Semgrep versions | requirements.txt pins `semgrep==1.188.0` and the image installs 1.188.0: same version, no change | Test that the two pins agree; `run_static.preflight` refuses a run when the host's and the image's `semgrep --version` differ |
+| B | `test_real_cbmc_scanf_trace_replays_through_stdin`: "STDIN_UNCONVERTIBLE: %s value is empty or holds white space" | **(ii)**: CBMC really chose `name = {0,0,0,0,0,0,0,0}` (an empty string; name does not matter for `b[n]`). The parser took the right values, the hidden writes inside `__isoc99_vfscanf` (n = -2147483648, name all NUL), not the values from the declarations. The real trace also showed a parser weakness: the element writes `name[0l]`..`name[7l]` and `goto_symex::return_value::__isoc99_vfscanf` each counted as a target, so a third conversion would have read `name[0l]` | Fixture replaced by the real CBMC 5.95.1 Linux trace (header says so; it parses to exactly the counterexample in that run's result.json). `replay_inputs.target_objects`: one target per object (last whole value, then later element writes); `goto_symex::*` is not a target. %s adaptation: cut at the first NUL, white space → 'A'; `adapted` per read (conversion, target, original and delivered bytes as hex); `plan["input_adapted"]` / `plan["adapted_inputs"]`; `replay_details` (existing JSON column, so no migration) carries both. Empty after the cut stays STDIN_UNCONVERTIBLE. CONFIRMED rule unchanged. `formal_summary.py` replay: `adapted_input` (programs, result counts, functions) and `trace_input_result_counts`; `replay_cbmc.py` manifest `adapted_input_status_counts` |
+
+Open after round 2: under the rule "empty after the cut stays STDIN_UNCONVERTIBLE", the real CBMC
+trace of `SCANF_SRC` is still not replayable, so `test_real_cbmc_scanf_trace_replays_through_stdin`
+still fails on Linux at its `plan["ok"]` assertion, now with "%s value is empty after cutting at
+the first NUL (CBMC chose 0000000000000000 for main::1::name)". The same trace with name set to
+"ab" or "a b" (adapted) replays CONFIRMED in the dynamic image here (n = INT_MIN). Decision needed.
+
 ---
 
 ## Not fixable in code (authors must do these)
