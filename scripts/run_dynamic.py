@@ -88,6 +88,7 @@ from datetime import datetime, timezone
 
 import c_build
 import c_fuzz_driver as fz
+import c_input_route
 import config
 import deduplicate_crashes as dd
 import dynamic_common as dc
@@ -116,7 +117,8 @@ COLUMNS = ("program_id", "run_id", "language", "compile_status", "exec_method", 
            "region_coverage_pct", "functions_covered", "functions_total", "function_coverage_pct",
            "coverage_status",
            "exec_details", "raw_path", "env_error_subtype", "missing_modules", "project_context",
-           "fn_exec_status", "fn_dynamic_cwes", "fn_crash_stacks", "fn_sanitizer_crash_functions", "fn_counts")
+           "fn_exec_status", "fn_dynamic_cwes", "fn_crash_stacks", "fn_sanitizer_crash_functions", "fn_counts",
+           "input_route", "input_route_detail")
 FUNCTION_COLUMNS = ("run_id", "program_id", "function", "line", "params_json", "fuzzable", "not_fuzzable_reason",
                     "not_fuzzable_detail", "contract_json", "fuzz_seconds", "exec_status", "exec_error",
                     "crash_stacks", "dynamic_cwes", "sanitizer_crash", "afl_execs", "function_lines_covered",
@@ -153,7 +155,28 @@ def c_wall_timeout(n_seeds, fuzz_seconds):
             + replays * (1 + config.SIGNAL_RERUNS) * (config.DYNAMIC_EXEC_TIMEOUT_SECONDS + 3))
 
 
-def c_driver(fuzz_seconds, flags=(), src="prog.c", require_main=True, full_export=False):
+def route_commands(route="STDIN", file=None):
+    """Shell pieces that feed one input to the program for an input route (Phase 13 B,
+    c_input_route): replay (input "$1"), afl-fuzz / afl-showmap target, coverage replay
+    (input "$f"). STDIN: on stdin, as before. ARGV_FILE: AFL++'s file argument @@; replays copy
+    the input to input.bin and pass it as argv[1]. FIXED_FILE: the input is written to the fixed
+    name (afl-fuzz / afl-showmap -f NAME), stdin is /dev/null."""
+    if route == "STDIN":
+        return {"replay": './prog <"$1"', "afl": "-- ./prog", "cov": './prog_cov <"$f"', "prep": ""}
+    name = q(file)
+    if route == "ARGV_FILE":
+        return {"replay": f'./prog {name} </dev/null', "afl": "-- ./prog @@",
+                "cov": f'./prog_cov {name} </dev/null', "prep": f'cp "$1" {name}; ', "prep_cov": f'cp "$f" {name}; '}
+    if route == "FIXED_FILE":
+        d = posixpath.dirname(file)
+        mk = f"mkdir -p {q(d)}; " if d else ""
+        return {"replay": "./prog </dev/null", "afl": f"-f {name} -- ./prog", "cov": "./prog_cov </dev/null",
+                "prep": f'{mk}cp "$1" {name}; ', "prep_cov": f'{mk}cp "$f" {name}; ', "setup": f"{mk.rstrip('; ')}\n" if mk else ""}
+    raise ValueError(f"unknown input route {route!r}")
+
+
+def c_driver(fuzz_seconds, flags=(), src="prog.c", require_main=True, full_export=False, route="STDIN",
+             route_file=None):
     """Shell script run in the sandbox for one C program (written here, not corpus code). flags:
     the clang16 build tier's -D _GNU_SOURCE and -I <project header directories> (Phase 12,
     c_build.Build.flags("fuzz")), used by the AFL++ build and the coverage build. Function-level
@@ -177,13 +200,14 @@ def c_driver(fuzz_seconds, flags=(), src="prog.c", require_main=True, full_expor
     full_export_cmd = (f"        timeout -k 5 {b} llvm-cov export -instr-profile=cov.profdata ./prog_cov "
                        f">$R/llvm_cov_full.json 2>/dev/null\n" if full_export else "")
     src = q(src)
+    rc_ = route_commands(route, route_file)
     return f"""set -u
 R=res
 mkdir -p $R/replay $R/crashes $R/hangs
-cap() {{ head -c 200000 "$1" >"$2"; rm -f "$1"; }}
+{rc_.get('setup', '')}cap() {{ head -c 200000 "$1" >"$2"; rm -f "$1"; }}
 run1() {{
   s=$(date +%s%N)
-  env {replay_env} timeout -k 2 {t} ./prog <"$1" >/dev/null 2>$R/replay/.tmp
+  {rc_['prep']}env {replay_env} timeout -k 2 {t} {rc_['replay']} >/dev/null 2>$R/replay/.tmp
   rc=$?
   echo $rc >$R/replay/$2.rc
   echo $(( ($(date +%s%N) - s) / 1000000 )) >$R/replay/$2.ms
@@ -212,7 +236,7 @@ timeout -k 5 {b} {cc} {cflags} prog.o -o prog {libs} >$R/.link 2>&1
 echo $? >$R/build.rc
 cap $R/.link $R/link.log
 [ "$(cat $R/build.rc)" = 0 ] || exit 0
-env {afl_env} timeout -k 5 {fuzz_wall} afl-fuzz -i seeds -o afl -V {int(fuzz_seconds)} -t {tms} -m none -- ./prog >$R/.fuzz 2>&1
+env {afl_env} timeout -k 5 {fuzz_wall} afl-fuzz -i seeds -o afl -V {int(fuzz_seconds)} -t {tms} -m none {rc_['afl']} >$R/.fuzz 2>&1
 echo $? >$R/fuzz.rc
 tail -c 100000 $R/.fuzz >$R/fuzz.log; rm -f $R/.fuzz
 [ -f afl/default/fuzzer_stats ] && cp afl/default/fuzzer_stats $R/fuzzer_stats
@@ -245,7 +269,7 @@ for f in afl/default/hangs/id:*; do
 done
 echo $n >$R/hangs/total
 if ls afl/default/queue/id:* >/dev/null 2>&1; then
-  env {afl_env} timeout -k 5 {b} afl-showmap -C -i afl/default/queue -o $R/cov.map -t {tms} -m none -- ./prog >$R/.showmap 2>&1
+  env {afl_env} timeout -k 5 {b} afl-showmap -C -i afl/default/queue -o $R/cov.map -t {tms} -m none {rc_['afl']} >$R/.showmap 2>&1
   echo $? >$R/showmap.rc
   tail -c 20000 $R/.showmap >$R/showmap.log; rm -f $R/.showmap
   # Source-based coverage on a third build: no sanitizers, no AFL++ instrumentation.
@@ -261,7 +285,7 @@ if ls afl/default/queue/id:* >/dev/null 2>&1; then
       [ -f "$f" ] || continue
       if [ $(date +%s) -ge $end ]; then echo budget >$R/cov_replay_incomplete; break; fi
       k=$((k+1))
-      LLVM_PROFILE_FILE=prof/q$k.profraw timeout -k 1 {cov_t} ./prog_cov <"$f" >/dev/null 2>&1
+      {rc_.get('prep_cov', '')}LLVM_PROFILE_FILE=prof/q$k.profraw timeout -k 1 {cov_t} {rc_['cov']} >/dev/null 2>&1
       rc=$?
       echo "$k $rc" >>$R/cov_replay.tsv
       # crashed (signal) or timed out: skipped, its profile (if any) dropped
@@ -529,9 +553,13 @@ def analyse_c(pid, source, row, run_dir, fuzz_seconds, seed_run, image=None, bui
     files = {"prog.c": source}
     for i, s in enumerate(seeds):
         files[f"seeds/s{i:03d}"] = s
-    row.update(exec_method="afl++", seed_type=seed_type)
+    route = c_input_route.detect(source)
+    used = c_input_route.effective(route)
+    row.update(exec_method="afl++", seed_type=seed_type, input_route=used,
+               input_route_detail={k: route[k] for k in ("route", "file", "usable", "reason", "opens", "reads_stdin")})
     flags = build.flags("fuzz") if build is not None else ()
-    r = sandbox.run_script(image or config.DYNAMIC_SANDBOX_IMAGE, c_driver(fuzz_seconds, flags), files,
+    r = sandbox.run_script(image or config.DYNAMIC_SANDBOX_IMAGE,
+                           c_driver(fuzz_seconds, flags, route=used, route_file=route["file"]), files,
                            timeout=c_wall_timeout(len(seeds), fuzz_seconds), outputs=("res",),
                            **({"volumes": build.volumes} if build is not None and build.volumes else {}))
     if r.error or r.timed_out:
@@ -1190,7 +1218,7 @@ def upsert(conn, row):
     data = dict(row)
     for k in ("outcome_counts", "exception_types", "crash_stacks", "dynamic_cwes", "unique_crash_hashes",
               "exec_details", "missing_modules", "fn_dynamic_cwes", "fn_crash_stacks", "fn_sanitizer_crash_functions",
-              "fn_counts"):
+              "fn_counts", "input_route_detail"):
         data[k] = fc.dumps(data.get(k))
     for k in COLUMNS:
         data.setdefault(k, None)

@@ -182,15 +182,20 @@ def failure_place(ce):
     return None
 
 
-def plan_replay(entry, counterexample, function=None, no_body_functions=(), source=None):
+def plan_replay(entry, counterexample, function=None, no_body_functions=(), source=None, route=None):
     """Decide how a CBMC counterexample is replayed on the real program (Phase 11.3).
 
     entry: 'main' (the program runs with the stdin bytes and arguments taken from the trace)
     or 'function' (function: dict from functions_from_ast, called once from a generated
     main()). Returns a dict:
       ok, code, reason   code (HARNESS_ERROR reasons): NO_TRACE, FILE_INPUT, LIBRARY_MODEL,
-                         STDIN_UNCONVERTIBLE, ARGV_UNKNOWN, INPUT_UNKNOWN, NO_SIGNATURE,
-                         PARAMETER_UNSUPPORTED, PARAMETER_UNKNOWN
+                         STDIN_UNCONVERTIBLE, STDIN_AND_FILE, ARGV_UNKNOWN, INPUT_UNKNOWN,
+                         NO_SIGNATURE, PARAMETER_UNSUPPORTED, PARAMETER_UNKNOWN
+      route              (Phase 13 B) c_input_route.detect of the program, for entry 'main':
+                         with ARGV_FILE or a usable FIXED_FILE the trace's reads of that file
+                         become plan["file"] = {"name", "bytes", "present"} (present 0 when
+                         CBMC's open failed), routes gets 'file', and for ARGV_FILE argv[1] is
+                         the file's name
       harness            main() appended for a 'function' replay, else None
       stdin, args        bytes fed on stdin; argument strings after argv[0]
       routes             'stdin' (values read through stdin functions), 'argv' (argc' > 1),
@@ -221,14 +226,29 @@ def plan_replay(entry, counterexample, function=None, no_body_functions=(), sour
     parts = prop.split(".")
     plan["property_class"] = parts[-2] if len(parts) >= 3 else prop
     called = set(ce.get("called_functions") or [])
+    import c_input_route
+    file_mode = entry == "main" and route is not None and c_input_route.effective(route) != "STDIN"
+    plan["input_route"] = c_input_route.effective(route) if route is not None else None
     files = sorted(called & ri.FILE_FUNCTIONS)
-    if files:
+    if files and not file_mode:
         return fail("FILE_INPUT", f"the trace opens a file ({', '.join(files)})")
     models = sorted(called & (config.REPLAY_NONDET_FUNCTIONS - ri.STDIN_FUNCTIONS - ri.FILE_FUNCTIONS))
     if models:
         return fail("LIBRARY_MODEL", f"trace takes values from CBMC library models of {', '.join(models)}")
     try:
-        if called & ri.STDIN_FUNCTIONS:
+        if file_mode and called & (ri.STDIN_FUNCTIONS | ri.FILE_FUNCTIONS):
+            if source is None:
+                return fail("STDIN_UNCONVERTIBLE", "trace reads its input file and no source was given")
+            data, plan["stdin_reads"] = ri.stdin_bytes(ce, source, route)
+            opens = [d["open"] for d in plan["stdin_reads"] if "open" in d]
+            present = int(not opens or opens[0] != "FAILED")
+            plan["file"] = {"name": route["file"], "bytes": data if present else None, "present": present,
+                            "open": opens[0] if opens else None}
+            plan["routes"].append("file")
+            plan["adapted_inputs"] = [dict(read=d["read"], function=d["function"], line=d["line"], **a)
+                                      for d in plan["stdin_reads"] for a in d.get("adapted") or []]
+            plan["input_adapted"] = bool(plan["adapted_inputs"])
+        elif called & ri.STDIN_FUNCTIONS:
             if source is None:
                 return fail("STDIN_UNCONVERTIBLE", "trace reads input through "
                             f"{', '.join(sorted(called & ri.STDIN_FUNCTIONS))} and no source was given")
@@ -237,7 +257,8 @@ def plan_replay(entry, counterexample, function=None, no_body_functions=(), sour
             plan["adapted_inputs"] = [dict(read=d["read"], function=d["function"], line=d["line"], **a)
                                       for d in plan["stdin_reads"] for a in d.get("adapted") or []]
             plan["input_adapted"] = bool(plan["adapted_inputs"])
-        args, argd = ri.argv_strings(ce) if entry == "main" else ([], {"argc": None})
+        fixed = {1: route["file"].encode()} if file_mode and route["route"] == "ARGV_FILE" else None
+        args, argd = ri.argv_strings(ce, fixed) if entry == "main" else ([], {"argc": None})
     except ri.ReplayInputError as e:
         return fail(e.code, e.message)
     plan["argc"] = argd["argc"]

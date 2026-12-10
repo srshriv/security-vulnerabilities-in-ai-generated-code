@@ -14,6 +14,10 @@ counted. Each .ktest is decoded (klee_seed_prep.read_ktest): the POSIX runtime's
 "n_args" (little-endian int) and "arg00".."argNN" (strings up to their NUL) give the
 command-line arguments, "stdin" gives the stdin bytes (all of them: KLEE's symbolic stdin
 file has exactly that size). A .ktest without an "n_args" object gives no arguments.
+Input route (Phase 13 B, c_input_route): an ARGV_FILE program ran under KLEE with argv[1] = "A"
+and a symbolic file A; its replay passes "A" first and writes the "A-data" object to the file
+A. A FIXED_FILE program (usable name) is NOT_REPLAYED with reason FIXED_FILE: KLEE cannot give
+a symbolic file a fixed name, so its test cases do not hold the file's content.
 
 In the formal sandbox the program is built once with config.REPLAY_CC config.REPLAY_CFLAGS
 (the CBMC replay build) and run on every test case with config.REPLAY_ENV and a limit of
@@ -51,6 +55,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import c_build
+import c_input_route
 import config
 import formal_common as fc
 import run_scope
@@ -70,6 +75,11 @@ def error_tests(run_id, pid):
         if m and os.path.isfile(os.path.join(d, m.group(1) + ".ktest")):
             out.append((m.group(1), m.group(2)))
     return out
+
+
+def ktest_file(data):
+    """Content of KLEE's symbolic file A in a .ktest (route ARGV_FILE), or None."""
+    return dict(klee_seed_prep.read_ktest(data)["objects"]).get(klee_seed_prep.FILE_OBJECT)
 
 
 def ktest_input(data):
@@ -95,7 +105,10 @@ def run_script(tests, flags=()):
     cc = " ".join([config.REPLAY_CC, *config.REPLAY_CFLAGS] + ([c_build.quote_flags(flags)] if flags else []))
     t = config.REPLAY_TIMEOUT_SECONDS
     body = [f"{cc} prog.c -o prog {c_build.quote_flags(config.C_LINK_LIBS)} >build.log 2>&1", "echo $? >build.rc", "[ \"$(cat build.rc)\" = 0 ] || exit 0"]
-    for k, (_, n_args) in enumerate(tests):
+    for k, test in enumerate(tests):
+        n_args = test[1]
+        if len(test) > 2 and test[2]:                    # route ARGV_FILE: the symbolic file A
+            body.append(f"cp t{k}.file A")
         load = " ".join(f'a{i}=$(cat t{k}_arg{i}.txt; echo x); a{i}=${{a{i}%x}};' for i in range(n_args))
         argv = " ".join(f'"$a{i}"' for i in range(n_args))
         body += [load,
@@ -139,30 +152,41 @@ def analyse_program(run_id, pid, source, entry, image=None, build=None):
     if entry == "functions":
         return dict(base, status="NOT_REPLAYED", reason="KLEE ran per function harness; harness test cases "
                                                         "are not replayed")
+    route = c_input_route.effective(c_input_route.detect(source))
+    if route == "FIXED_FILE":
+        return dict(base, status="NOT_REPLAYED", details={"input_route": route},
+                    reason="FIXED_FILE: the program reads a file with a fixed name; KLEE's symbolic files are "
+                           "named A, B, ... so its test cases do not hold that file's content")
     tests = error_tests(run_id, pid)
     if not tests:
-        return dict(base, status="NO_ERROR_TESTS", details={"error_tests": 0})
+        return dict(base, status="NO_ERROR_TESTS", details={"error_tests": 0, "input_route": route})
     chosen, skipped = tests[:config.KLEE_REPLAY_MAX_TESTS], len(tests) - config.KLEE_REPLAY_MAX_TESTS
     files, plan, problems = {"prog.c": source}, [], []
     for name, kind in chosen:
         with open(os.path.join(config.klee_tests_dir(run_id, pid), name + ".ktest"), "rb") as f:
             try:
-                args, stdin = ktest_input(f.read())
+                raw = f.read()
+                args, stdin = ktest_input(raw)
+                infile = ktest_file(raw) if route == "ARGV_FILE" else None
             except klee_seed_prep.KTestError as e:
                 problems.append(f"{name}: {e}")
                 continue
+        if route == "ARGV_FILE":
+            args = [b"A"] + args
         k = len(plan)
         files[f"t{k}.stdin"] = stdin
+        if infile is not None:
+            files[f"t{k}.file"] = infile
         for i, a in enumerate(args):
             files[f"t{k}_arg{i}.txt"] = a
         plan.append({"test": name, "kind": kind, "args": [a.decode("latin-1") for a in args],
-                     "stdin_bytes": len(stdin)})
+                     "stdin_bytes": len(stdin), "file_bytes": None if infile is None else len(infile)})
     details = {"error_tests": len(tests), "replayed": len(plan), "not_replayed": max(0, skipped),
-               "undecodable": problems, "tests": plan}
+               "undecodable": problems, "tests": plan, "input_route": route}
     if not plan:
         return dict(base, status="HARNESS_ERROR", reason=f"UNDECODABLE: no test case could be decoded: "
                                                           f"{'; '.join(problems)[:1500]}", details=details)
-    files["run.sh"] = run_script([(p["test"], len(p["args"])) for p in plan],
+    files["run.sh"] = run_script([(p["test"], len(p["args"]), p["file_bytes"] is not None) for p in plan],
                                  build.flags("replay") if build is not None else ())
     outputs = ("build.rc", "build.log") + tuple(
         f"t{k}{ext}" for k in range(len(plan)) for ext in

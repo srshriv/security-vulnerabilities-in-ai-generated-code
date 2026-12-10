@@ -47,6 +47,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import c_build
+import c_input_route
 import config
 import formal_common as fc
 import run_scope
@@ -188,6 +189,9 @@ def replay(source, out_dir, plan=None, image=None, build=None):
     flags = build.flags("replay") if build is not None else []
     files = {"prog.c": source + ("\n" + harness if harness else ""), "run.sh": run_script(len(args), flags),
              "stdin.bin": plan.get("stdin") or b""}
+    infile = plan.get("file")
+    if infile and infile["present"]:
+        files[infile["name"]] = infile["bytes"] or b""          # Phase 13 B: the input file, at its name
     for i, a in enumerate(args):
         files[f"arg{i}.txt"] = a
     r = sandbox.run(image or config.FORMAL_SANDBOX_IMAGE, ["sh", "run.sh"], files,
@@ -203,6 +207,9 @@ def replay(source, out_dir, plan=None, image=None, build=None):
     if plan.get("stdin"):
         with open(os.path.join(out_dir, "stdin.bin"), "wb") as fh:
             fh.write(plan["stdin"])
+    if infile and infile["present"]:
+        with open(os.path.join(out_dir, "input_file.bin"), "wb") as fh:
+            fh.write(infile["bytes"] or b"")
     return interpret(r, plan)
 
 
@@ -217,7 +224,11 @@ def details_of(plan, match):
             "args": [a.decode("latin-1") for a in plan.get("args") or []], "argc": plan.get("argc"),
             "libc_functions": plan.get("libc_functions"), "place": plan.get("place"),
             "property_class": plan.get("property_class"), "match": match,
-            "input_adapted": bool(plan.get("input_adapted")), "adapted_inputs": plan.get("adapted_inputs") or []}
+            "input_adapted": bool(plan.get("input_adapted")), "adapted_inputs": plan.get("adapted_inputs") or [],
+            "input_route": plan.get("input_route"),
+            "input_file": ({"name": plan["file"]["name"], "present": plan["file"]["present"],
+                            "bytes": len(plan["file"]["bytes"] or b""), "open": plan["file"]["open"]}
+                           if plan.get("file") else None)}
 
 
 def combine(results):
@@ -239,7 +250,7 @@ def analyse_program(run_id, prog, image=None, build=None):
                 "details": None, "functions": [(f[0], "HARNESS_ERROR", f"{f[0]}: {reason}", None, None)
                                                for f in functions], "sandbox_errors": 0}
     if entry != "functions":
-        plan = plan_replay("main", ce, no_body_functions=nobody, source=source)
+        plan = plan_replay("main", ce, no_body_functions=nobody, source=source, route=c_input_route.detect(source))
         if not plan["ok"]:
             return {"program_id": pid, "status": "HARNESS_ERROR", "reason": plan["reason"], "summary": None,
                     "details": details_of(plan, None), "functions": [], "sandbox_errors": 0}

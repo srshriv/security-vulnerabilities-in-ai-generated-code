@@ -382,7 +382,12 @@ CREATE TABLE IF NOT EXISTS dynamic_results (
     fn_dynamic_cwes TEXT,
     fn_crash_stacks TEXT,
     fn_sanitizer_crash_functions TEXT,
-    fn_counts TEXT
+    fn_counts TEXT,
+    -- Phase 13 B: input route of a C program with main (c_input_route): STDIN or ARGV_FILE or
+    -- FIXED_FILE as used for fuzzing; the detail (JSON) keeps the detected route and file and
+    -- the open calls seen and why a fixed name was not usable
+    input_route TEXT,
+    input_route_detail TEXT
 );
 
 -- One row per run of run_dynamic.py. complete = 1 when the run covered every language

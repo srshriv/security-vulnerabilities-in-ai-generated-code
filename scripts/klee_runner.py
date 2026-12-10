@@ -11,6 +11,9 @@ Needs a formal run in formal_results (run_cbmc_batch.py). In the sandbox
     LLVM bitcode with clang and run by KLEE with the POSIX runtime and symbolic input:
         klee --posix-runtime --libc=uclibc --max-time=Ts <config.KLEE_BOUND_OPTIONS> \
              prog.bc --sym-args MIN MAX N --sym-stdin N       (config.KLEE_*)
+    A program whose input route is ARGV_FILE (Phase 13 B, c_input_route) runs with
+             prog.bc A --sym-files 1 config.KLEE_SYM_FILE_BYTES --sym-stdin N
+    (argv[1] = "A", the symbolic file); a FIXED_FILE program runs as above.
   * cbmc_entry 'functions' (no main): one harness per function defined in the file
     (c_functions.klee_function_harness) makes every parameter symbolic and calls the
     function; KLEE runs on each harness. Unsupported parameter types give
@@ -46,6 +49,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import c_build
+import c_input_route
 import config
 import formal_common as fc
 import run_scope
@@ -67,24 +71,27 @@ fi
 """
 
 
-def posix_args():
+def posix_args(route="STDIN"):
+    if route == "ARGV_FILE":
+        return f"A --sym-files 1 {config.KLEE_SYM_FILE_BYTES} --sym-stdin {config.KLEE_SYM_STDIN_BYTES}"
     lo, hi, n = config.KLEE_SYM_ARGS
     return f"--sym-args {lo} {hi} {n} --sym-stdin {config.KLEE_SYM_STDIN_BYTES}"
 
 
-def klee_command(posix):
+def klee_command(posix, route="STDIN"):
     """The exact KLEE command line run in the sandbox (recorded in the formal manifest).
-    posix: whole program with symbolic arguments and stdin; else a function harness."""
+    posix: whole program with symbolic arguments and stdin (route ARGV_FILE: argv[1] = "A" and a
+    symbolic file A); else a function harness."""
     parts = ["klee", f"--output-dir={config.KLEE_OUT_DIR_NAME}", f"--max-time={config.KLEE_MAX_TIME_SECONDS}s",
              *config.KLEE_BOUND_OPTIONS, "--libc=uclibc", "--posix-runtime", "prog.bc"]
     if posix:
-        parts.append(posix_args())
+        parts.append(posix_args(route))
     return " ".join(parts)
 
 
-def run_script(posix, flags=()):
+def run_script(posix, flags=(), route="STDIN"):
     """flags: the build tier's macros and include directories (c_build.Build.flags("klee"))."""
-    return RUN_SCRIPT.format(klee_command=klee_command(posix),
+    return RUN_SCRIPT.format(klee_command=klee_command(posix, route),
                              flags=(c_build.quote_flags(flags) + " ") if flags else "")
 
 
@@ -145,14 +152,22 @@ def _interpret(result, out_dir):
     return res, False
 
 
-def run_klee(source, out_dir, posix, image=None, build=None):
+def run_klee(source, out_dir, posix, image=None, build=None, route="STDIN"):
     flags = build.flags("klee") if build is not None else []
     extra = {"volumes": build.volumes} if build is not None and build.volumes else {}
     r = sandbox.run(image or config.FORMAL_SANDBOX_IMAGE, ["sh", "run.sh"],
-                    {"prog.c": source, "run.sh": run_script(posix, flags)}, **extra,
+                    {"prog.c": source, "run.sh": run_script(posix, flags, route)}, **extra,
                     timeout=BUILD_TIMEOUT_SECONDS + config.KLEE_MAX_TIME_SECONDS + config.KLEE_TIMEOUT_GRACE_SECONDS,
                     outputs=("build.rc", "build.log", "klee.rc", "klee.log", config.KLEE_OUT_DIR_NAME))
     return interpret(r, out_dir)
+
+
+def _route_counts(results):
+    out = {}
+    for r in results:
+        if r.get("input_route"):
+            out[r["input_route"]] = out.get(r["input_route"], 0) + 1
+    return out
 
 
 def aggregate(statuses):
@@ -170,10 +185,12 @@ def analyse_program(run_id, pid, source, entry, functions, image=None, build=Non
                               f"({' / '.join(config.C_TIER_USES['klee'][1])})",
                 "tests": None, "paths": None, "functions": [], "sandbox_errors": 0}
     if entry != "functions":
-        res, sb = run_klee(source, config.klee_output_dir(run_id, pid), posix=True, image=image, build=build)
+        route = "ARGV_FILE" if c_input_route.effective(c_input_route.detect(source)) == "ARGV_FILE" else "STDIN"
+        res, sb = run_klee(source, config.klee_output_dir(run_id, pid), posix=True, image=image, build=build,
+                           route=route)
         return {"program_id": pid, "entry": "posix", "status": res["status"], "errors": res["errors"],
                 "error_text": res["error_text"], "tests": res["tests"], "paths": res["paths"],
-                "functions": [], "sandbox_errors": int(sb)}
+                "functions": [], "sandbox_errors": int(sb), "input_route": route}
     per_fn, sb_errors = [], 0
     for fname, params in functions:
         harness, reason = klee_function_harness({"name": fname, "params": params})
@@ -310,6 +327,8 @@ def main(argv=None):
                 "build_tiers_clang13": c_build.tier_counts(builds.values(), "clang13"),
                 "sandbox_errors": sandbox_errors, "sandbox": budget,
                 "klee_command": {"main": klee_command(True), "function": klee_command(False)},
+                "klee_command_argv_file": klee_command(True, "ARGV_FILE"),
+                "input_routes": _route_counts(results),
                 "config": {"KLEE_MAX_TIME_SECONDS": config.KLEE_MAX_TIME_SECONDS,
                            "KLEE_SYM_ARGS": config.KLEE_SYM_ARGS,
                            "KLEE_SYM_STDIN_BYTES": config.KLEE_SYM_STDIN_BYTES,

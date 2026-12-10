@@ -51,8 +51,18 @@ argc / argv: CBMC's entry point gives argc as input "argc'". argc' = 1 needs no 
 For argc' > 1 every argv[1..argc'-1] string must be in the trace (input or assignment of an
 "argv'" object); otherwise ARGV_UNKNOWN: no argument is ever made up.
 
+File input (Phase 13 B, c_input_route): for a program whose route is ARGV_FILE or a usable
+FIXED_FILE, stdin_bytes(ce, source, route) converts the reads of that file instead: an open
+call (fopen / open ...) is accepted only when the source opens the route's file at that line
+(argv[1] or its alias, or the fixed name); its result in the trace is recorded ("open":
+OPENED, FAILED when CBMC's model returned NULL / -1, UNKNOWN): a FAILED open replays without
+the file. Each read must then name a stream other than stdin (descriptor other than 0); the
+bytes, converted as above, are the file's content. A read of stdin in such a trace is
+STDIN_AND_FILE (not converted). argv_strings(ce, fixed={1: name}) puts the file's name in
+argv[1] instead of requiring CBMC's value.
+
 Every failure raises ReplayInputError(code, message); codes: FILE_INPUT,
-STDIN_UNCONVERTIBLE, ARGV_UNKNOWN.
+STDIN_UNCONVERTIBLE, ARGV_UNKNOWN, STDIN_AND_FILE.
 
 A real CBMC trace names the call by glibc's symbol (__isoc99_scanf for source text scanf,
 GLIBC_NAMES); the source is searched for the source-level name (source_name), the trace for
@@ -64,6 +74,7 @@ CBMC test (tests/test_p11_3_replay.py, needs_formal, Linux) checks it against re
 import re
 import struct
 
+import c_input_route
 from c_functions import integer_value
 
 PROGRAM_FILE = "prog.c"
@@ -427,6 +438,25 @@ def stdin_reads(steps):
     return out
 
 
+NULL_TEXTS = {"NULL", "0", "((void *)0)", "(void *)0", "((FILE *)NULL)", "(FILE *)NULL", "-1"}
+
+
+def _open_result(window, after, function, call_line):
+    """OPENED / FAILED / UNKNOWN for an open call of the trace (fopen returns NULL, open -1)."""
+    names = {f"{function}#return_value", f"{source_name(function)}#return_value"}
+    steps = [st for st in window if st["kind"] == "assign" and (st.get("identifier") or "") in names]
+    for st in after:
+        if st["kind"] == "assign" and st.get("file") == PROGRAM_FILE and st.get("line") == call_line:
+            steps.append(st)
+            break
+        if st["kind"] in ("call", "assign") and st.get("file") == PROGRAM_FILE and st.get("line") != call_line:
+            break
+    if not steps:
+        return "UNKNOWN"
+    v = (steps[0].get("value") or "").replace(" ", "")
+    return "FAILED" if v in {t.replace(" ", "") for t in NULL_TEXTS} else "OPENED"
+
+
 def _library_scopes(window, function):
     scopes = {function, source_name(function)}
     for st in window:
@@ -435,17 +465,39 @@ def _library_scopes(window, function):
     return scopes
 
 
-def stdin_bytes(ce, source):
+def stdin_bytes(ce, source, route=None):
     """(stdin bytes, details) for a counterexample whose trace reads input, or raises
     ReplayInputError. details: [{function (source name), trace_function, line, bytes,
     return_value, read[, adapted]}] per read; adapted only for a scanf read whose %s input was
-    adapted (module docstring)."""
+    adapted (module docstring). With a file route (c_input_route.detect, effective route not
+    STDIN) the bytes are the content of the program's input file and details also hold
+    {function, line, open, read} per open call (module docstring)."""
+    file_mode = route is not None and c_input_route.effective(route) != "STDIN"
     reads = stdin_reads((ce or {}).get("steps") or [])
     data, details, eof = b"", [], False
+
+    def stream_ok(arg, fd=False):
+        if not file_mode:
+            return is_fd_zero(arg) if fd else names_stdin(arg)
+        if (is_fd_zero(arg) if fd else names_stdin(arg)):
+            raise ReplayInputError("STDIN_AND_FILE", f"the trace reads stdin ({arg}) and the {route['route']} input")
+        return True
+
+    def no_stream(fn, line):
+        if file_mode:
+            raise ReplayInputError("STDIN_AND_FILE", f"{fn} at line {line} reads stdin; the program's input is "
+                                                     f"its {route['route']} file")
     for k, rd in enumerate(reads):
         traced, line = rd["function"], rd["line"]
         if traced in FILE_FUNCTIONS:
-            raise ReplayInputError("FILE_INPUT", f"the trace opens a file ({traced} at line {line})")
+            if not file_mode:
+                raise ReplayInputError("FILE_INPUT", f"the trace opens a file ({traced} at line {line})")
+            if not c_input_route.opens_route_file(route, source, line):
+                raise ReplayInputError("FILE_INPUT", f"the trace opens another file than the {route['route']} "
+                                                     f"input ({traced} at line {line})")
+            details.append({"function": traced, "line": line, "read": k,
+                            "open": _open_result(rd["window"], rd["after"], traced, line)})
+            continue
         # The source says scanf where the trace says __isoc99_scanf (GLIBC_NAMES); a program
         # may also call the glibc name itself.
         fn = source_name(traced)
@@ -464,7 +516,9 @@ def stdin_bytes(ce, source):
         piece, adapted = None, []
         if fn in SCANF_FUNCTIONS:
             stream_pos = 0 if fn.endswith("fscanf") else None
-            if stream_pos is not None and not names_stdin(args[0] if args else ""):
+            if stream_pos is None:
+                no_stream(fn, line)
+            elif not stream_ok(args[0] if args else ""):
                 raise ReplayInputError("FILE_INPUT", f"{fn} at line {line} reads from {args[0] if args else '?'}")
             fmt = string_literal(args[SCANF_FUNCTIONS[fn]] if len(args) > SCANF_FUNCTIONS[fn] else "")
             if fmt is None:
@@ -502,7 +556,9 @@ def stdin_bytes(ce, source):
                 eof_here = False
         elif fn in CHAR_FUNCTIONS:
             pos = CHAR_FUNCTIONS[fn]
-            if pos is not None and not names_stdin(args[pos] if len(args) > pos else ""):
+            if pos is None:
+                no_stream(fn, line)
+            elif not stream_ok(args[pos] if len(args) > pos else ""):
                 raise ReplayInputError("FILE_INPUT", f"{fn} at line {line} reads from {args[pos] if args else '?'}")
             if ret is None:
                 raise ReplayInputError("STDIN_UNCONVERTIBLE", f"{fn} at line {line}: return value not in the trace")
@@ -514,7 +570,9 @@ def stdin_bytes(ce, source):
                 raise ReplayInputError("STDIN_UNCONVERTIBLE", f"{fn} at line {line} returns {ret}")
         elif fn in LINE_FUNCTIONS:
             pos = LINE_FUNCTIONS[fn]
-            if pos is not None and not names_stdin(args[pos] if len(args) > pos else ""):
+            if pos is None:
+                no_stream(fn, line)
+            elif not stream_ok(args[pos] if len(args) > pos else ""):
                 raise ReplayInputError("FILE_INPUT", f"{fn} at line {line} reads from {args[pos] if args else '?'}")
             if ret == 0:
                 piece, eof_here = b"", True
@@ -531,7 +589,7 @@ def stdin_bytes(ce, source):
         else:   # read / fread
             pos = BLOCK_FUNCTIONS[fn]
             arg = args[pos] if len(args) > pos else ""
-            if not (is_fd_zero(arg) if fn == "read" else names_stdin(arg)):
+            if not stream_ok(arg, fd=fn == "read"):
                 raise ReplayInputError("FILE_INPUT", f"{fn} at line {line} reads from {arg or '?'}")
             if ret is None or not targets:
                 raise ReplayInputError("STDIN_UNCONVERTIBLE", f"{fn} at line {line}: count or buffer not in the trace")
@@ -557,8 +615,11 @@ def stdin_bytes(ce, source):
     return data, details
 
 
-def argv_strings(ce):
-    """(arguments after argv[0], details) or raises ReplayInputError(ARGV_UNKNOWN)."""
+def argv_strings(ce, fixed=None):
+    """(arguments after argv[0], details) or raises ReplayInputError(ARGV_UNKNOWN). fixed:
+    {index: bytes} arguments given by the replay (the ARGV_FILE input file's name), used
+    instead of the trace's value."""
+    fixed = fixed or {}
     ce = ce or {}
     argc = None
     for inp in ce.get("inputs") or []:
@@ -581,6 +642,9 @@ def argv_strings(ce):
             found[int(m.group(1))] = st["value"]
     args = []
     for i in range(1, argc):
+        if i in fixed:
+            args.append(fixed[i])
+            continue
         if i not in found:
             raise ReplayInputError("ARGV_UNKNOWN", f"argc' = {argc}, argv[{i}] is not in the trace")
         b = array_bytes(found[i])

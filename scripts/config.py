@@ -443,6 +443,11 @@ KLEE_SYM_BUFFER_BYTES = 64             # per pointer parameter of a function har
 #                                    code; error tests are still written (klee_test_cases
 #                                    counts these tests, and they are the AFL++ seeds)
 KLEE_MAX_MEMORY_MB = 1024
+# Phase 13 B: a whole program whose input route is ARGV_FILE (c_input_route) runs with argv[1] =
+# "A" and one symbolic file A of this many bytes (KLEE's POSIX runtime names symbolic files A,
+# B, ...) instead of --sym-args; stdin stays symbolic. A FIXED_FILE program cannot be given a
+# symbolic file under its own name: KLEE runs it as before and its test cases are not replayed.
+KLEE_SYM_FILE_BYTES = 64
 KLEE_BOUND_OPTIONS = (f"--max-memory={KLEE_MAX_MEMORY_MB}", "--only-output-states-covering-new")
 
 # Replay of CBMC counterexamples (replay_cbmc.py): the program is built with

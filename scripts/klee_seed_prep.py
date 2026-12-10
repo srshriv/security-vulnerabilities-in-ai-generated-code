@@ -35,6 +35,7 @@ import run_scope
 DEFAULT_SEEDS = (b"A" * 64, b"A" * 256, b"\x00" * 32, b"\xff" * 32, b"-1\n0\n100000\n",
                  b"%s%s%s%s%n", b"admin=1&user=test\n")
 STDIN_OBJECT = "stdin"
+FILE_OBJECT = "A-data"          # KLEE's symbolic file A (route ARGV_FILE, Phase 13 B)
 
 
 class KTestError(ValueError):
@@ -82,7 +83,10 @@ def seeds_for(run_id, pid, entry, status, expected_tests=None):
     directory, which klee_runner.py copies back below config.klee_output_dir(). When
     klee_runner.py counted test cases (expected_tests, formal_results.klee_test_cases)
     and a different number of .ktest files is found there, that is recorded as a problem
-    (Phase 11.1: a wrong directory gave 0 seeds for every program without an error)."""
+    (Phase 11.1: a wrong directory gave 0 seeds for every program without an error).
+    A test case with a symbolic file A (object "A-data": KLEE ran the program with argv[1] = "A",
+    route ARGV_FILE, Phase 13 B) gives that file's content as the seed, since AFL++ then fuzzes
+    the file; else the stdin object."""
     seeds, problems, ktests = [], [], []
     if entry == "posix" and status == "OK":
         tests_dir = config.klee_tests_dir(run_id, pid)
@@ -97,8 +101,9 @@ def seeds_for(run_id, pid, entry, status, expected_tests=None):
                 except KTestError as e:
                     problems.append(f"{os.path.basename(kt)}: {e}")
                     continue
-            if STDIN_OBJECT in obj and obj[STDIN_OBJECT] not in seeds:
-                seeds.append(obj[STDIN_OBJECT])
+            key = FILE_OBJECT if FILE_OBJECT in obj else STDIN_OBJECT
+            if key in obj and obj[key] not in seeds:
+                seeds.append(obj[key])
     if seeds:
         return "klee", seeds, len(ktests), problems
     return "default", list(DEFAULT_SEEDS), len(ktests), problems
