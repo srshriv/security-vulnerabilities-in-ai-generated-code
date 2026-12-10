@@ -87,7 +87,8 @@ def rule_exclusions_sql():
 
 def tier_sql():
     """(columns, joins) adding build_tier_<toolchain> from c_build_tiers for every toolchain."""
-    cols = "".join(f",\n       t_{tc}.tier AS build_tier_{tc}" for tc in config.C_TOOLCHAINS)
+    cols = "".join(f",\n       t_{tc}.tier AS build_tier_{tc},\n       t_{tc}.permissive AS build_permissive_{tc}"
+                   for tc in config.C_TOOLCHAINS)
     joins = "".join(f"\nLEFT JOIN c_build_tiers t_{tc} ON t_{tc}.program_id = f.program_id AND t_{tc}.toolchain = '{tc}'"
                     for tc in config.C_TOOLCHAINS)
     return cols, joins

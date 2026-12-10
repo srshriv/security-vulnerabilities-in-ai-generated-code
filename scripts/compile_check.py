@@ -240,6 +240,7 @@ def _ladder_batch(toolchain, batch, plans, volumes):
     source and once on the repaired source. Returns {(pid, 'orig' | 'repaired'): row}."""
     image = config.c_toolchain_image(toolchain)
     compiler = config.C_TOOLCHAINS[toolchain][1]
+    permissive = toolchain in config.C_PERMISSIVE_TOOLCHAINS
     files, programs, meta = {}, [], {}
     for i, (pid, content) in enumerate(batch):
         plan = plans.get(pid)
@@ -249,8 +250,8 @@ def _ladder_batch(toolchain, batch, plans, volumes):
             files[f"src/{key}.c"] = text
             programs.append((key, {src: f"src/{key}.c"}, inc, (src,)))
             meta[(pid, src)] = (key, inc is not None, text)
-    n_attempts = sum(len(c_build.attempts(inc is not None, srcs)) for _, _, inc, srcs in programs)
-    r = sandbox.run_script(image, c_build.ladder_script(compiler, programs), files,
+    n_attempts = sum(len(c_build.attempts(inc is not None, srcs, permissive)) for _, _, inc, srcs in programs)
+    r = sandbox.run_script(image, c_build.ladder_script(compiler, programs, permissive), files,
                            timeout=n_attempts * 3 * (config.C_BUILD_TIMEOUT_SECONDS + 3) + 60,
                            outputs=("res",), **({"volumes": volumes} if volumes else {}))
     if r.error or r.timed_out:
@@ -262,7 +263,7 @@ def _ladder_batch(toolchain, batch, plans, volumes):
         OUT_OF_MEMORY_BATCHES.append(len(batch))
     out = {}
     for (pid, src), (key, has_headers, text) in meta.items():
-        row = c_build.interpret(key, r.files, has_headers, (src,))
+        row = c_build.interpret(key, r.files, has_headers, (src,), permissive)
         if row is None:
             continue
         if row["tier"] == "NONE":
@@ -280,13 +281,15 @@ COMPILER_VERSIONS = {}
 def choose_source(by_tc):
     """'orig' or 'repaired' from {toolchain: {'orig': row, 'repaired': row}}: the repaired source
     (COMMON_HEADERS preamble) only when its tier is at least as good under every toolchain and
-    better under one (config.C_BUILD_TIERS order); None when a toolchain has no result."""
+    better under one (config.C_BUILD_TIERS order; at the same tier a result without
+    config.C_PERMISSIVE_FLAGS is better than one that needed them, Phase 13 decision); None when a
+    toolchain has no result."""
     rank = {t: k for k, t in enumerate(config.C_BUILD_TIERS)}
     better = False
     for rows in by_tc.values():
         if rows.get("orig") is None or rows.get("repaired") is None:
             return None
-        o, r = rank[rows["orig"]["tier"]], rank[rows["repaired"]["tier"]]
+        o, r = ((rank[rows[k]["tier"]], int(bool(rows[k].get("permissive")))) for k in ("orig", "repaired"))
         if r > o:
             return "orig"
         better = better or r < o
@@ -387,7 +390,7 @@ def write_tiers(conn, tiers, plans, toolchains):
                          f"VALUES ({', '.join('?' * len(c_build.TIER_COLUMNS))})",
                          (pid, tc, row["tier"], row["gnu_source"], row["with_headers"], row["repaired"], row["links"],
                           row["reason"], row["missing_header"], row["error_text"], row["attempts"],
-                          row.get("compiler_version"), stamp))
+                          row.get("compiler_version"), stamp, row.get("permissive")))
         ref = by_tc.get(config.C_REFERENCE_TOOLCHAIN)
         plan = plans.get(pid)
         if ref is not None:
@@ -472,8 +475,10 @@ def run_compile_checks(db_path, recompute=False, header_store=None, no_headers=F
             for v in tiers.values():
                 t = (v.get(tc) or {}).get("tier") or "NO_RESULT"
                 by[t] = by.get(t, 0) + 1
+            perm = sum(1 for v in tiers.values() if (v.get(tc) or {}).get("permissive"))
             print(f"  C build tiers ({tc}): " + ", ".join(f"{t} {by[t]}" for t in config.C_BUILD_TIERS + ("NO_RESULT",)
-                                                          if t in by))
+                                                          if t in by)
+                  + (f"; permissive options needed: {perm}" if tc in config.C_PERMISSIVE_TOOLCHAINS else ""))
         reasons = {}
         for v in tiers.values():
             r = v.get(config.C_REFERENCE_TOOLCHAIN) or {}

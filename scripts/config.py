@@ -1282,6 +1282,14 @@ C_COMPILE_TIERS = C_LINK_TIERS + ("WITH_HEADERS_COMPILE_ONLY",)
 C_SENSITIVITY_TIERS = ("ALONE", "ALONE_GNU")
 C_BUILD_REASONS = ("MISSING_PROJECT_HEADER", "MISSING_THIRD_PARTY_HEADER", "OTHER_ERROR", "NO_RESULT")
 C_GNU_MACRO = "-D_GNU_SOURCE"
+# Phase 13 decision: clang 16 makes errors of three things gcc 11 only warns about. For the
+# toolchains in C_PERMISSIVE_TOOLCHAINS each tier of the ladder ends with its attempts repeated with
+# these options (a last attempt at that tier). c_build_tiers.permissive records that a program
+# needed them; every tool compiling with that toolchain's tier then uses them too; the matrix
+# column build_permissive lists those toolchains and the sensitivity results leave such programs out.
+C_PERMISSIVE_FLAGS = ("-Wno-error=implicit-function-declaration", "-Wno-error=int-conversion",
+                      "-Wno-error=incompatible-function-pointer-types")
+C_PERMISSIVE_TOOLCHAINS = ("clang16",)
 C_LINK_LIBS = ("-lm",)
 # Phase 13 C: Ubuntu dev packages in all three sandbox images (docker/*/Dockerfile, ARG
 # DEV_PACKAGES; tests check the lists agree). Rule (user's): ordinary user-space libraries that

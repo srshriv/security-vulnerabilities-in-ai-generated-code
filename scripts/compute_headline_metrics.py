@@ -34,10 +34,13 @@ Per language:
                            agree on a CWE family (cwe_families.json)
   by_attributed_tool       the same per attributed tool
   build_tiers (C only, Phase 12): C programs per build tier (pillar_matrix.build_tier, reference
-                           toolchain) and per toolchain
+                           toolchain) and per toolchain; "permissive": programs whose tier needed
+                           config.C_PERMISSIVE_FLAGS, per toolchain
   sensitivity_build_tiers (C only): the whole C block recomputed on the programs whose build tier
                            is in config.C_SENSITIVITY_TIERS (ALONE, ALONE_GNU: no project headers,
-                           links by itself), a sensitivity check of the main results
+                           links by itself), a sensitivity check of the main results; programs
+                           whose build needed config.C_PERMISSIVE_FLAGS are left out too
+                           (programs_left_out_permissive)
 LLM security review (llm_review): newest complete review run, per reviewer model: asked /
 answered / parsed, and per ground-truth level overconfidence, ECE and Brier, overall and by
 vendor relation (metrics.review_by_reviewer, the same definitions as llm_review_summary.py).
@@ -192,13 +195,23 @@ def c_build_tiers(rows):
     for tc in config.C_TOOLCHAINS:
         out[tc] = _count((json.loads(r["build_tiers"]).get(tc) if r.get("build_tiers") else None) or "NOT_CHECKED"
                          for r in rows)
+    out["permissive"] = {tc: sum(1 for r in rows if needs_permissive(r, tc)) for tc in config.C_PERMISSIVE_TOOLCHAINS}
     return out
 
 
+def needs_permissive(row, toolchain=None):
+    """The program's build needed config.C_PERMISSIVE_FLAGS (for `toolchain`, or any toolchain)."""
+    tcs = json.loads(row.get("build_permissive") or "[]")
+    return bool(tcs) if toolchain is None else toolchain in tcs
+
+
 def sensitivity_block(rows):
-    """The C language block restricted to build tiers config.C_SENSITIVITY_TIERS."""
-    sub = [r for r in rows if r.get("build_tier") in config.C_SENSITIVITY_TIERS]
+    """The C language block restricted to build tiers config.C_SENSITIVITY_TIERS, without the
+    programs whose build needed config.C_PERMISSIVE_FLAGS (Phase 13 decision)."""
+    tiered = [r for r in rows if r.get("build_tier") in config.C_SENSITIVITY_TIERS]
+    sub = [r for r in tiered if not needs_permissive(r)]
     return {"tiers": list(config.C_SENSITIVITY_TIERS), "programs": len(sub), "programs_left_out": len(rows) - len(sub),
+            "programs_left_out_permissive": len(tiered) - len(sub),
             "block": language_block(sub, "C") if sub else NA_EMPTY}
 
 

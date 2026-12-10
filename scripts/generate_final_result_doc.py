@@ -210,14 +210,17 @@ def main():
                 else:
                     w(f"  Build tiers ({bt.get('reference_toolchain')}, reference): {counts_text(bt.get('reference', {}))}")
                     for tc, counts in bt.items():
-                        if tc not in ("reference", "reference_toolchain"):
+                        if tc not in ("reference", "reference_toolchain", "permissive"):
                             w(f"    {tc}: {counts_text(counts)}")
+                    if isinstance(bt.get("permissive"), dict):
+                        w("    permissive clang options needed: " + counts_text(bt["permissive"]))
                     w("  (Only the credited file is compiled, with its project's header files when fetched; "
                       "projects are never built.)")
                 sb = b.get("sensitivity_build_tiers")
                 if isinstance(sb, dict):
                     w(f"  Sensitivity, build tiers {' / '.join(sb.get('tiers', []))} only: {fmt(sb.get('programs'))} "
-                      f"programs ({fmt(sb.get('programs_left_out'))} left out)")
+                      f"programs ({fmt(sb.get('programs_left_out'))} left out, "
+                      f"{fmt(sb.get('programs_left_out_permissive'))} of them for needing the permissive clang options)")
                     blk = sb.get("block")
                     if isinstance(blk, dict):
                         for variant, var in blk.get("variants", {}).items():

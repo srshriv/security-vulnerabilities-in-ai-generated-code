@@ -34,7 +34,7 @@ import c_includes
 import config
 
 TIER_COLUMNS = ("program_id", "toolchain", "tier", "gnu_source", "with_headers", "repaired", "links", "reason",
-                "missing_header", "error_text", "attempts", "compiler_version", "checked_at")
+                "missing_header", "error_text", "attempts", "compiler_version", "checked_at", "permissive")
 
 
 @dataclass
@@ -79,7 +79,12 @@ class Build:
         out = [config.C_GNU_MACRO] if row.get("gnu_source") else []
         if row.get("with_headers"):
             out += self.include_flags()
+        if row.get("permissive"):
+            out += list(config.C_PERMISSIVE_FLAGS)
         return out
+
+    def permissive(self, toolchain):
+        return bool((self.tiers.get(toolchain) or {}).get("permissive"))
 
     def needs_mount(self, use=None):
         if not self.has_headers:
@@ -121,6 +126,11 @@ def load(conn, pids=None):
         if r["program_id"] in out:
             out[r["program_id"]].tiers[r["toolchain"]] = r
     return out
+
+
+def permissive_count(builds, toolchain):
+    """Programs whose tier of `toolchain` needed config.C_PERMISSIVE_FLAGS."""
+    return sum(1 for b in builds if b.permissive(toolchain))
 
 
 def tier_counts(builds, toolchain=None):
@@ -210,15 +220,23 @@ def header_mount(builds, image=None, use=None, store=None):
 
 # ----------------------------------------------------------------------------- the ladder
 
-def attempts(has_headers, sources):
-    """Ordered attempts [(tier, source, gnu, headers, mode)] of the build ladder for one toolchain;
-    sources: the source keys to try, in order ('orig', 'repaired')."""
+def attempts(has_headers, sources, permissive=False):
+    """Ordered attempts [(tier, source, gnu, headers, mode, permissive)] of the build ladder for one
+    toolchain; sources: the source keys to try, in order ('orig', 'repaired'). permissive (a
+    toolchain in config.C_PERMISSIVE_TOOLCHAINS): each tier's attempts are repeated with
+    config.C_PERMISSIVE_FLAGS as the last attempts of that tier."""
     steps = [("ALONE", False, False, "link"), ("ALONE_GNU", True, False, "link")]
     if has_headers:
         steps += [("WITH_HEADERS", False, True, "link"), ("WITH_HEADERS", True, True, "link")]
     steps += [("WITH_HEADERS_COMPILE_ONLY", False, has_headers, "compile"),
               ("WITH_HEADERS_COMPILE_ONLY", True, has_headers, "compile")]
-    return [(tier, src, gnu, hdr, mode) for tier, gnu, hdr, mode in steps for src in sources]
+    out = []
+    for tier in dict.fromkeys(t for t, *_ in steps):
+        group = [(t, src, gnu, hdr, mode) for t, gnu, hdr, mode in steps if t == tier for src in sources]
+        out += [g + (False,) for g in group]
+        if permissive:
+            out += [g + (True,) for g in group]
+    return out
 
 
 LADDER_FUNCTIONS = r"""
@@ -248,15 +266,17 @@ attempt() {{
 """
 
 
-def ladder_script(compiler, programs):
+def ladder_script(compiler, programs, permissive=False):
     """Driver for one container: programs = [(key, {source key: sandbox path}, include flags or None,
-    source keys)]; each program's attempts run in order until the first succeeds."""
+    source keys)]; each program's attempts run in order until the first succeeds. permissive: see
+    attempts()."""
     lines = ["set -u", "mkdir -p res w", f"CC={shlex.quote(compiler)}",
              LADDER_FUNCTIONS.format(t=config.C_BUILD_TIMEOUT_SECONDS, libs=quote_flags(config.C_LINK_LIBS))]
     for key, paths, inc, sources in programs:
         chain = []
-        for k, (tier, src, gnu, hdr, mode) in enumerate(attempts(inc is not None, sources)):
-            flags = ([config.C_GNU_MACRO] if gnu else []) + (list(inc) if hdr and inc else [])
+        for k, (tier, src, gnu, hdr, mode, perm) in enumerate(attempts(inc is not None, sources, permissive)):
+            flags = (([config.C_GNU_MACRO] if gnu else []) + (list(inc) if hdr and inc else [])
+                     + (list(config.C_PERMISSIVE_FLAGS) if perm else []))
             chain.append(f"attempt {key}_{k} {shlex.quote(paths[src])} {mode} {quote_flags(flags)}".rstrip())
         lines.append(" || ".join(chain) + " || true")
     lines.append("exit 0")
@@ -304,11 +324,11 @@ def none_reason(log, plan, source):
     return "OTHER_ERROR", name
 
 
-def interpret(key, files, has_headers, sources):
+def interpret(key, files, has_headers, sources, permissive=False):
     """Tier row (dict without program_id / toolchain) of one program from the container's files,
     or None when the sandbox gave no result for the attempts that ran."""
     tried = []
-    for k, (tier, src, gnu, hdr, mode) in enumerate(attempts(has_headers, sources)):
+    for k, (tier, src, gnu, hdr, mode, perm) in enumerate(attempts(has_headers, sources, permissive)):
         raw = files.get(f"res/{key}_{k}.rc")
         log = (files.get(f"res/{key}_{k}.log") or b"").decode("utf-8", "replace")
         if raw is None:
@@ -319,18 +339,18 @@ def interpret(key, files, has_headers, sources):
             return None
         shared = files.get(f"res/{key}_{k}.kind") is not None
         tried.append({"tier": tier, "source": src, "gnu_source": gnu, "with_headers": hdr, "mode": mode, "rc": rc,
-                      "shared_object": shared, "log_tail": log[-1500:]})
+                      "shared_object": shared, "permissive": perm, "log_tail": log[-1500:]})
         if rc == 0:
             return {"tier": tier, "gnu_source": int(gnu), "with_headers": int(hdr), "repaired": int(src == "repaired"),
                     "links": int(mode == "link"), "reason": None, "missing_header": None, "error_text": None,
-                    "attempts": json.dumps(tried), "source": src}
+                    "attempts": json.dumps(tried), "source": src, "permissive": int(perm)}
     return dict(_none(tried, None), attempts=json.dumps(tried))
 
 
 def _none(tried, reason):
     return {"tier": "NONE", "gnu_source": None, "with_headers": None, "repaired": None, "links": 0,
             "reason": reason, "missing_header": None,
-            "error_text": (tried[-1]["log_tail"] if tried else None), "source": None}
+            "error_text": (tried[-1]["log_tail"] if tried else None), "source": None, "permissive": 0}
 
 
 def breakdown(conn, values, toolchain=None):

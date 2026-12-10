@@ -234,6 +234,7 @@ def load_records(conn, dyn_run):
            d.exec_status, d.exec_method, d.crash_stacks, d.dynamic_cwes, d.edge_coverage_pct,
            d.line_coverage_pct, d.branch_coverage_pct, d.fn_exec_status, d.fn_dynamic_cwes,
            d.fn_sanitizer_crash_functions, a.build_tier{''.join(f', a.build_tier_{tc}' for tc in config.C_TOOLCHAINS)}
+           {''.join(f', a.build_permissive_{tc}' for tc in config.C_TOOLCHAINS)}
     FROM {config.ANALYSIS_SET} a
     LEFT JOIN formal_results fr ON fr.program_id = a.program_id
     LEFT JOIN dynamic_results d ON d.program_id = a.program_id AND d.run_id = ?
@@ -244,7 +245,8 @@ def load_records(conn, dyn_run):
             "exec_status",
             "exec_method", "crash_stacks", "dynamic_cwes", "edge_coverage_pct", "line_coverage_pct",
             "branch_coverage_pct", "fn_exec_status", "fn_dynamic_cwes", "fn_sanitizer_crash_functions",
-            "build_tier") + tuple(f"build_tier_{tc}" for tc in config.C_TOOLCHAINS)
+            "build_tier") + tuple(f"build_tier_{tc}" for tc in config.C_TOOLCHAINS) \
+        + tuple(f"build_permissive_{tc}" for tc in config.C_TOOLCHAINS)
     sat = {}
     for pid, fn in conn.execute("SELECT program_id, function FROM formal_function_results WHERE cbmc_status = 'SAT'"):
         sat.setdefault(pid, []).append(fn)
@@ -302,6 +304,8 @@ def build_row(rec, flagged, static_cwes, complete):
         "build_tier": rec.get("build_tier") if is_c else None,
         "build_tiers": (json.dumps({tc: rec.get(f"build_tier_{tc}") for tc in config.C_TOOLCHAINS})
                         if is_c else None),
+        "build_permissive": (json.dumps([tc for tc in config.C_TOOLCHAINS if rec.get(f"build_permissive_{tc}")])
+                             if is_c else None),
         "dynamic_state_incl_functions": d_state_fn,
         "dynamic_cwe_incl_functions": (json.dumps(fn_cwes if by_function else rec["dynamic_cwes"])
                                        if d_state_fn == "FLAGGED" else None),
@@ -345,6 +349,7 @@ MATRIX_COLUMNS = (
     "cwe_family_agreement_status_incl_functions", "cwe_family_agreement_incl_functions",
     "build_tier", "build_tiers",
     "dynamic_state_incl_functions", "dynamic_cwe_incl_functions", "sanitizer_crash_incl_functions",
+    "build_permissive",
 )
 
 
@@ -457,6 +462,8 @@ def c_tier_counts(rows):
     for tc in config.C_TOOLCHAINS:
         out[tc] = _count((json.loads(r["build_tiers"]).get(tc) if r["build_tiers"] else None) or "NOT_CHECKED"
                          for r in crows)
+    out["permissive"] = {tc: sum(1 for r in crows if tc in json.loads(r.get("build_permissive") or "[]"))
+                         for tc in config.C_PERMISSIVE_TOOLCHAINS}
     return out
 
 

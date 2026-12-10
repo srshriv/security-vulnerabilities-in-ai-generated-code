@@ -83,6 +83,8 @@ CREATE TABLE IF NOT EXISTS c_build_tiers (
     attempts TEXT,
     compiler_version TEXT,
     checked_at TEXT,
+    -- Phase 13 decision: 1 when the tier was reached only with config.C_PERMISSIVE_FLAGS
+    permissive INTEGER,
     PRIMARY KEY (program_id, toolchain)
 );
 
@@ -465,7 +467,10 @@ CREATE TABLE IF NOT EXISTS pillar_matrix (
     -- fuzzing of programs without main). The columns without suffix never use it.
     dynamic_state_incl_functions TEXT,
     dynamic_cwe_incl_functions TEXT,
-    sanitizer_crash_incl_functions INTEGER
+    sanitizer_crash_incl_functions INTEGER,
+    -- Phase 13 decision: JSON list of the toolchains whose tier needed config.C_PERMISSIVE_FLAGS
+    -- (NULL for Python and JavaScript); the sensitivity results leave these programs out
+    build_permissive TEXT
 );
 
 CREATE TABLE IF NOT EXISTS rater_decisions (
