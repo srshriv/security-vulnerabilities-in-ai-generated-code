@@ -668,6 +668,22 @@ scope and the set used, and the check that every program of the final set has re
 LLM review sample would have to be drawn from the final set, or drawn from the wider scope and
 filtered (smaller samples).
 
+### Phase 12b: commits for batch-1 C files
+
+Evidence: the real header fetch gave DONE 661, CONTEXT_UNAVAILABLE 204 (COMMIT_NOT_FOUND 200,
+REPO_NOT_FOUND 4). Read-only check of ~/research/corpus.db: of the 1134 stage-1 C files, the 314
+with `collection_batch` NULL (first collection) all have `commit_sha` equal to the git blob SHA-1
+of their stored content (`git hash-object`), and their `raw_url` holds a different 40-hex ref; for
+the 820 batch-2 files `raw_url`'s ref equals `commit_sha` and is not the blob SHA. The 204 C files
+of batch 1 that do not compile are exactly the rows the fetch could not do.
+
+| Change | Where |
+|--------|-------|
+| A row whose `commit_sha` equals the git blob SHA of its content is resolved to a commit whose file at that path has that blob: the commit in `raw_url` (not asked for, added because batch-1 `raw_url`s carry a 40-hex ref; same blob check), the default branch head, then at most 30 default-branch commits that changed the path, newest first; else `CONTEXT_UNAVAILABLE BLOB_NOT_RESOLVED` with every step in `resolution` | `fetch_headers.Fetcher.resolve_blob`, `config.HEADER_RESOLVE_HISTORY_MAX` |
+| `raw_files` is not written; `header_programs.basis` (`URL_COMMIT_BLOB_MATCH`, `DEFAULT_BRANCH_BLOB_MATCH`, `PATH_HISTORY_BLOB_MATCH`), `recorded_sha`, `recorded_sha_kind`, `resolution`; the same in `index.json` | `staging_schema.sql`, `build_index` |
+| `fetch` again redoes only rows recorded `COMMIT_NOT_FOUND` by the Phase 12 fetch whose stored SHA is a blob SHA | `fetch_headers.fetch` |
+| Mocked GitHub: a tree per commit, blob SHAs in trees and contents JSON, commits of a path | `tests/fake_github.py`, `tests/test_p12b_resolve_commits.py` |
+
 ---
 
 ## Not fixable in code (authors must do these)

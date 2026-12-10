@@ -232,8 +232,12 @@ CREATE TABLE IF NOT EXISTS header_repos (
 
 -- One row per C file handled (resumable: files with a row are skipped). status DONE, or
 -- CONTEXT_UNAVAILABLE with reason (REPO_NOT_FOUND, COMMIT_NOT_FOUND, NO_DEFAULT_BRANCH_COMMIT,
--- FILE_NOT_ON_DEFAULT_BRANCH, CONTENT_CHANGED). basis: RECORDED_COMMIT or DEFAULT_BRANCH_VERIFIED
--- (as snapshot_files). headers / header_bytes: headers fetched for this file; limits_hit: JSON
+-- FILE_NOT_ON_DEFAULT_BRANCH, CONTENT_CHANGED, BLOB_NOT_RESOLVED). basis: how commit_sha was
+-- found: RECORDED_COMMIT, DEFAULT_BRANCH_VERIFIED (as snapshot_files), or for a stored blob SHA
+-- (Phase 12b) URL_COMMIT_BLOB_MATCH, DEFAULT_BRANCH_BLOB_MATCH, PATH_HISTORY_BLOB_MATCH.
+-- recorded_sha: raw_files.commit_sha as stored; recorded_sha_kind COMMIT or BLOB (equal to
+-- the git blob SHA of the stored content); resolution: JSON of each step tried and its result,
+-- and the GitHub calls it took. headers / header_bytes: headers fetched for this file; limits_hit: JSON
 -- list of LIMIT_DEPTH / LIMIT_COUNT / LIMIT_BYTES; include_dirs: JSON list of repository
 -- directories ('' = root) to pass as -I, in order; search_mismatches: JSON list of includes for
 -- which the compiler, with those directories, would open another file than the resolution
@@ -259,6 +263,9 @@ CREATE TABLE IF NOT EXISTS header_programs (
     not_a_header INTEGER,
     ambiguous INTEGER,
     tree_truncated INTEGER,
+    recorded_sha TEXT,
+    recorded_sha_kind TEXT,
+    resolution TEXT,
     fetch_run_id INTEGER REFERENCES header_fetch_runs(id),
     created_at TEXT NOT NULL
 );

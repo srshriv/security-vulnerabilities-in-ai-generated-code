@@ -13,10 +13,17 @@ Subcommands
                   the staging database (header_* tables), and every header that could not be
                   found, split into NOT_IN_PROJECT and THIRD_PARTY_NOT_INSTALLED. A row without a
                   commit SHA uses the default branch only when the file there equals the stored
-                  content (as snapshot_projects.py). Only header files (config.HEADER_FETCH_EXTENSIONS)
+                  content (as snapshot_projects.py). A row whose commit_sha is the git blob
+                  SHA of its stored content (first collection; Phase 12b) is resolved to a commit
+                  whose file at that path has exactly this blob: the commit in raw_url, else the
+                  default branch head, else the newest of at most config.HEADER_RESOLVE_HISTORY_MAX
+                  default-branch commits that changed the path; else CONTEXT_UNAVAILABLE
+                  BLOB_NOT_RESOLVED. raw_files is never written; header_programs records the
+                  resolved commit, how (basis) and every step (resolution). Only header files (config.HEADER_FETCH_EXTENSIONS)
                   are fetched, never other source files. Resumable: files already recorded are
                   skipped; a header already in the store with its recorded hash is not fetched
-                  again. Writes <store>/index.json at the end.
+                  again. A row recorded CONTEXT_UNAVAILABLE COMMIT_NOT_FOUND whose stored SHA is a
+                  blob SHA (fetched before Phase 12b) is done again. Writes <store>/index.json.
   index           Rewrite <store>/index.json from the staging database.
   pack ARCHIVE    Pack index.json and every header it lists into one tar.gz (each file checked
                   against its recorded hash first); ARCHIVE.sha256 next to it.
@@ -47,6 +54,7 @@ import io
 import json
 import os
 import posixpath
+import re
 import shlex
 import sys
 import tarfile
@@ -75,6 +83,28 @@ def repo_key(repo, sha):
     if "/" not in repo or ".." in repo or repo.count("/") != 1 or not sha or "/" in sha:
         raise ValueError(f"unusable repository / commit: {repo!r} {sha!r}")
     return f"{repo.replace('/', '__')}/{sha}"
+
+
+def git_blob_sha(text):
+    """git's blob SHA-1 of a stored file text (UTF-8, as GitHub serves it)."""
+    data = (text or "").encode("utf-8")
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def recorded_sha_kind(sha, content):
+    """BLOB when raw_files.commit_sha is the git blob SHA of the stored content, else COMMIT
+    (None when there is no SHA)."""
+    if not sha:
+        return None
+    return "BLOB" if content is not None and sha == git_blob_sha(content) else "COMMIT"
+
+
+RAW_URL_RE = re.compile(r"^https://raw\.githubusercontent\.com/[^/]+/[^/]+/([0-9a-f]{40})/")
+
+
+def url_commit(raw_url):
+    m = RAW_URL_RE.match(raw_url or "")
+    return m.group(1) if m else None
 
 
 def safe_repo_path(path):
@@ -158,7 +188,9 @@ def system_headers(toolchains=None):
 
 def selection_sql(conn, take_all):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(filtered_files)")}
-    base = ("SELECT r.id, f.program_id, r.repo_name, r.file_path, r.file_content, r.commit_sha "
+    raw_cols = {r[1] for r in conn.execute("PRAGMA table_info(raw_files)")}
+    url = "r.raw_url" if "raw_url" in raw_cols else "NULL"
+    base = (f"SELECT r.id, f.program_id, r.repo_name, r.file_path, r.file_content, r.commit_sha, {url} "
             "FROM filtered_files f JOIN raw_files r ON r.id = f.raw_file_id "
             "WHERE f.stage1 = 'PASSED' AND f.language = 'C' AND r.repo_name != 'SYNTHETIC'")
     if take_all:
@@ -238,6 +270,74 @@ class Fetcher:
             return None, "CONTENT_CHANGED"
         return sha, None
 
+    def blob_at(self, name, path, ref):
+        """(git blob SHA of path at ref, None) or (None, FILE_NOT_FOUND / COMMIT_NOT_FOUND)."""
+        r = self.api.get(f"repos/{name}/contents/{urllib.parse.quote(path)}", {"ref": ref})
+        if r.status in (404, 422):
+            msg = ""
+            try:
+                msg = (r.json() or {}).get("message") or ""
+            except ValueError:
+                pass
+            return None, ("COMMIT_NOT_FOUND" if "commit" in msg.lower() or "ref" in msg.lower() else "FILE_NOT_FOUND")
+        if r.status != 200:
+            sys.exit(f"ERROR: contents of {name}/{path}@{ref}: HTTP {r.status}")
+        data = r.json()
+        if not isinstance(data, dict) or data.get("type") != "file":
+            return None, "NOT_A_FILE"
+        return data.get("sha"), None
+
+    def resolve_blob(self, name, meta, path, blob, raw_url):
+        """(commit, basis, steps): a commit whose file at `path` has git blob SHA `blob`, or
+        (None, None, steps). steps: [{step, ref, result, calls}] in the order tried."""
+        steps = []
+
+        def check(step, ref, calls_before=0):
+            got, why = self.blob_at(name, path, ref)
+            result = "MATCH" if got == blob else (why or "BLOB_DIFFERS")
+            steps.append({"step": step, "ref": ref, "result": result, "calls": calls_before + 1})
+            return result == "MATCH"
+
+        ref = url_commit(raw_url)
+        if ref and ref != blob:
+            if check("URL_COMMIT", ref):
+                return ref, "URL_COMMIT_BLOB_MATCH", steps
+        else:
+            steps.append({"step": "URL_COMMIT", "ref": None, "result": "NO_COMMIT_IN_URL", "calls": 0})
+        branch = meta.get("default_branch")
+        r = self.api.get(f"repos/{name}/commits/{urllib.parse.quote(branch)}") if branch else None
+        if r is None or r.status != 200:
+            if r is not None and r.status not in (404, 409, 422):
+                sys.exit(f"ERROR: head of {name}@{branch}: HTTP {r.status}")
+            steps.append({"step": "DEFAULT_BRANCH", "ref": branch, "result": "NO_DEFAULT_BRANCH_COMMIT",
+                          "calls": 1 if branch else 0})
+            return None, None, steps
+        head = r.json()["sha"]
+        if check("DEFAULT_BRANCH", head, calls_before=1):
+            return head, "DEFAULT_BRANCH_BLOB_MATCH", steps
+        limit = config.HEADER_RESOLVE_HISTORY_MAX
+        r = self.api.get(f"repos/{name}/commits", {"path": path, "sha": head, "per_page": str(limit)})
+        if r.status in (404, 409, 422):
+            steps.append({"step": "PATH_HISTORY", "ref": head, "result": "NO_HISTORY", "calls": 1})
+            return None, None, steps
+        if r.status != 200:
+            sys.exit(f"ERROR: commits of {name} touching {path}: HTTP {r.status}")
+        listed = [c["sha"] for c in (r.json() or [])][:limit]
+        calls, checked = 1, 0
+        for c in listed:
+            if c == head:
+                continue                       # checked above
+            got, _ = self.blob_at(name, path, c)
+            calls, checked = calls + 1, checked + 1
+            if got == blob:
+                steps.append({"step": "PATH_HISTORY", "ref": c, "result": "MATCH", "calls": calls,
+                              "commits_listed": len(listed), "commits_checked": checked})
+                return c, "PATH_HISTORY_BLOB_MATCH", steps
+        steps.append({"step": "PATH_HISTORY", "ref": None, "calls": calls, "commits_listed": len(listed),
+                      "commits_checked": checked,
+                      "result": "LIMIT_REACHED" if len(listed) >= limit else "NO_MATCHING_COMMIT"})
+        return None, None, steps
+
     # --- store
     def header(self, name, sha, path):
         """Bytes of a header: from the store when it is there with its recorded hash, else fetched
@@ -306,21 +406,34 @@ class Fetcher:
         return records, fetched, sorted(limits)
 
     def run_program(self, row):
-        rid, pid, repo, path, content, rec_sha = row
+        rid, pid, repo, path, content, rec_sha, raw_url = row
+        kind = recorded_sha_kind(rec_sha, content)
+        rec = {"recorded_sha": rec_sha, "recorded_sha_kind": kind}
+
+        def unavailable(sha, basis, reason, steps=None):
+            self.record(rid, pid, repo, path, sha, basis, "CONTEXT_UNAVAILABLE", reason, **rec,
+                        resolution=json.dumps(steps) if steps is not None else None)
+
         meta = self.repo_meta(repo)
         if meta is None:
-            self.record(rid, pid, repo, path, rec_sha, None, "CONTEXT_UNAVAILABLE", "REPO_NOT_FOUND")
+            unavailable(rec_sha if kind != "BLOB" else None, None, "REPO_NOT_FOUND")
             return
-        sha, basis = rec_sha, "RECORDED_COMMIT"
-        if not sha:
+        sha, basis, steps = rec_sha, "RECORDED_COMMIT", None
+        if kind == "BLOB":
+            sha, basis, steps = self.resolve_blob(repo, meta, path, rec_sha, raw_url)
+            if sha is None:
+                unavailable(None, None, "BLOB_NOT_RESOLVED", steps)
+                return
+        elif not sha:
             sha, reason = self.default_branch_commit(repo, meta, path, content)
             if sha is None:
-                self.record(rid, pid, repo, path, None, None, "CONTEXT_UNAVAILABLE", reason)
+                unavailable(None, None, reason)
                 return
             basis = "DEFAULT_BRANCH_VERIFIED"
+        rec["resolution"] = json.dumps(steps) if steps is not None else None
         tree = self.tree(repo, sha)
         if tree is None:
-            self.record(rid, pid, repo, path, sha, basis, "CONTEXT_UNAVAILABLE", "COMMIT_NOT_FOUND")
+            unavailable(sha, basis, "COMMIT_NOT_FOUND", steps)
             return
         records, fetched, limits = self.walk(repo, sha, tree, path, content)
         dirs = c_includes.include_dirs(records, path)
@@ -356,14 +469,22 @@ class Fetcher:
                     limits_hit=json.dumps(limits), include_dirs=json.dumps(dirs),
                     search_mismatches=json.dumps(mismatches), not_in_project=distinct("NOT_IN_PROJECT"),
                     third_party_missing=distinct("THIRD_PARTY_NOT_INSTALLED"), not_a_header=distinct("NOT_A_HEADER"),
-                    ambiguous=sum(1 for r in records if r["ambiguous"]), tree_truncated=tree.truncated)
+                    ambiguous=sum(1 for r in records if r["ambiguous"]), tree_truncated=tree.truncated, **rec)
 
 
 def fetch(corpus, st, api, store, limit=None, take_all=False, system_file=None, log=print):
     system, toolchains, digest = load_system_headers(system_file)
     sql, why = selection_sql(corpus, take_all)
     done = {r[0] for r in st.execute("SELECT raw_file_id FROM header_programs")}
-    rows = [r for r in corpus.execute(sql).fetchall() if r[0] not in done]
+    legacy = {r[0]: r[1] for r in st.execute(
+        "SELECT raw_file_id, commit_sha FROM header_programs WHERE status = 'CONTEXT_UNAVAILABLE' "
+        "AND reason = 'COMMIT_NOT_FOUND' AND recorded_sha_kind IS NULL")}
+    selected = corpus.execute(sql).fetchall()
+    # fetched before Phase 12b with the blob SHA taken for a commit: done again
+    redo = {r[0] for r in selected if r[0] in legacy and r[5] == legacy[r[0]]
+            and recorded_sha_kind(r[5], r[4]) == "BLOB"}
+    done -= redo
+    rows = [r for r in selected if r[0] not in done]
     rows = rows[:limit] if limit else rows
     f = Fetcher(st, api, store, system, log=log)
     cur = st.execute("INSERT INTO header_fetch_runs (started_at, selection, system_toolchains, system_headers_sha256, "
@@ -373,7 +494,8 @@ def fetch(corpus, st, api, store, limit=None, take_all=False, system_file=None, 
                                   "bytes": config.HEADER_FETCH_MAX_BYTES})))
     f.run_id = cur.lastrowid
     st.commit()
-    log(f"headers: {len(rows)} C file(s) to do ({why}; {len(done)} done earlier); system headers of "
+    log(f"headers: {len(rows)} C file(s) to do ({why}; {len(done)} done earlier; {len(redo)} of them "
+        f"again: COMMIT_NOT_FOUND because the stored SHA is a blob SHA); system headers of "
         f"{', '.join(toolchains)}")
     for k, row in enumerate(rows, 1):
         f.run_program(row)
@@ -394,10 +516,12 @@ def build_index(st):
     hashes = {(r, s, p): (h, b) for r, s, p, h, b in
               st.execute("SELECT repo_name, commit_sha, path, sha256, bytes FROM header_files")}
     files, programs = {}, {}
-    for (rid, pid, repo, path, sha, basis, n, nbytes, limits, dirs, mism, nip, tpm, nah, amb, trunc) in st.execute(
+    for (rid, pid, repo, path, sha, basis, n, nbytes, limits, dirs, mism, nip, tpm, nah, amb, trunc,
+         rsha, rkind, resolution) in st.execute(
             "SELECT raw_file_id, program_id, repo_name, file_path, commit_sha, basis, headers, header_bytes, "
             "limits_hit, include_dirs, search_mismatches, not_in_project, third_party_missing, not_a_header, "
-            "ambiguous, tree_truncated FROM header_programs WHERE status = 'DONE' ORDER BY raw_file_id").fetchall():
+            "ambiguous, tree_truncated, recorded_sha, recorded_sha_kind, resolution FROM header_programs "
+            "WHERE status = 'DONE' ORDER BY raw_file_id").fetchall():
         key = repo_key(repo, sha)
         headers = [p for (p,) in st.execute("SELECT path FROM header_program_files WHERE raw_file_id=? ORDER BY seq",
                                             (rid,))]
@@ -416,7 +540,8 @@ def build_index(st):
                               "include_dirs": json.loads(dirs or "[]"), "limits_hit": json.loads(limits or "[]"),
                               "search_mismatches": json.loads(mism or "[]"), "missing": missing,
                               "ambiguous_includes": amb, "tree_truncated": trunc,
-                              "licence": lic.get((repo, sha))}
+                              "licence": lic.get((repo, sha)), "recorded_sha": rsha, "recorded_sha_kind": rkind,
+                              "resolution": json.loads(resolution) if resolution else None}
     return {"format": config.HEADER_INDEX_FORMAT, "written_at": now(), "files": files, "programs": programs}
 
 
@@ -531,6 +656,9 @@ def summary(st):
         out.append(f"  files {status}{' ' + reason if reason else ''}: {n}")
     for status, n in st.execute("SELECT status, COUNT(*) FROM header_includes GROUP BY 1 ORDER BY 1"):
         out.append(f"  includes {status}: {n}")
+    for basis, n in st.execute("SELECT IFNULL(basis, ''), COUNT(*) FROM header_programs WHERE status = 'DONE' "
+                               "GROUP BY 1 ORDER BY 1"):
+        out.append(f"  files DONE by commit basis {basis or '-'}: {n}")
     n_lim = st.execute("SELECT COUNT(*) FROM header_programs WHERE limits_hit NOT IN ('[]', '') "
                        "AND limits_hit IS NOT NULL").fetchone()[0]
     out.append(f"  files that hit a limit: {n_lim}")

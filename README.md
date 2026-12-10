@@ -428,6 +428,17 @@ recorded. Headers not found are recorded as not in the project or as a third-par
 that is not installed. Conditional includes (`#ifdef`) are not evaluated: every include line
 is followed.
 
+Commit of each file: `raw_files.commit_sha`, except in the first collection
+(`collection_batch` NULL), where that column holds the file's git blob SHA (code search's
+item `sha`), not a commit. For such a row the fetch uses the first commit whose file at that
+path has exactly that blob: the commit in `raw_url`, else the default branch head, else the
+newest of at most 30 default-branch commits that changed the path
+(`HEADER_RESOLVE_HISTORY_MAX`); otherwise the file is `CONTEXT_UNAVAILABLE BLOB_NOT_RESOLVED`.
+`raw_files` is not changed; `header_programs` (`basis`, `recorded_sha`, `recorded_sha_kind`,
+`resolution`) and `index.json` record the commit used and how it was found. Rows that an
+earlier fetch recorded `COMMIT_NOT_FOUND` because of a blob SHA are fetched again by the next
+`fetch`; every other recorded row is kept.
+
 ### Attribution ratings
 
 ```bash

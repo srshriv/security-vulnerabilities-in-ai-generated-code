@@ -1194,6 +1194,12 @@ HEADER_FETCH_EXTENSIONS = SNAPSHOT_HEADER_EXTENSIONS
 HEADER_FETCH_MAX_DEPTH = 10
 HEADER_FETCH_MAX_HEADERS = 200
 HEADER_FETCH_MAX_BYTES = 5 * 1024 * 1024
+# Phase 12b: in the first collection (raw_files.collection_batch NULL) raw_files.commit_sha holds
+# the file's git blob SHA (code search's item "sha"), not a commit. fetch_headers.py then looks
+# for a commit whose file at that path has exactly this blob: the commit in raw_url, the default
+# branch head, then the newest commits of the default branch that changed the path, at most
+# this many (one list call plus one call per commit checked).
+HEADER_RESOLVE_HISTORY_MAX = 30
 # System headers of the sandbox images: relative paths below each toolchain's #include <...>
 # search directories, recorded by `fetch_headers.py system-headers` (runs in the images).
 # An include <a/b.h> listed for every recorded toolchain is a system header and is not fetched.

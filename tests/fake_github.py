@@ -8,14 +8,21 @@ headers, blank line, body). No network is used.
 Endpoints:
   search/code                            q = '"<phrase>" extension:<ext>[ size:A..B| size:>N]'
   repos/O/R                              repository metadata
-  repos/O/R/contents/PATH  -f ref=SHA    raw file content (Accept: application/vnd.github.raw)
+  repos/O/R/contents/PATH  -f ref=SHA    raw file content (Accept: application/vnd.github.raw);
+                                         without that Accept the JSON entry {"type", "path", "sha"}
   repos/O/R/commits/REF                  {"sha": ...}
-  repos/O/R/git/trees/SHA -f recursive=1 tree listing
+  repos/O/R/commits -f path=P [per_page] commits of the default branch that changed P, newest first
+  repos/O/R/git/trees/SHA -f recursive=1 tree listing (entries carry their git blob "sha")
+
+A FakeRepo with `commits` ({sha: [(path, bytes)]}, the whole tree at each commit) and `history`
+(the default branch, newest first; history[0] is the head) serves a different tree per commit,
+and a commit not listed is not found. Without `commits` the same tree is served at every commit.
   repos/O/R/tarball/SHA                  archive bytes
 
 Failures can be scripted with fail_next: a list of "network", "5xx", "ratelimit",
 "secondary" consumed one per call.
 """
+import hashlib
 import json
 import re
 import urllib.parse
@@ -53,6 +60,12 @@ class FakeRepo:
     missing_commits: list = field(default_factory=list)
     submodules: list = field(default_factory=list)
     tarball_redirect: bool = False      # reply as gh does after following GitHub's 302 to codeload
+    commits: dict = field(default_factory=dict)    # {sha: [(path, bytes)]}: a tree per commit
+    history: list = field(default_factory=list)    # default branch, newest first
+
+
+def git_blob_sha(data):
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
 def reply(status, body, headers=None):
@@ -127,18 +140,35 @@ class FakeGitHub:
             for f in self.files:
                 if f.repo == name and f.path == fpath and f.sha == ref:
                     return reply(200, f.content)
-            for p, data in repo.tree:                 # the same tree at every commit
+            tree = self.tree_at(repo, ref)
+            if tree is None:
+                return reply(404, {"message": f"No commit found for the ref {ref}"})
+            for p, data in tree:
                 if p == fpath:
+                    if accept is None:
+                        return reply(200, {"type": "file", "path": p, "sha": git_blob_sha(data), "size": len(data)})
                     return reply(200, data)
             return reply(404, {"message": "Not Found"})
+        if rest == "commits":
+            want, per = params.get("path"), int(params.get("per_page", 30))
+            out = []
+            for i, c in enumerate(repo.history):
+                here = dict(repo.commits[c]).get(want)
+                before = dict(repo.commits[repo.history[i + 1]]).get(want) if i + 1 < len(repo.history) else None
+                if here != before:
+                    out.append({"sha": c})
+            return reply(200, out[:per])
         if rest.startswith("commits/"):
             if repo.head_sha is None:
                 return reply(404, {"message": "No commit found"})
             return reply(200, {"sha": repo.head_sha})
         if rest.startswith("git/trees/"):
+            tree = self.tree_at(repo, rest.split("/")[-1])
+            if tree is None:
+                return reply(422, {"message": "No commit found for SHA"})
             return reply(200, {"sha": rest.split("/")[-1], "truncated": repo.tree_truncated,
-                               "tree": [{"path": p, "type": "blob", "mode": "100644", "size": len(d)}
-                                        for p, d in repo.tree]
+                               "tree": [{"path": p, "type": "blob", "mode": "100644", "size": len(d),
+                                         "sha": git_blob_sha(d)} for p, d in tree]
                                + [{"path": p, "type": "blob", "mode": "120000", "size": 4} for p in repo.symlinks]
                                + [{"path": p, "type": "commit", "mode": "160000"} for p in repo.submodules]})
         if rest.startswith("tarball/"):
@@ -149,6 +179,14 @@ class FakeGitHub:
                     + reply(200, repo.tarball, {"Content-Type": "application/x-gzip"})
             return reply(200, repo.tarball)
         return reply(404, {"message": "Not Found"})
+
+    @staticmethod
+    def tree_at(repo, ref):
+        """[(path, bytes)] at a commit, or None when the repository has per-commit trees and
+        `ref` is not one of them."""
+        if not repo.commits:
+            return repo.tree
+        return repo.commits.get(ref)
 
     def search(self, params):
         m = Q_RE.match(params["q"])
