@@ -12,6 +12,11 @@ the earliest matched line, then the order of config.collection_phrases()), which
 attributed tool.
 
 Steps, in this order, each recorded per file:
+  0. Skip a file whose primary phrase fails the stage-1 comment rule
+     (verify_comment_location.phrase_in_comment, the function import_v2.py uses for
+     raw_files.keyword_in_comment and filter_stage1.py then rejects as KEYWORD_NOT_IN_COMMENT):
+     skip_reason PHRASE_NOT_IN_COMMENT. Every later step, the per-tool minimum and the sample
+     size therefore count only files that will pass that rule at stage 1.
   1. Skip a file already in raw_files: same repository and path, or same content hash
      (SHA-256 of the whitespace-normalised text, filter_stage1.content_digest, the
      corpus's own duplicate key).
@@ -37,6 +42,11 @@ unfinished, and when the corpus already holds batch-2 rows of it (imported from 
 run). Steps 1-3 compare only files of the languages of this run with each other (and with
 everything already in raw_files).
 
+Superseding: a new run supersedes every earlier run that is not yet superseded and selects
+any of its languages (selection_runs.superseded_by = the new run). import_v2.py refuses a
+superseded run. The new run must cover all languages of each run it supersedes (otherwise
+nothing is recorded), and a run with rows already in the corpus is never superseded.
+
 Usage:
   python3 scripts/select_v2.py [--languages C] [--db CORPUS_DB] [--staging PATH] [--seed N]
 """
@@ -50,6 +60,7 @@ from datetime import datetime, timezone
 import config
 import staging
 from filter_stage1 import content_digest
+from verify_comment_location import phrase_in_comment
 
 PHRASE_ORDER = {p: i for i, (p, _, _) in enumerate(config.collection_phrases())}
 GROUP_ORDER = {"TOOL": 0, "GENERIC": 1}
@@ -71,6 +82,39 @@ def eligible_files(st):
                           "retrieved_at": when, "phrase": phrase, "group": group, "tool": tool, "query_id": qid,
                           "key": key}
     return files
+
+
+def stage1_comment_ok(st, files):
+    """{candidate_id: 0/1}: the stage-1 comment rule for the file's primary phrase."""
+    out = {}
+    for cid, content in st.execute("SELECT id, file_content FROM candidates WHERE status='FETCHED' ORDER BY id"):
+        f = files.get(cid)
+        if f is not None:
+            out[cid] = phrase_in_comment(f["language"], content, f["phrase"], f["group"])
+    return out
+
+
+def runs_to_supersede(st, corpus, langs):
+    """Earlier runs, not yet superseded, that select any of langs. Exits when one of them has a
+    language outside langs or already has rows in the corpus."""
+    batch2 = "selection_run_id" in {r[1] for r in corpus.execute("PRAGMA table_info(raw_files)")}
+    out, problems = [], []
+    for run_id, params in st.execute("SELECT run_id, params FROM selection_runs WHERE superseded_by IS NULL "
+                                     "ORDER BY run_id").fetchall():
+        theirs = set(json.loads(params).get("languages") or config.COLLECTION_SAMPLE_SIZE)
+        if not theirs & set(langs):
+            continue
+        if theirs - set(langs):
+            problems.append(f"run {run_id} also selects {', '.join(sorted(theirs - set(langs)))}; "
+                            f"select {', '.join(sorted(theirs | set(langs)))} together to supersede it")
+        if batch2:
+            n = corpus.execute("SELECT COUNT(*) FROM raw_files WHERE selection_run_id=?", (run_id,)).fetchone()[0]
+            if n:
+                problems.append(f"run {run_id} has {n} rows in the corpus already")
+        out.append(run_id)
+    if problems:
+        sys.exit("ERROR: cannot supersede earlier selection run(s):\n  " + "\n  ".join(problems))
+    return out
 
 
 def corpus_keys(corpus):
@@ -139,22 +183,35 @@ def select(st, corpus, corpus_path, seed, languages=None):
     if unknown:
         sys.exit(f"ERROR: unknown language(s): {', '.join(unknown)}")
     check_ready(st, corpus, langs)
+    old_runs = runs_to_supersede(st, corpus, langs)
     files = {i: f for i, f in eligible_files(st).items() if f["language"] in langs}
+    in_comment = stage1_comment_ok(st, files)
     paths, digests = corpus_keys(corpus)
     n_raw, max_id = corpus.execute("SELECT COUNT(*), MAX(id) FROM raw_files").fetchone()
     params = {"max_files_per_repo": config.COLLECTION_MAX_FILES_PER_REPO,
               "sample_size": config.COLLECTION_SAMPLE_SIZE, "min_per_tool": config.COLLECTION_MIN_PER_TOOL,
               "duplicate_key": "filter_stage1.content_digest (SHA-256 of whitespace-normalised text)",
               "languages": list(langs), "seed_strings": {lang: language_seed(seed, lang) for lang in langs},
-              "generator": "one random.Random(seed_string) per language"}
+              "generator": "one random.Random(seed_string) per language",
+              "stage1_rule": "verify_comment_location.phrase_in_comment on the primary phrase",
+              "supersedes": old_runs}
     cur = st.execute("INSERT INTO selection_runs (seed, params, corpus_db, corpus_raw_files, corpus_max_id, created_at) "
                      "VALUES (?,?,?,?,?,?)", (seed, json.dumps(params, sort_keys=True), corpus_path, n_raw, max_id,
                                               datetime.now(timezone.utc).isoformat()))
     run_id = cur.lastrowid
+    now = datetime.now(timezone.utc).isoformat()
+    for old in old_runs:
+        st.execute("UPDATE selection_runs SET superseded_by=?, superseded_at=? WHERE run_id=?", (run_id, now, old))
     skip, dup_of = {}, {}
 
+    # 0. the stage-1 comment rule
+    for f in files.values():
+        if not in_comment[f["id"]]:
+            skip[f["id"]] = "PHRASE_NOT_IN_COMMENT"
     # 1. already in raw_files
     for f in files.values():
+        if f["id"] in skip:
+            continue
         if (f["repo"], f["path"]) in paths:
             skip[f["id"]] = "IN_RAW_FILES_PATH"
         elif f["norm"] in digests:
@@ -211,11 +268,18 @@ def select(st, corpus, corpus_path, seed, languages=None):
 
 def summary(st, run_id):
     lines = [f"selection run {run_id}"]
-    for lang, total, new, kept, sel in st.execute(
-            "SELECT language, COUNT(*), SUM(skip_reason IS NULL), SUM(kept_by_repo_limit=1), SUM(selected=1) "
+    for (old,) in st.execute("SELECT run_id FROM selection_runs WHERE superseded_by=? ORDER BY run_id", (run_id,)):
+        lines.append(f"  supersedes selection run {old} (import_v2.py now refuses it)")
+    for lang, total, ok, new, kept, sel in st.execute(
+            "SELECT language, COUNT(*), SUM(skip_reason IS NOT 'PHRASE_NOT_IN_COMMENT'), SUM(skip_reason IS NULL), "
+            "SUM(kept_by_repo_limit=1), SUM(selected=1) "
             "FROM selection WHERE run_id=? GROUP BY language ORDER BY language", (run_id,)):
-        lines.append(f"  {lang}: passed content check {total}, new {new or 0}, after per-repository limit "
-                     f"{kept or 0}, selected {sel or 0}")
+        lines.append(f"  {lang}: passed content check {total}, phrase in a comment (stage-1 rule) {ok or 0}, "
+                     f"new {new or 0}, after per-repository limit {kept or 0}, selected {sel or 0}")
+    for lang, tool, kept, sel in st.execute(
+            "SELECT language, attributed_tool, SUM(kept_by_repo_limit=1), SUM(selected=1) FROM selection "
+            "WHERE run_id=? AND kept_by_repo_limit=1 GROUP BY 1, 2 ORDER BY 1, 2", (run_id,)):
+        lines.append(f"    {lang} {tool}: eligible {kept}, selected {sel or 0}")
     for reason, n in st.execute("SELECT skip_reason, COUNT(*) FROM selection WHERE run_id=? AND skip_reason IS NOT NULL "
                                 "GROUP BY 1 ORDER BY 1", (run_id,)):
         lines.append(f"  skipped {reason}: {n}")

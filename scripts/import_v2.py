@@ -19,6 +19,8 @@ Safety:
     again). Files this selection run already imported are counted and skipped.
   * One transaction. Afterwards every existing raw_files row and every human table is
     compared with its state before; any difference rolls everything back.
+  * A selection run that a later select_v2.py run superseded (selection_runs.superseded_by)
+    is refused, also in --dry-run.
   * --dry-run does everything inside the transaction, prints the counts and rolls back.
 Row counts (raw_files total, per collection batch and language, human tables) are printed
 before and after.
@@ -171,6 +173,12 @@ def run(db, staging_path, backup, run_id=None, dry_run=False):
             sys.exit("ERROR: the staging database has no selection run; run select_v2.py first.")
     elif not st.execute("SELECT 1 FROM selection_runs WHERE run_id=?", (run_id,)).fetchone():
         sys.exit(f"ERROR: selection run {run_id} not found in the staging database.")
+    if "superseded_by" in {r[1] for r in st.execute("PRAGMA table_info(selection_runs)")}:
+        later = st.execute("SELECT superseded_by FROM selection_runs WHERE run_id=?", (run_id,)).fetchone()[0]
+        if later is not None:
+            st.close()
+            sys.exit(f"ERROR: selection run {run_id} was superseded by selection run {later}; it must not be "
+                     f"imported. Import the current run instead (python3 scripts/import_v2.py --run ...).")
     rows = selected_rows(st, run_id)
     st.close()
 
