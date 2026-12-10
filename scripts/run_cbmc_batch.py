@@ -327,7 +327,9 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, help="first N C programs of the analysis set (run_scope.py; smoke test)")
     ap.add_argument("--workers", type=int, default=2, help="programs analysed in parallel")
     ap.add_argument("--run-id", help="default: UTC start time, e.g. 20261208T101500Z")
+    run_scope.add_arguments(ap)
     a = ap.parse_args(argv)
+    a.limit = run_scope.from_args(a, ap)
     sandbox.reset_stats()
 
     started = datetime.now(timezone.utc)
@@ -365,7 +367,7 @@ def main(argv=None):
     manifest = {
         "run_id": run_id, "step": "cbmc", "database": os.path.abspath(a.db),
         "started_at": started.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat(),
-        "limit": a.limit, "programs_runnable": len(runnable), "programs_not_run": len(not_run),
+        "limit": a.limit, "scope": run_scope.describe(a.limit), "programs_runnable": len(runnable), "programs_not_run": len(not_run),
         "tools": tools, "status_counts": counts, "sandbox_errors": sandbox_errors, "sandbox": budget,
         "programs_analysed_per_function": sum(1 for r in results if r["program"]["cbmc_entry"] == "functions"),
         "build_tiers": {use: {tc_tier: n for tc_tier, n in c_build.tier_counts(

@@ -280,7 +280,9 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, help="first N programs of the analysis set per language (run_scope.py; smoke test)")
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--replace", action="store_true", help="discard earlier KLEE replay results of this run")
+    run_scope.add_arguments(ap)
     a = ap.parse_args(argv)
+    a.limit = run_scope.from_args(a, ap)
     sandbox.reset_stats()
     started = datetime.now(timezone.utc)
     run_id, progs = load(a.db, a.limit)
@@ -310,7 +312,7 @@ def main(argv=None):
     budget = sandbox.report_budget("klee_replay")
     with open(os.path.join(root, "manifest.json"), "w") as f:
         json.dump({"run_id": run_id, "step": "klee_replay", "started_at": started.isoformat(),
-                   "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit,
+                   "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit, "scope": run_scope.describe(a.limit),
                    "programs": len(progs), "tools": tools, "status_counts": counts, "sandbox": budget,
                    "config": {"KLEE_REPLAY_MAX_TESTS": config.KLEE_REPLAY_MAX_TESTS, "REPLAY_CC": config.REPLAY_CC,
                               "REPLAY_CFLAGS": config.REPLAY_CFLAGS, "REPLAY_ENV": config.REPLAY_ENV,

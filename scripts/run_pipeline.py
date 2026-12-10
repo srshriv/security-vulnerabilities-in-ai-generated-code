@@ -47,16 +47,31 @@ are then incomplete, the matrix reads this run's dynamic run (--dynamic-run) whe
 dynamic stage ran in the same invocation, and the
 headline metrics report the LLM review as NOT RUN (they read complete review runs only).
 
+--sample N --seed S (Phase 13 D) is a trial like --limit N, but with N random programs per
+language (run_scope.sampled_ids), the same in every step; the manifest records the scope, the
+sample's collection batches and C build tiers, and any batch or tier of the analysis set the
+sample lacks ("scope_gaps", also printed). Same N, S and analysis set: same programs.
+
 Usage:
-  python3 scripts/run_pipeline.py [--db PATH] [--stage all|STAGE[,STAGE...]] [--limit N]
-                                  [--run-id ID]
-  python3 scripts/run_pipeline.py [--db PATH] --continue-run ID --stage NEXT[,NEXT...]
+  python3 scripts/run_pipeline.py [--db PATH] [--stage all|STAGE[,STAGE...]]
+                                  [--limit N | --sample N --seed S] [--run-id ID]
+  python3 scripts/run_pipeline.py [--db PATH] --continue-run ID --stage NEXT[,NEXT...] [--jobs N]
+
+--jobs N (Phase 13 D, default 1): programs CBMC, KLEE, the two replays and the dynamic stage
+analyse at once (their --workers; the static stage keeps its own). Each program still runs in
+its own container with config.SANDBOX_LIMITS (1 CPU, 2 GB), so N containers need N CPUs and up
+to 2N GB; the results do not depend on the order programs finish in, but time-bounded tools
+(AFL++ -V, CBMC and KLEE time limits) get less done when the machine is busy, so a different N
+can move programs near a limit (TIMEOUT, coverage). The manifest records N; compare runs made
+with the same N.
 
 --continue-run (trial 2 decision): the next stages of a finished run, on this machine, under
 the same run ID (e.g. probe,report on a Mac after static,formal,dynamic,matrix on Linux);
 see continue_run(). The run is then a full run when all its parts together ran every stage.
 """
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -69,6 +84,7 @@ import time
 from datetime import datetime, timezone
 
 import config
+import run_scope
 import sandbox
 
 STAGES = config.PIPELINE_STAGES
@@ -79,24 +95,29 @@ README = "README.md"
 
 # ---------------------------------------------------------------- steps
 
-def steps_for(stage, run_id, limit, seed_run=None, dynamic_run=None):
+def steps_for(stage, run_id, limit, seed_run=None, dynamic_run=None, redo=False, jobs=1):
     """[(script, [args])] of one stage. dynamic_run: the dynamic run the matrix must read
-    instead of the newest complete one (an incomplete --limit run of this pipeline)."""
-    lim = ["--limit", str(limit)] if limit else []
+    instead of the newest complete one (an incomplete --limit run of this pipeline). redo
+    (Phase 13 E): the stage is run again after an interruption; the LLM review then continues
+    its own run (--resume), keeping the answers it already has. jobs: programs analysed at once by
+    CBMC, KLEE, the replays and the dynamic stage (their --workers; static keeps its own)."""
+    lim = run_scope.args_of(limit)
     rid = ["--run-id", run_id]
+    w = ["--workers", str(jobs)]
     if stage == "static":
         return [("run_static.py", rid + lim), ("static_summary.py", [])]
     if stage == "formal":
-        return [("run_cbmc_batch.py", rid + lim), ("klee_runner.py", lim), ("replay_cbmc.py", lim),
-                ("replay_klee.py", lim), ("klee_seed_prep.py", lim), ("formal_summary.py", []),
+        return [("run_cbmc_batch.py", rid + lim + w), ("klee_runner.py", lim + w), ("replay_cbmc.py", lim + w),
+                ("replay_klee.py", lim + w), ("klee_seed_prep.py", lim), ("formal_summary.py", []),
                 ("run_calibration.py", rid)]
     if stage == "dynamic":
         seeds = ["--seed-run", seed_run] if seed_run else []
-        return [("run_dynamic.py", rid + lim + seeds), ("dynamic_summary.py", rid)]
+        return [("run_dynamic.py", rid + lim + seeds + w), ("dynamic_summary.py", rid)]
     if stage == "matrix":
         return [("build_pillar_matrix.py", rid + (["--dynamic-run", dynamic_run] if dynamic_run else []))]
     if stage == "probe":
-        return [("run_llm_review.py", rid + lim), ("llm_review_summary.py", rid)]
+        review = ["--resume", run_id] if redo else rid
+        return [("run_llm_review.py", review + lim), ("llm_review_summary.py", rid)]
     if stage == "report":
         return [(s, []) for s in ("compute_headline_metrics.py", "kappa_report.py", "final_corpus_table_pure.py",
                                   "coverage_violin.py", "upset_plot.py", "cwe_heatmap.py", "static_overlap.py",
@@ -435,7 +456,7 @@ def full_run_record(stages, limit, status, run_id):
     if list(stages) != list(STAGES):
         reasons.append(f"stages {', '.join(stages)}, not --stage all")
     if limit is not None:
-        reasons.append(f"limited run (--limit {limit})")
+        reasons.append(f"limited run ({run_scope.text(limit)})")
     if status != "OK":
         reasons.append(f"status {status}")
     report_inputs = None
@@ -448,7 +469,25 @@ def full_run_record(stages, limit, status, run_id):
     return not reasons, reasons, report_inputs
 
 
-def run(db_path, stages, limit=None, run_id=None):
+def scope_report(db_path, limit):
+    """{"scope_programs", "scope_composition", "scope_gaps"} of a limited run, printed."""
+    conn = config.connect(db_path, read_only=True)
+    try:
+        ids = run_scope.scope_ids(conn, limit)
+        comp, full = run_scope.composition(conn, ids), run_scope.composition(conn)
+    finally:
+        conn.close()
+    gaps = run_scope.coverage_gaps(comp, full)
+    for lang, rec in sorted(comp.items()):
+        tiers = "; ".join(f"{tc} {dict(sorted(t.items()))}" for tc, t in sorted(rec["tiers"].items()))
+        print(f"  scope {lang}: {rec['programs']} programs, {dict(sorted(rec['batches'].items()))}"
+              + (f"; tiers {tiers}" if tiers else ""))
+    for g in gaps:
+        print(f"WARNING: the scope does not cover {g}", file=sys.stderr)
+    return {"scope_programs": {k: v for k, v in sorted(ids.items())}, "scope_composition": comp, "scope_gaps": gaps}
+
+
+def run(db_path, stages, limit=None, run_id=None, jobs=1):
     db_path = os.path.abspath(db_path)
     problems = preflight(db_path, stages)
     if problems:
@@ -468,7 +507,7 @@ def run(db_path, stages, limit=None, run_id=None):
     env = dict(os.environ, CORPUS_DB=db_path, RESULTS_DIR=config.RESULTS_DIR, PYTHONUNBUFFERED="1",
                **{config.PIPELINE_RUN_ID_ENV: run_id})
 
-    print(f"Pipeline run {run_id}: stages {', '.join(stages)}" + (f", --limit {limit}" if limit else ""))
+    print(f"Pipeline run {run_id}: stages {', '.join(stages)}" + (f", {run_scope.text(limit)}" if limit else ""))
     print(f"Database: {db_path}")
     print("Recording database SHA-256, git state and tool versions ...")
     manifest = {
@@ -480,31 +519,121 @@ def run(db_path, stages, limit=None, run_id=None):
         "tools": {"host": host_tool_versions(), "images": image_versions(stages)},
         "config": config_snapshot(), "results_dir": config.RESULTS_DIR,
         "steps": [], "counts": {}, "stage_manifests": {},
+        "scope": run_scope.describe(limit), "stages_done": [], "jobs": jobs,
     }
+    if limit is not None:
+        manifest.update(scope_report(db_path, limit))
     write_manifest(manifest_path, manifest)
 
-    status = run_stages(manifest, manifest_path, stages, db_path, limit, run_id, run_dir, env)
-    return finish(manifest, manifest_path, stages, db_path, limit, run_id, status)
+    with run_lock(run_dir):                  # a new run directory: nobody else holds it
+        status = run_stages(manifest, manifest_path, stages, db_path, limit, run_id, run_dir, env, jobs=jobs)
+        return finish(manifest, manifest_path, stages, db_path, limit, run_id, status)
 
 
-def run_stages(manifest, manifest_path, stages, db_path, limit, run_id, run_dir, env, continuation=None):
-    """Run the steps of `stages`, appending each to manifest["steps"]; returns "OK" or "FAILED"."""
+SUSPENDED_EXIT = 75          # recorded as a step's exit code when the machine slept during it
+
+
+def suspend_clock():
+    """A clock that keeps counting while the machine is suspended (Linux CLOCK_BOOTTIME; the wall
+    clock elsewhere). Its advance minus time.monotonic()'s over a step is the time suspended."""
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.time()
+
+
+def stage_outputs(stage, run_id):
+    """Result directories a stage writes under its run ID (set aside before it is redone)."""
+    return {"static": [os.path.join(config.STATIC_RUNS_DIR, run_id)],
+            "formal": [config.formal_run_dir(run_id), os.path.join(config.RESULTS_DIR, "calibration", run_id)],
+            "dynamic": [config.dynamic_run_dir(run_id)]}.get(stage, [])
+
+
+def set_aside(stage, run_id, db_path):
+    """Before a stage is redone (Phase 13 E): its result directories of this run ID are renamed
+    <dir>.interrupted-<UTC time> (kept, not deleted), and for the dynamic stage this run's rows in
+    dynamic_function_results, dynamic_results and dynamic_runs are deleted (pipeline output written
+    as the stage went; static and formal replace their tables in one transaction at the end, so
+    an interruption leaves none of their rows). Human tables are never touched. Returns
+    {"set_aside": [[from, to]], "rows_deleted": {table: n}}."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    moved = []
+    for d in stage_outputs(stage, run_id):
+        if os.path.exists(d):
+            to = f"{d}.interrupted-{stamp}"
+            os.rename(d, to)
+            moved.append([os.path.relpath(d, config.RESULTS_DIR), os.path.relpath(to, config.RESULTS_DIR)])
+    deleted = {}
+    if stage == "dynamic":
+        conn = config.connect(db_path)
+        try:
+            have = _tables(conn)
+            with conn:
+                for t in ("dynamic_function_results", "dynamic_results", "dynamic_runs"):
+                    if t in have:
+                        deleted[t] = conn.execute(f"DELETE FROM {t} WHERE run_id = ?", (run_id,)).rowcount
+        finally:
+            conn.close()
+    for a, b in moved:
+        print(f"  set aside {a} -> {b}")
+    if any(deleted.values()):
+        print(f"  deleted this run's partial dynamic rows: {deleted}")
+    return {"set_aside": moved, "rows_deleted": deleted}
+
+
+@contextlib.contextmanager
+def run_lock(run_dir):
+    """Held while a pipeline process runs stages of the run in run_dir (an advisory lock on
+    run_dir/.pipeline.lock, released by the kernel when the process dies). Yields False when
+    another process holds it."""
+    fh = open(os.path.join(run_dir, ".pipeline.lock"), "a+")
+    try:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+    finally:
+        fh.close()
+
+
+def run_stages(manifest, manifest_path, stages, db_path, limit, run_id, run_dir, env, continuation=None,
+               redo=None, jobs=1):
+    """Run the steps of `stages`, appending each to manifest["steps"] and each stage that
+    finished to manifest["stages_done"]; returns "OK" or "FAILED". redo: the first stage is run
+    again after an interruption (Phase 13 E; its earlier output is set aside first)."""
     status = "OK"
+    done_before = list(manifest.get("stages_done") or [])
     for stage in stages:
-        seed_run = seed_run_for_dynamic(db_path, stages, run_id) if stage == "dynamic" else None
+        if redo is not None and stage == stages[0]:
+            redo.update(set_aside(stage, run_id, db_path))
+            write_manifest(manifest_path, manifest)
+        seed_run = (seed_run_for_dynamic(db_path, done_before + list(stages), run_id)
+                    if stage == "dynamic" else None)
         if stage == "dynamic":
             manifest["seed"]["dynamic_seed_run"] = seed_run
         dynamic_run = run_id if (stage == "matrix" and limit and "dynamic" in stages) else None
-        for script, args in steps_for(stage, run_id, limit, seed_run, dynamic_run):
+        for script, args in steps_for(stage, run_id, limit, seed_run, dynamic_run,
+                                      redo=redo is not None and stage == stages[0], jobs=jobs):
             cmd = [sys.executable, os.path.join(config.SCRIPTS_DIR, script)] + args
             print(f"\n{'=' * 75}\n[{stage}] {script} {' '.join(args)}\n{'=' * 75}", flush=True)
             step = {"stage": stage, "script": script, "args": args, "started_at": now()}
             if continuation is not None:
                 step["continuation"] = continuation          # index into manifest["continuations"]
             report = os.path.join(run_dir, "sandbox", f"{len(manifest['steps']):02d}_{script}.json")
-            t0 = time.monotonic()
+            t0, s0 = time.monotonic(), suspend_clock()
             code = subprocess.run(cmd, env=dict(env, **{config.SANDBOX_REPORT_ENV: report})).returncode
-            step.update(finished_at=now(), seconds=round(time.monotonic() - t0, 1), exit_code=code)
+            awake = time.monotonic() - t0
+            step.update(finished_at=now(), seconds=round(awake, 1), exit_code=code)
+            suspended = round(max(0.0, (suspend_clock() - s0) - awake), 1)
+            if suspended > config.PIPELINE_SUSPEND_TOLERANCE_SECONDS:
+                step["suspended_seconds"] = suspended
+                if stage in config.PIPELINE_TIMED_STAGES and code == 0:
+                    code = step["exit_code"] = SUSPENDED_EXIT
+                    print(f"ERROR: the machine was suspended for {suspended:.0f} s during {script}: its time "
+                          f"limits and fuzzing budgets do not hold. Redo the stage with --continue-run {run_id} "
+                          f"--stage {','.join(STAGES[STAGES.index(stage):len(done_before) + len(stages)])}.",
+                          file=sys.stderr)
             if os.path.exists(report):
                 with open(report, encoding="utf-8") as f:
                     step["sandbox"] = json.load(f)       # retry / error counts (Linux fix 7)
@@ -522,6 +651,10 @@ def run_stages(manifest, manifest_path, stages, db_path, limit, run_id, run_dir,
             manifest["counts"][stage] = {"error": f"counts not available after the failed step: {e}"}
         if status != "OK":
             break
+        manifest.setdefault("stages_done", list(done_before))
+        manifest["stages_done"].append(stage)
+        done_before.append(stage)
+        write_manifest(manifest_path, manifest)
     return status
 
 
@@ -546,28 +679,47 @@ def finish(manifest, manifest_path, stages, db_path, limit, run_id, status):
     return 1
 
 
-def continuation_problems(pm, stages, db_sha):
-    """Why a finished pipeline run (its manifest pm) may not be continued with `stages` on this
-    database (SHA-256 db_sha); empty when it may."""
+def stages_done(pm):
+    """Stages of a run that finished (manifest "stages_done"; a manifest from before Phase 13 E
+    without it: all its stages when the run ended OK, else None: unknown)."""
+    if "stages_done" in pm:
+        return list(pm["stages_done"])
+    return list(pm.get("stages") or []) if pm.get("status") == "OK" else None
+
+
+def continuation_problems(pm, stages, db_sha, interrupted=False):
+    """Why a pipeline run (its manifest pm) may not be continued with `stages` on this database
+    (SHA-256 db_sha); empty when it may. A run that ended OK continues with its next stages. A run
+    whose last part FAILED, or was interrupted (interrupted: status RUNNING and no process holds
+    its lock; the terminal closed, the machine was switched off, the process was killed), is
+    continued by redoing the stage that did not finish, then the next ones (Phase 13 E)."""
     problems = []
-    done = list(pm.get("stages") or [])
-    if pm.get("status") != "OK" or pm.get("failed_step"):
-        problems.append(f"run {pm.get('run_id')} has status {pm.get('status')}"
-                        + (f" (failed step {pm['failed_step']})" if pm.get("failed_step") else ""))
+    status = pm.get("status")
+    done = stages_done(pm)
+    if status == "RUNNING" and not interrupted:
+        problems.append(f"run {pm.get('run_id')} is still running")
+    elif status not in ("OK", "FAILED", "RUNNING"):
+        problems.append(f"run {pm.get('run_id')} has status {status}")
     if pm.get("limit") is not None:
         problems.append(f"run {pm.get('run_id')} is a limited run (--limit {pm['limit']})")
-    if done != list(STAGES[:len(done)]):
+    if done is None:
+        problems.append(f"run {pm.get('run_id')} has status {status}"
+                        + (f" (failed step {pm['failed_step']})" if pm.get("failed_step") else "")
+                        + " and its manifest does not say which stages finished (written before Phase 13 E): "
+                          "start a new run")
+    elif done != list(STAGES[:len(done)]):
         problems.append(f"run {pm.get('run_id')} ran stages {done}, not the first stages in order")
     elif list(stages) != list(STAGES[len(done):len(done) + len(stages)]) or not stages:
-        problems.append(f"stages {stages} do not follow on from {done}: the next stages are "
+        what = "the stage to redo and the next ones are" if status != "OK" else "the next stages are"
+        problems.append(f"stages {stages} do not follow on from {done}: {what} "
                         f"{list(STAGES[len(done):])}, in that order")
-    if (pm.get("database") or {}).get("sha256_at_end") != db_sha:
+    if not (status == "RUNNING" and interrupted) and (pm.get("database") or {}).get("sha256_at_end") != db_sha:
         problems.append("this database is not the one the run ended with (SHA-256 differs from the manifest's "
                         "database.sha256_at_end): copy the database unchanged after the run")
     return problems
 
 
-def continue_run(db_path, stages, run_id):
+def continue_run(db_path, stages, run_id, jobs=1):
     """Run the remaining stages of an earlier pipeline run, on this machine, under the same run
     ID (phase 11 trial 2 decision: static, formal, dynamic and matrix on the Linux machine, the
     database and results/ copied to the Mac, the LLM review and report there). The steps are
@@ -584,13 +736,33 @@ def continue_run(db_path, stages, run_id):
         return 2
     with open(manifest_path, encoding="utf-8") as f:
         manifest = json.load(f)
+    with run_lock(run_dir) as free:
+        if not free:
+            print(f"REFUSED: another pipeline process is running stages of run {run_id} now; nothing was "
+                  f"run or written.", file=sys.stderr)
+            return 2
+        return _continue_locked(db_path, stages, run_id, run_dir, manifest_path, manifest, jobs)
+
+
+def _continue_locked(db_path, stages, run_id, run_dir, manifest_path, manifest, jobs=1):
     db_sha = file_sha256(db_path) if os.path.isfile(db_path) else None
-    problems = continuation_problems(manifest, stages, db_sha) + preflight(db_path, stages)
+    interrupted = manifest.get("status") == "RUNNING"          # we hold the lock: its process is gone
+    problems = continuation_problems(manifest, stages, db_sha, interrupted) + preflight(db_path, stages)
     if problems:
         print(f"REFUSED: run {run_id} was not continued; nothing was run or written.", file=sys.stderr)
         for p in problems:
             print(f"  - {p}", file=sys.stderr)
         return 2
+    done = stages_done(manifest)
+    redo = None
+    if manifest.get("status") != "OK":
+        redo = {"stage": stages[0], "previous_status": "INTERRUPTED" if interrupted else manifest["status"],
+                "failed_step": manifest.get("failed_step"),
+                "database_check": ("skipped: the interrupted part never recorded the database's end state"
+                                   if interrupted else "the database is the one the failed part ended with")}
+        for c in manifest.get("continuations") or []:
+            if c.get("status") == "RUNNING":
+                c["status"] = "INTERRUPTED"
     first = (manifest.get("tools") or {}).get("host") or {}
     here = machine()
     before = first.get("machine") or {}
@@ -600,18 +772,24 @@ def continue_run(db_path, stages, run_id):
             "first_part_machine": before or {"platform": first.get("platform")},
             "tools": {"host": host_tool_versions(), "images": image_versions(stages)},
             "git": git_state(), "database": {"path": db_path, "sha256_at_start": db_sha, "sha256_at_end": None},
-            "status": "RUNNING"}
+            "status": "RUNNING", "jobs": jobs}
+    if redo is not None:
+        part["redo"] = redo
     manifest.setdefault("continuations", []).append(part)
     index = len(manifest["continuations"]) - 1
-    all_stages = list(manifest["stages"]) + list(stages)
-    manifest.update(status="RUNNING", stages=all_stages, finished_at=None, full_run=False,
-                    full_run_reasons=["run not finished"])
+    all_stages = done + list(stages)
+    manifest.update(status="RUNNING", stages=all_stages, stages_done=done, finished_at=None, full_run=False,
+                    full_run_reasons=["run not finished"], failed_step=None)
     write_manifest(manifest_path, manifest)
     print(f"Continuing pipeline run {run_id}: stages {', '.join(stages)} on {here['hostname']} "
           f"({'a different machine' if part['different_machine'] else 'the same machine'})")
     env = dict(os.environ, CORPUS_DB=db_path, RESULTS_DIR=config.RESULTS_DIR, PYTHONUNBUFFERED="1",
                **{config.PIPELINE_RUN_ID_ENV: run_id})
-    status = run_stages(manifest, manifest_path, stages, db_path, None, run_id, run_dir, env, continuation=index)
+    if redo is not None:
+        print(f"Redoing stage {redo['stage']} (the previous part was {redo['previous_status']}); its earlier "
+              f"output is set aside.")
+    status = run_stages(manifest, manifest_path, stages, db_path, None, run_id, run_dir, env, continuation=index,
+                        redo=redo, jobs=jobs)
     part.update(status=status, finished_at=now(), database=dict(part["database"], sha256_at_end=file_sha256(db_path)))
     manifest["database"]["path_continued"] = db_path
     return finish(manifest, manifest_path, all_stages, db_path, None, run_id, status)
@@ -622,6 +800,9 @@ def main(argv=None):
     ap.add_argument("--db", default=config.CORPUS_DB, help="database path (default: CORPUS_DB)")
     ap.add_argument("--stage", default="all", help=f"'all' or a comma-separated subset of {','.join(STAGES)}")
     ap.add_argument("--limit", type=int, default=None, help="first N programs per language of the analysis set, the same in every step (smoke test)")
+    run_scope.add_arguments(ap)
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="programs analysed at once by CBMC, KLEE, the replays and the dynamic stage (default 1)")
     ap.add_argument("--run-id", default=None, help="default: UTC start time, e.g. 20261208T101500Z")
     ap.add_argument("--continue-run", default=None, metavar="RUN_ID",
                     help="run the next stages (--stage) of this finished run under its run ID, on this machine "
@@ -629,11 +810,14 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.limit is not None and a.limit < 1:
         sys.exit("ERROR: --limit must be at least 1.")
+    if a.jobs < 1 or a.jobs > config.PIPELINE_MAX_JOBS:
+        ap.error(f"--jobs must be between 1 and {config.PIPELINE_MAX_JOBS}")
     if a.continue_run:
-        if a.limit is not None or a.run_id or a.stage.strip() == "all":
-            ap.error("--continue-run takes --stage with the remaining stages only (no --limit, --run-id or 'all')")
-        return continue_run(a.db, parse_stages(a.stage), a.continue_run)
-    return run(a.db, parse_stages(a.stage), limit=a.limit, run_id=a.run_id)
+        if a.limit is not None or a.sample is not None or a.seed is not None or a.run_id or a.stage.strip() == "all":
+            ap.error("--continue-run takes --stage with the remaining stages only "
+                     "(no --limit, --sample, --seed, --run-id or 'all')")
+        return continue_run(a.db, parse_stages(a.stage), a.continue_run, jobs=a.jobs)
+    return run(a.db, parse_stages(a.stage), limit=run_scope.from_args(a, ap), run_id=a.run_id, jobs=a.jobs)
 
 
 if __name__ == "__main__":

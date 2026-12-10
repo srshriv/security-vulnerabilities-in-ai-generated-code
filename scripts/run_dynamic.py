@@ -1271,7 +1271,9 @@ def main(argv=None):
     ap.add_argument("--run-id", help="default: UTC start time, e.g. 20261208T101500Z")
     ap.add_argument("--fuzz-seconds", type=int, default=config.DYNAMIC_AFL_SECONDS, help="afl-fuzz -V")
     ap.add_argument("--seed-run", help="formal run whose KLEE seeds (klee_seed_prep.py) are used")
+    run_scope.add_arguments(ap)
     a = ap.parse_args(argv)
+    a.limit = run_scope.from_args(a, ap)
     if a.fuzz_seconds <= 0:
         sys.exit("ERROR: --fuzz-seconds must be positive.")
 
@@ -1348,7 +1350,7 @@ def main(argv=None):
     manifest = {
         "run_id": run_id, "step": "dynamic", "database": os.path.abspath(a.db),
         "started_at": started.isoformat(), "finished_at": finished.isoformat(),
-        "languages": list(languages), "limit": a.limit, "complete": bool(complete),
+        "languages": list(languages), "limit": a.limit, "scope": run_scope.describe(a.limit), "complete": bool(complete),
         "seed_run": a.seed_run, "tools": tools, "status_counts": by_lang, "sandbox_errors": sandbox_errors,
         # Phase 11.5c: Python programs run with their project snapshot importable (read-only)
         "python_project_snapshots": {"staging_db": config.COLLECTION_STAGING_DB,

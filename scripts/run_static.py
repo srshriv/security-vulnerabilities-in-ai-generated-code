@@ -866,7 +866,9 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, help="first N programs per language (run_scope.py; smoke test)")
     ap.add_argument("--workers", type=int, default=4, help="parallel per-file tool runs")
     ap.add_argument("--run-id", help="default: UTC start time, e.g. 20261208T101500Z")
+    run_scope.add_arguments(ap)
     a = ap.parse_args(argv)
+    a.limit = run_scope.from_args(a, ap)
 
     started = datetime.now(timezone.utc)
     run_id = a.run_id or started.strftime("%Y%m%dT%H%M%SZ")
@@ -960,7 +962,7 @@ def main(argv=None):
     manifest = {
         "run_id": run_id, "database": os.path.abspath(a.db),
         "started_at": started.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat(),
-        "limit": a.limit, "programs": len(programs),
+        "limit": a.limit, "scope": run_scope.describe(a.limit), "programs": len(programs),
         "programs_per_language": {l: sum(1 for p in programs if p[1] == l) for l in languages},
         "tools": tools, "tools_c_sandbox": tools_c, "status_counts": status_counts, "batch_runs_ok": batch_ok,
         "semgrep_rules": semgrep_rules.manifest_record(semgrep_rule_sets) if semgrep_rule_sets else None,

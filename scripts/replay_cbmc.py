@@ -335,7 +335,9 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, help="first N programs of the analysis set per language (run_scope.py; smoke test)")
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--replace", action="store_true", help="discard earlier replay results of this run")
+    run_scope.add_arguments(ap)
     a = ap.parse_args(argv)
+    a.limit = run_scope.from_args(a, ap)
     sandbox.reset_stats()
 
     started = datetime.now(timezone.utc)
@@ -373,7 +375,7 @@ def main(argv=None):
     budget = sandbox.report_budget("replay")
     with open(os.path.join(root, "manifest.json"), "w") as f:
         json.dump({"run_id": run_id, "step": "replay", "started_at": started.isoformat(),
-                   "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit,
+                   "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit, "scope": run_scope.describe(a.limit),
                    "sat_programs": len(progs), "tools": tools, "status_counts": counts,
                    "adapted_input_status_counts": adapted_counts,
                    "adapted_input_status_counts_by_kind": kind_counts,

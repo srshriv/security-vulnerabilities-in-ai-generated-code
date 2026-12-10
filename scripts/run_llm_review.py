@@ -583,7 +583,9 @@ def main():
     ap.add_argument("--limit", type=int, default=None, help="only the sampled programs among the first N per language of the analysis set (run_scope.py); run incomplete")
     ap.add_argument("--run-id", default=None, help="ID of a new run (default: review-<UTC time>)")
     ap.add_argument("--resume", default=None, metavar="RUN_ID", help="continue an existing run")
+    run_scope.add_arguments(ap)
     a = ap.parse_args()
+    a.limit = run_scope.from_args(a, ap)
     if a.db:
         config.CORPUS_DB = os.path.abspath(a.db)
     if a.resume and a.run_id:

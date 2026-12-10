@@ -68,7 +68,7 @@ def test_every_step_script_exists_and_run_ids_are_passed():
     steps = dict(rp.steps_for("static", "R9", 5))
     assert steps["run_static.py"] == ["--run-id", "R9", "--limit", "5"]
     assert dict(rp.steps_for("dynamic", "R9", None, seed_run="F1"))["run_dynamic.py"] == \
-        ["--run-id", "R9", "--seed-run", "F1"]
+        ["--run-id", "R9", "--seed-run", "F1", "--workers", "1"]       # Phase 13 D: --jobs (default 1)
     assert dict(rp.steps_for("matrix", "R9", 5, dynamic_run="R9"))["build_pillar_matrix.py"] == \
         ["--run-id", "R9", "--dynamic-run", "R9"]
     assert dict(rp.steps_for("matrix", "R9", None))["build_pillar_matrix.py"] == ["--run-id", "R9"]

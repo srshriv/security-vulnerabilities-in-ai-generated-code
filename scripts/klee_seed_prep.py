@@ -114,7 +114,9 @@ def main(argv=None):
     ap.add_argument("--db", default=config.CORPUS_DB)
     ap.add_argument("--limit", type=int, help="first N programs of the analysis set per language (run_scope.py; smoke test)")
     ap.add_argument("--replace", action="store_true", help="discard seeds written earlier for this run")
+    run_scope.add_arguments(ap)
     a = ap.parse_args(argv)
+    a.limit = run_scope.from_args(a, ap)
 
     conn = config.connect(a.db, read_only=True)
     run_id = fc.current_run(conn)

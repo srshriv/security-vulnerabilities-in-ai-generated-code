@@ -287,7 +287,9 @@ def main(argv=None):
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--replace", action="store_true",
                     help="discard KLEE results and output of this formal run and run KLEE again")
+    run_scope.add_arguments(ap)
     a = ap.parse_args(argv)
+    a.limit = run_scope.from_args(a, ap)
     sandbox.reset_stats()
 
     started = datetime.now(timezone.utc)
@@ -322,7 +324,7 @@ def main(argv=None):
     sandbox_errors = sum(r["sandbox_errors"] for r in results)
     budget = sandbox.report_budget("klee")
     manifest = {"run_id": run_id, "step": "klee", "started_at": started.isoformat(),
-                "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit,
+                "finished_at": datetime.now(timezone.utc).isoformat(), "limit": a.limit, "scope": run_scope.describe(a.limit),
                 "programs": len(progs), "tools": tools, "status_counts": counts,
                 "build_tiers_clang13": c_build.tier_counts(builds.values(), "clang13"),
                 "sandbox_errors": sandbox_errors, "sandbox": budget,

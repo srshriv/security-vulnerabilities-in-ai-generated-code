@@ -888,6 +888,16 @@ RUN_MANIFEST = os.path.join(RESULTS_DIR, "run_manifest.json")
 # records "full_run"; the report outputs record "full_run" with the reasons when it is false
 # and print a warning (run_manifest.full_run_status()).
 PIPELINE_STAGES = ("static", "formal", "dynamic", "matrix", "probe", "report")
+# Phase 13 E: a step during which the machine was suspended for longer than this (CLOCK_BOOTTIME
+# minus CLOCK_MONOTONIC on Linux) is recorded with suspended_seconds; in the timed stages (time
+# limits inside the sandbox, AFL++ -V budgets: wall clock that runs on through a suspension) the
+# step then fails, so the stage is redone with --continue-run rather than kept with false
+# TIMEOUTs and short fuzzing.
+PIPELINE_SUSPEND_TOLERANCE_SECONDS = 60
+PIPELINE_TIMED_STAGES = ("static", "formal", "dynamic")
+# --jobs of run_pipeline.py (Phase 13 D): at most this many programs at once. Each container has
+# SANDBOX_LIMITS (1 CPU, 2 GB, no swap): 6 x 2 GB stays inside a 15 GB machine with room for the host.
+PIPELINE_MAX_JOBS = 6
 # Set by run_pipeline.py for its steps: the report may then accept its own pipeline run
 # while that run is still RUNNING (the report is its last stage).
 PIPELINE_RUN_ID_ENV = "VULN_STUDY_PIPELINE_RUN_ID"
