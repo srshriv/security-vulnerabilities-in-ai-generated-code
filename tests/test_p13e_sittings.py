@@ -193,7 +193,7 @@ def test_no_suspension_is_recorded_for_an_ordinary_step(fake_steps):
 
 
 def test_probe_redo_resumes_the_review_run():
-    assert rp.steps_for("probe", "R1", None, redo=True)[0] == ("run_llm_review.py", ["--resume", "R1"])
+    assert rp.steps_for("probe", "R1", None, redo=True)[0] == ("run_llm_review.py", ["--run-id", "R1", "--resume-if-exists"])
     assert rp.steps_for("probe", "R1", None)[0] == ("run_llm_review.py", ["--run-id", "R1"])
 
 

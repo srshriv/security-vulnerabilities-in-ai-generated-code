@@ -99,7 +99,7 @@ def steps_for(stage, run_id, limit, seed_run=None, dynamic_run=None, redo=False,
     """[(script, [args])] of one stage. dynamic_run: the dynamic run the matrix must read
     instead of the newest complete one (an incomplete --limit run of this pipeline). redo
     (Phase 13 E): the stage is run again after an interruption; the LLM review then continues
-    its own run (--resume), keeping the answers it already has. jobs: programs analysed at once by
+    its own run (--run-id ID --resume-if-exists), keeping the answers it already has. jobs: programs analysed at once by
     CBMC, KLEE, the replays and the dynamic stage (their --workers; static keeps its own)."""
     lim = run_scope.args_of(limit)
     rid = ["--run-id", run_id]
@@ -116,7 +116,9 @@ def steps_for(stage, run_id, limit, seed_run=None, dynamic_run=None, redo=False,
     if stage == "matrix":
         return [("build_pillar_matrix.py", rid + (["--dynamic-run", dynamic_run] if dynamic_run else []))]
     if stage == "probe":
-        review = ["--resume", run_id] if redo else rid
+        # redo: resume the review run, or start it when the earlier attempt stopped before it
+        # began (e.g. the model check failed)
+        review = rid + ["--resume-if-exists"] if redo else rid
         return [("run_llm_review.py", review + lim), ("llm_review_summary.py", rid)]
     if stage == "report":
         return [(s, []) for s in ("compute_headline_metrics.py", "kappa_report.py", "final_corpus_table_pure.py",

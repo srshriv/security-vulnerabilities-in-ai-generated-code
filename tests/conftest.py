@@ -38,3 +38,27 @@ def full_db(fixture_db_path, tmp_path):
     dst = tmp_path / "test_corpus.db"
     shutil.copyfile(fixture_db_path, dst)
     return dst
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    """For the LLM review tests (pytestmark usefixtures): no request may reach the network; every
+    requests call or non-local connection fails loudly unless the test replaced the HTTP layer it
+    uses (run_llm_review.http_post / http_get). Not autouse: the real-tool tests (e.g. the static C
+    image test, which downloads Semgrep rules) reach the network on purpose."""
+    import socket
+    real_connect = socket.socket.connect
+
+    def connect(self, address):
+        if isinstance(address, tuple) and address and address[0] not in ("127.0.0.1", "localhost", "::1"):
+            raise AssertionError(f"test tried a network connection to {address}")
+        return real_connect(self, address)
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    try:
+        import requests.sessions
+    except ImportError:
+        return
+
+    def refuse(self, method, url, *a, **k):
+        raise AssertionError(f"test tried a real HTTP request: {method} {url}")
+    monkeypatch.setattr(requests.sessions.Session, "request", refuse)

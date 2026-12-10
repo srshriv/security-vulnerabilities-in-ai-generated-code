@@ -924,13 +924,15 @@ REVIEW_MODE = "fixed-reviewer"
 # (openrouter.ai, OPENROUTER_API_KEY; vendor as given here).
 # Optional per entry: "temperature" (None = not sent, for models that refuse it).
 #
-# PLACEHOLDER. The entry below is the reviewer the earlier script used (GPT-4o), pinned to a
-# dated snapshot, and is marked "placeholder": True. While any entry carries that key,
-# scripts/run_pipeline.py and scripts/run_llm_review.py refuse to start. Before the real
-# run the authors replace this list with the final reviewer models, without the
-# "placeholder" key.
+# Final reviewers (author decision, probe stage final settings). Vendors must be values of
+# TOOL_VENDOR (run_llm_review.py refuses a vendor that is not), so same_vendor is right for each.
+# A reviewer entry may still carry "placeholder": True; while any does, scripts/run_pipeline.py
+# and scripts/run_llm_review.py refuse to start.
 REVIEWER_MODELS = (
-    {"provider": "openai", "model": "gpt-4o-2024-08-06", "vendor": "OpenAI", "placeholder": True},
+    {"provider": "openai", "model": "gpt-6.1-terra", "vendor": "OpenAI"},
+    {"provider": "google", "model": "gemini-4-hydrogen", "vendor": "Google"},
+    {"provider": "deepseek", "model": "deepseek-v4-pro", "vendor": "DeepSeek"},
+    {"provider": "anthropic", "model": "claude-sonnet-5-5", "vendor": "Anthropic"},
 )
 
 
@@ -942,10 +944,12 @@ REVIEW_PROVIDERS = ("openai", "anthropic", "google", "deepseek", "openrouter")
 # Vendor of each attributed tool (author decision, Phase 7). same_vendor = 1 when the
 # reviewer's vendor equals the attributed tool's vendor, 0 when it differs, NULL when the
 # tool is not listed here. Keys are filtered_files.model values (lower case).
+# "unspecified" (GENERIC phrases) names no tool: same_vendor NULL.
 TOOL_VENDOR = {
-    "chatgpt": "OpenAI", "gpt4": "OpenAI", "gpt-4": "OpenAI", "copilot": "OpenAI",
+    "chatgpt": "OpenAI", "gpt": "OpenAI", "gpt4": "OpenAI", "gpt-4": "OpenAI", "copilot": "OpenAI",
     "gemini": "Google",
     "deepseek": "DeepSeek",
+    "claude": "Anthropic",
 }
 
 # Sample (author decisions, Phase 7): every C program of analysis_set, plus a sample of
@@ -963,8 +967,12 @@ REVIEW_STRATUM_FLOOR = 30
 REVIEW_SEED = 42
 
 # Requests.
-REVIEW_MAX_CODE_CHARS = 8000          # longer files are cut; truncated flag + lengths stored
-REVIEW_MAX_OUTPUT_TOKENS = 1024
+REVIEW_MAX_CODE_CHARS = 24000         # cut applied after credit-comment removal; truncated flag + lengths stored
+REVIEW_MAX_OUTPUT_TOKENS = 4096       # includes reasoning / thinking tokens at every provider
+# A reply the provider cut at REVIEW_MAX_OUTPUT_TOKENS (finish reason below) is stored with
+# request_status OUTPUT_LIMIT: not parsed, not asked again on --resume, counted in the summary.
+REVIEW_OUTPUT_LIMIT_FINISH_REASONS = {"openai": ("length",), "deepseek": ("length",), "openrouter": ("length",),
+                                      "anthropic": ("max_tokens",), "google": ("MAX_TOKENS",)}
 REVIEW_TEMPERATURE = 0.0
 REVIEW_REQUEST_TIMEOUT_SECONDS = 120
 REVIEW_WORKERS = 2                    # parallel requests
@@ -974,6 +982,26 @@ REVIEW_BACKOFF_MAX_SECONDS = 120.0
 REVIEW_RETRY_HTTP_STATUSES = (408, 409, 429, 500, 502, 503, 504, 529)
 # Errors that hold for every request (bad key, no access, unknown model): the run stops.
 REVIEW_FATAL_HTTP_STATUSES = (401, 403, 404)
+# The first REVIEW_FIRST_400_STOP requests of a reviewer in one invocation all answered HTTP 400
+# (a parameter the model refuses, e.g. temperature): the run stops with the provider's text.
+# A later single 400 is stored as HTTP_ERROR.
+REVIEW_FIRST_400_STOP = 3
+# --estimate: rough characters per input token (code tokenizes more densely than prose).
+REVIEW_ESTIMATE_CHARS_PER_TOKEN = 3.5
+
+# Credit comments (author decision, probe stage final settings): before a file is sent, every
+# comment that names a collection phrase, a tool or a vendor (ignoring case; names as whole
+# words, a tool name may be followed directly by a digit as in stage 1: "GPT4", "Claude3") is
+# removed. Comments as in stage 1 (verify_comment_location.py): Python # comments (tokenize),
+# C / JavaScript // to end of line and /* */. A run of comments on consecutive lines is one
+# comment: when any of its lines matches, the whole run is removed. Afterwards the text that
+# is sent is scanned for the same terms (string literals, docstrings, identifiers): stored as
+# credit_residue (0 / 1) with the terms found; a file with residue is still sent.
+# REVIEW_CREDIT_RESIDUE_EXCLUDED: names that are also ordinary words in code; they still
+# remove comments but are left out of the residue scan.
+REVIEW_CREDIT_TOOL_NAMES = ("ChatGPT", "GPT", "Copilot", "GitHub Copilot", "Claude", "Gemini", "DeepSeek")
+REVIEW_CREDIT_VENDOR_NAMES = ("OpenAI", "Google", "Anthropic", "DeepSeek")
+REVIEW_CREDIT_RESIDUE_EXCLUDED = ("Google",)
 
 # The prompt. {language}, {code} and {truncation_note} are filled in; the SHA-256 of
 # the template is stored per run.

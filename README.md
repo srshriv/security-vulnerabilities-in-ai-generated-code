@@ -299,8 +299,9 @@ python3 scripts/run_pipeline.py --stage all
 #    language estimate the full run's stage times.
 ```
 
-Before step 7: set the final reviewer models in `scripts/config.py` (`REVIEWER_MODELS`,
-remove the `"placeholder"` key), put the API keys in place, add the calibration files
+Before step 7: the final reviewer models are set in `scripts/config.py` (`REVIEWER_MODELS`);
+check them with `python3 scripts/run_llm_review.py --check-models` and price the run with
+`--estimate` (no network). Put the API keys in place, add the calibration files
 (below) if they are to be part of the run, and run the pipeline once on the fixture
 database. If a run fails or is interrupted, fix the cause and continue it with
 `python3 scripts/run_pipeline.py --continue-run RUN_ID --stage <the stage that did not finish>,...`
@@ -647,7 +648,22 @@ a product), so this measures how an LLM reviewer judges the code. Sample: every 
 plus 300 Python and 300 JavaScript programs stratified by attributed tool (proportional,
 floor 30 per tool, seed 42), saved per run. No fallback to another model or provider;
 retries with backoff on the same model; every row stores the exact model ID, provider,
-vendor, timestamps, the whole reply, parse status and truncation. Ground truth, reported
+vendor, timestamps, the whole reply, parse status and truncation.
+
+Before a file is sent, every comment that names a collection phrase, a tool or a vendor is
+removed (`credit_comments.py`, stage-1 comment rules; a run of full-line comments on
+consecutive lines counts as one comment). The text left is cut at 24,000 characters, and
+the text sent is scanned for the same terms (`credit_residue`, with the terms found; "Google"
+is left out of this scan because it is an ordinary word in code). Files with residue are
+still sent. The output limit is 4,096 tokens, reasoning included; a reply cut there is stored
+as `OUTPUT_LIMIT` (not parsed, not asked again). `finish_reason`, `input_tokens` and
+`output_tokens` are stored per row. Each reviewer's model ID is checked against its
+provider's model list before anything is written (`--check-models` does only this). The
+first 3 requests of a reviewer all answering HTTP 400 stop the run with the provider's text.
+`--estimate` prints programs, calls, characters and estimated input tokens per reviewer
+without network; `--max-calls N` stops after N calls (`--resume` continues). The summary
+reports overconfidence also over programs sent whole, and per vendor relation with and
+without the rows with credit residue. Ground truth, reported
 separately: strong = C programs `CONFIRMED`; weak = statically flagged (main setting). The
 negative groups are labelled "no evidence found", never "secure". Overconfident = SAFE with
 confidence >= 0.8 on a program with evidence; ECE and Brier from the stated confidence.

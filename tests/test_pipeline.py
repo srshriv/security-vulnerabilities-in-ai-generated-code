@@ -102,9 +102,13 @@ def test_refuses_placeholder_reviewer_models(ready, monkeypatch, capsys):
     assert not any("placeholder" in p for p in rp.preflight(str(db), ["matrix"]))
 
 
-def test_shipped_config_still_holds_the_placeholder():
-    """The authors replace it before the real run; until then the pipeline refuses."""
-    assert config.reviewer_models_placeholder() == ["gpt-4o-2024-08-06"]
+def test_shipped_config_holds_the_final_reviewers():
+    """Probe stage final settings: four reviewers, no placeholder, every vendor a TOOL_VENDOR vendor."""
+    assert config.reviewer_models_placeholder() == []
+    assert [(m["provider"], m["model"], m["vendor"]) for m in config.REVIEWER_MODELS] == [
+        ("openai", "gpt-6.1-terra", "OpenAI"), ("google", "gemini-4-hydrogen", "Google"),
+        ("deepseek", "deepseek-v4-pro", "DeepSeek"), ("anthropic", "claude-sonnet-5-5", "Anthropic")]
+    assert {m["vendor"] for m in config.REVIEWER_MODELS} <= set(config.TOOL_VENDOR.values())
 
 
 @pytest.mark.parametrize("state", ["missing", "empty"])
@@ -155,7 +159,7 @@ def test_refuses_missing_api_key(ready, monkeypatch):
 
 
 def test_cli_refusal_exit_status(tmp_path):
-    """The real config (placeholder) and a database without final_labels: exit 2."""
+    """A database without final_labels: exit 2."""
     db = tmp_path / "x.db"
     sqlite3.connect(db).close()
     r = subprocess.run([sys.executable, os.path.join(SCRIPTS, "run_pipeline.py"), "--db", str(db),

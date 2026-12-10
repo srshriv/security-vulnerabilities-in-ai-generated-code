@@ -539,9 +539,16 @@ CREATE TABLE IF NOT EXISTS llm_review_sample (
 --   reviewer_model: exact API model ID requested; reviewer_model_reported: model named in
 --     the reply; reviewer_provider / reviewer_vendor as in config.REVIEWER_MODELS.
 --   same_vendor: 1 / 0 (config.TOOL_VENDOR), NULL when the attributed tool has no vendor.
---   code_chars: length of the file; sent_chars: characters sent; truncated: 1 when cut.
---   request_status: ANSWERED (reply text received), NO_TEXT (HTTP 200 without text),
---     HTTP_ERROR, NETWORK_ERROR (after attempts tries). http_status of the last attempt.
+--   original_chars: length of the file; credit_comments_removed: credit comments removed
+--     before sending (credit_comments.py); code_chars: length after the removal; sent_chars:
+--     characters sent (cut at config.REVIEW_MAX_CODE_CHARS after the removal); truncated: 1
+--     when cut. credit_residue: 1 when the text sent still names a credit term (JSON list in
+--     credit_residue_terms), 0 otherwise; such files are still sent.
+--   request_status: ANSWERED (reply text received), OUTPUT_LIMIT (reply cut at
+--     config.REVIEW_MAX_OUTPUT_TOKENS: not parsed, not asked again), NO_TEXT (HTTP 200
+--     without text), HTTP_ERROR, NETWORK_ERROR (after attempts tries). http_status of the
+--     last attempt. finish_reason, input_tokens, output_tokens (reasoning / thinking
+--     included) as the provider reported them.
 --   response_text: the reply text, whole; response_raw: the last HTTP body, whole.
 --   parse_status (answered rows): PARSED (verdict and confidence in [0, 1]), VERDICT_ONLY,
 --     UNPARSEABLE; parse_detail says why. verdict: SAFE / VULNERABLE; confidence: as stated.
@@ -561,6 +568,10 @@ CREATE TABLE IF NOT EXISTS llm_review (
     code_chars INTEGER,
     sent_chars INTEGER,
     truncated INTEGER,
+    original_chars INTEGER,
+    credit_comments_removed INTEGER,
+    credit_residue INTEGER,
+    credit_residue_terms TEXT,
     request_status TEXT NOT NULL,
     http_status INTEGER,
     attempts INTEGER,
@@ -572,7 +583,10 @@ CREATE TABLE IF NOT EXISTS llm_review (
     verdict TEXT,
     confidence REAL,
     requested_at TEXT,
-    answered_at TEXT
+    answered_at TEXT,
+    finish_reason TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER
 );
 
 -- Human decision tables. Written only by rater_tool.py and attrib.py.

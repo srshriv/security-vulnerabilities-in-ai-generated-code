@@ -24,6 +24,8 @@ import metrics
 import run_llm_review as rlr
 from test_matrix import populate
 
+pytestmark = pytest.mark.usefixtures("no_network")
+
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(REPO, "scripts")
 
@@ -79,6 +81,23 @@ class Server:
         return out
 
 
+class Models:
+    """Fake model lists (GET). Lists every model of config.REVIEWER_MODELS at call time except
+    `missing`; status: HTTP status of every answer."""
+
+    def __init__(self, missing=(), status=200):
+        self.missing, self.status, self.calls = set(missing), status, []
+
+    def __call__(self, url, headers=None, params=None, timeout=None):
+        self.calls.append({"url": url, "headers": headers, "params": params})
+        if self.status != 200:
+            return FakeResp(self.status, {"error": {"message": "invalid key"}})
+        ids = [m["model"] for m in config.REVIEWER_MODELS if m["model"] not in self.missing] + ["other-model-1"]
+        if "generativelanguage" in url:
+            return FakeResp(200, {"models": [{"name": "models/" + i} for i in ids]})
+        return FakeResp(200, {"data": [{"id": i} for i in ids]})
+
+
 @pytest.fixture
 def env(db, tmp_path, monkeypatch):
     results = tmp_path / "results"
@@ -93,6 +112,7 @@ def env(db, tmp_path, monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "g-test-key")
     sleeps = []
     monkeypatch.setattr(rlr, "sleep", sleeps.append)
+    monkeypatch.setattr(rlr, "http_get", Models())
     populate(db)
     c = sqlite3.connect(db)
     # every program's file names its program ID, so the fake server knows what it reviews

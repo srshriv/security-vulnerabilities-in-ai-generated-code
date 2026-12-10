@@ -14,19 +14,38 @@ program of analysis_set, plus Python and JavaScript programs stratified by attri
 the allocation of each stratum, to table llm_review_sample, results/llm_review/<run_id>/
 sample.csv and the run manifest.
 
+Before sending, credit comments are removed (credit_comments.py: every comment naming a
+collection phrase, a tool or a vendor); the text left is cut at config.REVIEW_MAX_CODE_CHARS
+and scanned for the same terms (credit_residue). Files with residue are still sent.
+
+Model check: before anything is written, each reviewer's model ID must be in its provider's
+model list (--check-models runs only this check and sends no review request).
+
 Requests: no fallback to another model or provider. HTTP 408 / 429 / 5xx and network
 errors are retried on the same model with exponential backoff (honouring Retry-After) up
 to config.REVIEW_MAX_ATTEMPTS, then stored as an error. HTTP 401 / 403 / 404 stop the run
-(exit 1). config.REVIEW_WORKERS requests run in parallel.
+(exit 1), and so do HTTP 400 answers to the first config.REVIEW_FIRST_400_STOP requests of a
+reviewer (a later single 400 is stored as HTTP_ERROR). A reply cut at
+config.REVIEW_MAX_OUTPUT_TOKENS is stored as OUTPUT_LIMIT: not parsed, not asked again.
+finish_reason, input_tokens and output_tokens are stored per row. config.REVIEW_WORKERS
+requests run in parallel.
 
 Rows are appended per run (one row per run, program, reviewer model). --resume RUN_ID
-continues a run: pairs with an answer (request_status ANSWERED, parsed or not) are never
-asked again; pairs without one are asked again. The sample and the reviewer list must
-be unchanged.
+continues a run: pairs with an answer (request_status ANSWERED, parsed or not, or
+OUTPUT_LIMIT) are never asked again; pairs without one are asked again. The sample, the
+reviewer list and the settings that change what is sent must be unchanged. --run-id ID
+--resume-if-exists (used by run_pipeline.py when it redoes the stage) resumes ID when it
+exists and starts it otherwise.
+
+Cost control: --estimate prints, per reviewer, programs, calls, characters to send and
+estimated input tokens, with no network and nothing written. --max-calls N asks at most N
+(program, reviewer) pairs, then stops cleanly (the run stays incomplete; --resume continues).
 
 Usage:
-  python3 scripts/run_llm_review.py [--db PATH] [--limit N] [--run-id ID]
-  python3 scripts/run_llm_review.py --resume RUN_ID
+  python3 scripts/run_llm_review.py [--db PATH] [--limit N | --sample N --seed S] [--run-id ID]
+                                    [--max-calls N] [--estimate]
+  python3 scripts/run_llm_review.py --resume RUN_ID [--max-calls N] [--estimate]
+  python3 scripts/run_llm_review.py --check-models
 """
 import argparse
 import csv
@@ -46,10 +65,12 @@ import requests
 from dotenv import load_dotenv
 
 import config
+import credit_comments
 import formal_common as fc
 import run_scope
 
 http_post = requests.post      # replaced by tests (mocked HTTP layer)
+http_get = requests.get
 sleep = time.sleep
 
 ENDPOINTS = {
@@ -58,6 +79,13 @@ ENDPOINTS = {
     "openrouter": "https://openrouter.ai/api/v1/chat/completions",
     "anthropic": "https://api.anthropic.com/v1/messages",
     "google": "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+}
+MODEL_LISTS = {
+    "openai": "https://api.openai.com/v1/models",
+    "deepseek": "https://api.deepseek.com/models",
+    "openrouter": "https://openrouter.ai/api/v1/models",
+    "anthropic": "https://api.anthropic.com/v1/models",
+    "google": "https://generativelanguage.googleapis.com/v1beta/models",
 }
 API_KEY_VARS = {
     "openai": ("OPENAI_API_KEY",),
@@ -97,6 +125,9 @@ def reviewers():
                      f"(known: {', '.join(config.REVIEW_PROVIDERS)}).")
         if m["model"] in seen:
             sys.exit(f"ERROR: reviewer model {m['model']} is listed twice.")
+        if m["vendor"] not in set(config.TOOL_VENDOR.values()):
+            sys.exit(f"ERROR: reviewer {m['model']}: vendor {m['vendor']!r} is not a vendor of config.TOOL_VENDOR "
+                     f"({', '.join(sorted(set(config.TOOL_VENDOR.values())))}); same_vendor would be wrong.")
         seen.add(m["model"])
     return models
 
@@ -300,26 +331,53 @@ def build_request(reviewer, prompt):
     raise ValueError(f"unknown provider {p}")
 
 
-def extract_text(provider, data):
-    """(reply text or None, model named in the reply or None)."""
+def _int(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def extract(provider, data):
+    """{text, reported, finish_reason, input_tokens, output_tokens} of an HTTP 200 body; a
+    value the body lacks is None. output_tokens includes reasoning / thinking tokens."""
+    d = data if isinstance(data, dict) else {}
+    out = {"text": None, "reported": None, "finish_reason": None, "input_tokens": None, "output_tokens": None}
     if provider in ("openai", "deepseek", "openrouter"):
         try:
-            text = data["choices"][0]["message"]["content"]
+            choice = d["choices"][0]
+            out["text"] = choice["message"]["content"]
         except (KeyError, IndexError, TypeError):
-            text = None
-        return text, data.get("model") if isinstance(data, dict) else None
-    if provider == "anthropic":
-        blocks = (data.get("content") or []) if isinstance(data, dict) else []
-        text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text")
-        return text or None, data.get("model") if isinstance(data, dict) else None
-    if provider == "google":
+            choice = (d.get("choices") or [{}])[0] if isinstance(d.get("choices"), list) else {}
+        out["finish_reason"] = choice.get("finish_reason") if isinstance(choice, dict) else None
+        usage = d.get("usage") or {}
+        out.update(reported=d.get("model"), input_tokens=_int(usage.get("prompt_tokens")),
+                   output_tokens=_int(usage.get("completion_tokens")))
+    elif provider == "anthropic":
+        blocks = d.get("content") or []
+        out["text"] = "".join(b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text") or None
+        usage = d.get("usage") or {}
+        out.update(reported=d.get("model"), finish_reason=d.get("stop_reason"),
+                   input_tokens=_int(usage.get("input_tokens")), output_tokens=_int(usage.get("output_tokens")))
+    elif provider == "google":
+        cand = {}
         try:
-            parts = data["candidates"][0]["content"]["parts"]
-            text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)) or None
+            cand = d["candidates"][0]
+            parts = cand["content"]["parts"]
+            out["text"] = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")) or None
         except (KeyError, IndexError, TypeError):
-            text = None
-        return text, data.get("modelVersion") if isinstance(data, dict) else None
-    raise ValueError(provider)
+            pass
+        usage = d.get("usageMetadata") or {}
+        cands, thoughts = _int(usage.get("candidatesTokenCount")), _int(usage.get("thoughtsTokenCount"))
+        out.update(reported=d.get("modelVersion"), finish_reason=cand.get("finishReason") if isinstance(cand, dict) else None,
+                   input_tokens=_int(usage.get("promptTokenCount")),
+                   output_tokens=None if cands is None and thoughts is None else (cands or 0) + (thoughts or 0))
+    else:
+        raise ValueError(provider)
+    return out
+
+
+def extract_text(provider, data):
+    """(reply text or None, model named in the reply or None)."""
+    e = extract(provider, data)
+    return e["text"], e["reported"]
 
 
 def backoff_seconds(attempt, retry_after=None):
@@ -337,7 +395,7 @@ def ask(reviewer, prompt):
     url, headers, body = build_request(reviewer, prompt)
     out = {"requested_at": now(), "attempts": 0, "http_status": None, "error": None,
            "response_raw": None, "response_text": None, "reviewer_model_reported": None,
-           "answered_at": None}
+           "answered_at": None, "finish_reason": None, "input_tokens": None, "output_tokens": None}
     for attempt in range(1, config.REVIEW_MAX_ATTEMPTS + 1):
         out["attempts"] = attempt
         try:
@@ -355,12 +413,18 @@ def ask(reviewer, prompt):
             except ValueError:
                 out.update(request_status="NO_TEXT", error="HTTP 200 with a body that is not JSON")
                 return out
-            text, reported = extract_text(reviewer["provider"], data)
-            out["reviewer_model_reported"] = reported
-            if text is None or not text.strip():
+            e = extract(reviewer["provider"], data)
+            out.update(reviewer_model_reported=e["reported"], finish_reason=e["finish_reason"],
+                       input_tokens=e["input_tokens"], output_tokens=e["output_tokens"])
+            if e["finish_reason"] in config.REVIEW_OUTPUT_LIMIT_FINISH_REASONS.get(reviewer["provider"], ()):
+                out.update(request_status="OUTPUT_LIMIT", response_text=e["text"], answered_at=now(),
+                           error=f"reply cut at {config.REVIEW_MAX_OUTPUT_TOKENS} output tokens "
+                                 f"(finish reason {e['finish_reason']})")
+                return out
+            if e["text"] is None or not e["text"].strip():
                 out.update(request_status="NO_TEXT", error="HTTP 200 without reply text")
                 return out
-            out.update(request_status="ANSWERED", response_text=text, error=None, answered_at=now())
+            out.update(request_status="ANSWERED", response_text=e["text"], error=None, answered_at=now())
             return out
         out.update(request_status="HTTP_ERROR", error=f"HTTP {resp.status_code}: {resp.text[:500]}")
         if resp.status_code in config.REVIEW_FATAL_HTTP_STATUSES:
@@ -374,22 +438,129 @@ def ask(reviewer, prompt):
     return out
 
 
-def build_prompt(language, code):
-    """(prompt, code_chars, sent_chars, truncated)."""
-    total = len(code)
+def prepare(language, original):
+    """What is sent for one program (the same for every reviewer): credit comments removed,
+    then cut at config.REVIEW_MAX_CODE_CHARS, then the residue scan of the text sent.
+    Returns the prompt and the llm_review columns that describe it."""
+    original = original or ""
+    clean, removed = credit_comments.strip(language, original)
+    total = len(clean)
     shown = min(total, config.REVIEW_MAX_CODE_CHARS)
+    code = clean[:shown]
     note = config.REVIEW_TRUNCATION_NOTE.format(shown=shown, total=total) if shown < total else ""
-    prompt = config.REVIEW_PROMPT_TEMPLATE.format(language=language, code=code[:shown], truncation_note=note)
-    return prompt, total, shown, 1 if shown < total else 0
+    found = credit_comments.residue(code)
+    return {"prompt": config.REVIEW_PROMPT_TEMPLATE.format(language=language, code=code, truncation_note=note),
+            "original_chars": len(original), "code_chars": total, "sent_chars": shown,
+            "truncated": 1 if shown < total else 0, "credit_comments_removed": removed,
+            "credit_residue": 1 if found else 0, "credit_residue_terms": json.dumps(found) if found else None}
+
+
+def build_prompt(language, code):
+    """(prompt, code_chars, sent_chars, truncated) of prepare()."""
+    p = prepare(language, code)
+    return p["prompt"], p["code_chars"], p["sent_chars"], p["truncated"]
+
+
+# ---------------------------------------------------------------- model check
+
+class ModelCheckError(Exception):
+    pass
+
+
+def auth_headers(provider):
+    key = api_key(provider)
+    if provider in ("openai", "deepseek", "openrouter"):
+        return {"Authorization": f"Bearer {key}"}
+    if provider == "anthropic":
+        return {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    if provider == "google":
+        return {"x-goog-api-key": key}
+    raise ValueError(provider)
+
+
+def _get(url, headers, params):
+    """GET with the review retry rules (408 / 429 / 5xx / network errors). Returns the JSON body."""
+    for attempt in range(1, config.REVIEW_MAX_ATTEMPTS + 1):
+        try:
+            resp = http_get(url, headers=headers, params=params, timeout=config.REVIEW_REQUEST_TIMEOUT_SECONDS)
+        except requests.RequestException as e:
+            err = f"{type(e).__name__}: {e}"
+            if attempt < config.REVIEW_MAX_ATTEMPTS:
+                sleep(backoff_seconds(attempt))
+                continue
+            raise ModelCheckError(f"model list {url}: {err}")
+        if resp.status_code == 200:
+            try:
+                return resp.json()
+            except ValueError:
+                raise ModelCheckError(f"model list {url}: HTTP 200 with a body that is not JSON")
+        if resp.status_code in config.REVIEW_RETRY_HTTP_STATUSES and attempt < config.REVIEW_MAX_ATTEMPTS:
+            sleep(backoff_seconds(attempt, resp.headers.get("Retry-After") if resp.headers else None))
+            continue
+        raise ModelCheckError(f"model list {url}: HTTP {resp.status_code}: {resp.text[:500]}")
+
+
+def list_models(provider):
+    """Model IDs the provider lists for this key (every page)."""
+    url, headers, ids, params = MODEL_LISTS[provider], auth_headers(provider), [], None
+    for _ in range(100):
+        data = _get(url, headers, params) or {}
+        if provider == "google":
+            ids += [str(m.get("name", "")).removeprefix("models/") for m in data.get("models") or []]
+            if not data.get("nextPageToken"):
+                break
+            params = {"pageSize": 1000, "pageToken": data["nextPageToken"]}
+        elif provider == "anthropic":
+            ids += [m.get("id") for m in data.get("data") or []]
+            if not (data.get("has_more") and data.get("last_id")):
+                break
+            params = {"limit": 1000, "after_id": data["last_id"]}
+        else:
+            ids += [m.get("id") for m in data.get("data") or []]
+            break
+    return [i for i in ids if i]
+
+
+def check_models(models):
+    """Every reviewer's model ID is in its provider's model list; exits with what was found
+    otherwise. Sends no review request."""
+    problems, listed = [], {}
+    for m in models:
+        p = m["provider"]
+        if p not in listed:
+            try:
+                listed[p] = list_models(p)
+            except ModelCheckError as e:
+                listed[p] = None
+                problems.append(f"{p}: {e}")
+        ids = listed[p]
+        if ids is None:
+            continue
+        if m["model"] in ids:
+            print(f"  model check: {p}:{m['model']} listed")
+            continue
+        stem = re.split(r"[-./:]", m["model"])[0].lower()
+        near = sorted(i for i in ids if i.lower().startswith(stem))[:15]
+        problems.append(f"{p}: model {m['model']!r} is not in the provider's model list ({len(ids)} models); "
+                        f"listed IDs starting with {stem!r}: {', '.join(near) or 'none'}")
+    if problems:
+        sys.exit("ERROR: model check failed; no review request was sent and nothing was written.\n  "
+                 + "\n  ".join(problems) + "\nCorrect config.REVIEWER_MODELS (exact API model IDs).")
 
 
 # ---------------------------------------------------------------- database
 
 ROW_COLUMNS = ("run_id", "program_id", "language", "attributed_tool", "mode", "reviewer_provider",
                "reviewer_model", "reviewer_vendor", "reviewer_model_reported", "same_vendor", "prompt_sha256",
-               "code_chars", "sent_chars", "truncated", "request_status", "http_status", "attempts", "error",
+               "code_chars", "sent_chars", "truncated", "original_chars", "credit_comments_removed",
+               "credit_residue", "credit_residue_terms", "request_status", "http_status", "attempts", "error",
                "response_text", "response_raw", "parse_status", "parse_detail", "verdict", "confidence",
-               "requested_at", "answered_at")
+               "requested_at", "answered_at", "finish_reason", "input_tokens", "output_tokens")
+# request_status values that hold an answer: never asked again on --resume
+DONE_STATUSES = ("ANSWERED", "OUTPUT_LIMIT")
+# settings that change what is sent or asked: --resume refuses a run made with other values
+RESUME_SETTINGS = ("REVIEW_MAX_CODE_CHARS", "REVIEW_MAX_OUTPUT_TOKENS", "REVIEW_TEMPERATURE",
+                   "REVIEW_CREDIT_TOOL_NAMES", "REVIEW_CREDIT_VENDOR_NAMES", "REVIEW_CREDIT_RESIDUE_EXCLUDED")
 
 
 def store(conn, row):
@@ -450,12 +621,17 @@ def start_run(conn, run_id, models, sample, allocation, limit):
 
 
 def check_resume(conn, run_id, models, sample, allocation):
-    r = conn.execute("SELECT mode, reviewer_models, seed, sample_sizes, prompt_sha256, allocation "
+    r = conn.execute("SELECT mode, reviewer_models, seed, sample_sizes, prompt_sha256, allocation, config_json "
                      "FROM llm_review_runs WHERE run_id=?", (run_id,)).fetchone()
     if r is None:
         sys.exit(f"ERROR: no LLM review run {run_id} to resume.")
-    mode, rm, seed, sizes, sha, stored_alloc = r
+    mode, rm, seed, sizes, sha, stored_alloc, cfg = r
     problems = []
+    stored_cfg = json.loads(cfg) if cfg else {}
+    for k in RESUME_SETTINGS:
+        now_v = json.loads(json.dumps(getattr(config, k), default=str))
+        if stored_cfg.get(k) != now_v:
+            problems.append(f"config.{k} changed ({stored_cfg.get(k)!r} -> {now_v!r})")
     if mode != config.REVIEW_MODE:
         problems.append(f"mode {mode} != {config.REVIEW_MODE}")
     if json.loads(rm) != json.loads(json.dumps(models, sort_keys=True)):
@@ -477,10 +653,41 @@ def check_resume(conn, run_id, models, sample, allocation):
 
 # ---------------------------------------------------------------- run
 
-def run(run_id=None, resume=None, limit=None):
+def run_exists(conn, run_id):
+    return conn.execute("SELECT 1 FROM llm_review_runs WHERE run_id=?", (run_id,)).fetchone() is not None
+
+
+def print_estimate(models, todo, prepared):
+    """--estimate: per reviewer, the programs and calls of this invocation, characters to send
+    and estimated input tokens (config.REVIEW_ESTIMATE_CHARS_PER_TOKEN); no network."""
+    cpt = config.REVIEW_ESTIMATE_CHARS_PER_TOKEN
+    print(f"  estimate (no network; input tokens = characters / {cpt}; output at most "
+          f"{config.REVIEW_MAX_OUTPUT_TOKENS} tokens per call, reasoning included):")
+    print(f"    {'reviewer':<34} {'programs':>8} {'calls':>6} {'chars to send':>14} {'est. input tok':>14} "
+          f"{'max output tok':>14}")
+    for m in models:
+        mine = [t for t in todo if t[3]["model"] == m["model"]]
+        chars = sum(len(prepared[t[0]]["prompt"]) for t in mine)
+        print(f"    {m['provider'] + ':' + m['model']:<34} {len({t[0] for t in mine}):>8} {len(mine):>6} "
+              f"{chars:>14,} {round(chars / cpt):>14,} {len(mine) * config.REVIEW_MAX_OUTPUT_TOKENS:>14,}")
+    progs = {t[0] for t in todo}
+    p = [prepared[pid] for pid in progs]
+    print(f"    programs: {len(progs)}; credit comments removed: {sum(x['credit_comments_removed'] for x in p)} "
+          f"in {sum(1 for x in p if x['credit_comments_removed'])} files; files with credit residue: "
+          f"{sum(x['credit_residue'] for x in p)}; cut at {config.REVIEW_MAX_CODE_CHARS} characters: "
+          f"{sum(x['truncated'] for x in p)}")
+
+
+def run(run_id=None, resume=None, limit=None, max_calls=None, estimate=False, resume_if_exists=False):
+    """One invocation. estimate: print the estimate and return (nothing written, no network).
+    max_calls: ask at most this many pairs. resume_if_exists: with run_id, resume it when it
+    exists, else start it. The model check runs first, before anything is written."""
     models = reviewers()
-    require_keys(models)
-    conn = config.connect()
+    if max_calls is not None and max_calls < 1:
+        sys.exit("ERROR: --max-calls must be at least 1.")
+    if not estimate:
+        require_keys(models)
+    conn = config.connect(read_only=estimate)
     fc.require_view(conn, config.ANALYSIS_SET)
     require_tables(conn)
     # Phase 11.7: the run's scope (run_scope.py); checked before anything is written, so a bad
@@ -490,42 +697,80 @@ def run(run_id=None, resume=None, limit=None):
     if not sample:
         conn.close()
         sys.exit("ERROR: analysis_set is empty; nothing to review.")
-
+    if resume_if_exists:
+        if not run_id or resume:
+            sys.exit("ERROR: --resume-if-exists needs --run-id (and no --resume).")
+        if run_exists(conn, run_id):
+            resume, run_id = run_id, None
+    if resume:
+        check_resume(conn, resume, models, sample, allocation)
+    if not estimate:
+        check_models(models)                                   # before anything is written
     if resume:
         run_id = resume
-        check_resume(conn, run_id, models, sample, allocation)
-    else:
+    elif not estimate:
         run_id = run_id or "review-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         start_run(conn, run_id, models, sample, allocation, limit)
-    sample_csv = write_sample_csv(run_id, sample, allocation)
 
     answered = {(pid, m) for pid, m in conn.execute(
-        "SELECT program_id, reviewer_model FROM llm_review WHERE run_id=? AND request_status='ANSWERED'", (run_id,))}
+        f"SELECT program_id, reviewer_model FROM llm_review WHERE run_id=? AND request_status IN "
+        f"({', '.join('?' * len(DONE_STATUSES))})", (run_id, *DONE_STATUSES))} if run_id else set()
     content = {pid: (code or "") for pid, code in conn.execute(
         f"SELECT program_id, original_content FROM {config.ANALYSIS_SET}")}
     todo = [(pid, lang, tool, m) for pid, lang, tool in sample for m in models if (pid, m["model"]) not in answered]
     skipped = len(sample) * len(models) - len(todo)
     if scope is not None:
         todo = [t for t in todo if t[0] in scope]          # the sampled programs inside the scope
-    print(f"LLM security review run {run_id} (mode {config.REVIEW_MODE})")
+    held_back = 0
+    if max_calls is not None and len(todo) > max_calls:
+        held_back = len(todo) - max_calls
+        todo = todo[:max_calls]
+    prepared = {}
+    for pid, lang, _, _ in todo:
+        if pid not in prepared:
+            prepared[pid] = prepare(lang, content[pid])
+    print(f"LLM security review {'estimate' if estimate else 'run ' + run_id} (mode {config.REVIEW_MODE})")
     print(f"  reviewers: {', '.join(m['provider'] + ':' + m['model'] for m in models)}")
-    print(f"  sample: {len(sample)} programs ({sample_csv}); "
+    print(f"  sample: {len(sample)} programs; "
           f"allocation {json.dumps({k: {t: a['sampled'] for t, a in v.items()} for k, v in allocation.items()})}")
-    print(f"  already answered (skipped): {skipped}; to ask now: {len(todo)}")
+    print(f"  already answered (skipped): {skipped}; to ask now: {len(todo)}"
+          + (f" (--max-calls {max_calls}: {held_back} more left for --resume)" if held_back else ""))
+    if estimate:
+        print_estimate(models, todo, prepared)
+        conn.close()
+        return None
+    sample_csv = write_sample_csv(run_id, sample, allocation)
 
     sha = prompt_sha256()
     stop = threading.Event()
+    lock = threading.Lock()
+    first = {}                     # reviewer model -> HTTP status of its first REVIEW_FIRST_400_STOP requests
+    stopped_by_400 = []
+    n400 = config.REVIEW_FIRST_400_STOP
 
     def one(item):
         pid, lang, tool, m = item
         if stop.is_set():
             return None
-        prompt, total, shown, trunc = build_prompt(lang, content[pid])
-        res = ask(m, prompt)
+        p = prepared[pid]
+        try:
+            res = ask(m, p["prompt"])
+        except FatalReviewError:
+            stop.set()                 # in the worker, so no further request starts
+            raise
+        with lock:
+            seen = first.setdefault(m["model"], [])
+            if len(seen) < n400:
+                seen.append((res.get("http_status"), res.get("error")))
+                if len(seen) == n400 and all(st == 400 for st, _ in seen):
+                    stopped_by_400.append(FatalReviewError(
+                        f"{m['provider']} {m['model']}: the first {n400} requests all answered HTTP 400; "
+                        f"provider's text: {seen[0][1]}"))
+                    stop.set()
         row = {"run_id": run_id, "program_id": pid, "language": lang, "attributed_tool": tool,
                "mode": config.REVIEW_MODE, "reviewer_provider": m["provider"], "reviewer_model": m["model"],
                "reviewer_vendor": m["vendor"], "same_vendor": same_vendor(tool, m["vendor"]),
-               "prompt_sha256": sha, "code_chars": total, "sent_chars": shown, "truncated": trunc, **res}
+               "prompt_sha256": sha, **{k: v for k, v in p.items() if k != "prompt"}, **res}
         if row["request_status"] == "ANSWERED":
             row["parse_status"], row["verdict"], row["confidence"], row["parse_detail"] = parse_reply(row["response_text"])
         return row
@@ -549,6 +794,7 @@ def run(run_id=None, resume=None, limit=None):
                 conn.commit()
                 print(f"  {done}/{len(todo)} asked", flush=True)
     conn.commit()
+    fatal = fatal or (stopped_by_400[0] if stopped_by_400 else None)
 
     pairs = len(sample) * len(models)
     asked_pairs = conn.execute("SELECT COUNT(*) FROM llm_review WHERE run_id=?", (run_id,)).fetchone()[0]
@@ -556,11 +802,16 @@ def run(run_id=None, resume=None, limit=None):
     counts = {s: n for s, n in conn.execute(
         "SELECT COALESCE(parse_status, request_status), COUNT(*) FROM llm_review WHERE run_id=? GROUP BY 1",
         (run_id,))}
+    tokens = {m: {"input_tokens": i, "output_tokens": o} for m, i, o in conn.execute(
+        "SELECT reviewer_model, SUM(input_tokens), SUM(output_tokens) FROM llm_review WHERE run_id=? GROUP BY 1",
+        (run_id,))}
     manifest = {"run_id": run_id, "mode": config.REVIEW_MODE, "reviewer_models": models,
                 "seed": config.REVIEW_SEED, "sample_sizes": config.REVIEW_SAMPLE_SIZES,
                 "stratum_floor": config.REVIEW_STRATUM_FLOOR, "allocation": allocation,
                 "sample_csv": os.path.relpath(sample_csv, config.RESULTS_DIR), "pairs": pairs,
-                "asked": asked_pairs, "status_counts": counts, "prompt_sha256": sha, "config": run_config(),
+                "asked": asked_pairs, "status_counts": counts, "tokens_by_reviewer": tokens,
+                "max_calls": max_calls, "left_by_max_calls": held_back,
+                "prompt_sha256": sha, "config": run_config(),
                 "complete": complete, "finished_at": now(), "database": os.path.abspath(config.CORPUS_DB),
                 # the review may run on another machine than the pillars (trial 2 decision)
                 "host": {"hostname": platform.node(), "platform": platform.platform(), "arch": platform.machine(),
@@ -574,6 +825,8 @@ def run(run_id=None, resume=None, limit=None):
     print(f"  manifest: {mpath}")
     if fatal is not None:
         sys.exit(f"ERROR: run stopped: {fatal}. Fix the cause and continue with --resume {run_id}.")
+    if held_back:
+        print(f"  stopped at --max-calls {max_calls}: {held_back} pair(s) not asked; continue with --resume {run_id}.")
     return run_id
 
 
@@ -583,6 +836,14 @@ def main():
     ap.add_argument("--limit", type=int, default=None, help="only the sampled programs among the first N per language of the analysis set (run_scope.py); run incomplete")
     ap.add_argument("--run-id", default=None, help="ID of a new run (default: review-<UTC time>)")
     ap.add_argument("--resume", default=None, metavar="RUN_ID", help="continue an existing run")
+    ap.add_argument("--resume-if-exists", action="store_true",
+                    help="with --run-id: resume that run when it exists, else start it (run_pipeline.py redo)")
+    ap.add_argument("--check-models", action="store_true",
+                    help="only check that every reviewer's model ID is in its provider's model list; no review request")
+    ap.add_argument("--estimate", action="store_true",
+                    help="print programs, calls, characters and estimated input tokens per reviewer; no network, nothing written")
+    ap.add_argument("--max-calls", type=int, default=None, metavar="N",
+                    help="ask at most N (program, reviewer) pairs, then stop; --resume continues")
     run_scope.add_arguments(ap)
     a = ap.parse_args()
     a.limit = run_scope.from_args(a, ap)
@@ -591,7 +852,14 @@ def main():
     if a.resume and a.run_id:
         sys.exit("ERROR: give --run-id or --resume, not both.")
     load_dotenv(os.path.join(config.REPO_ROOT, ".env"))
-    run(run_id=a.run_id, resume=a.resume, limit=a.limit)
+    if a.check_models:
+        models = reviewers()
+        require_keys(models)
+        check_models(models)
+        print("Model check passed: every reviewer's model ID is listed by its provider.")
+        return
+    run(run_id=a.run_id, resume=a.resume, limit=a.limit, max_calls=a.max_calls, estimate=a.estimate,
+        resume_if_exists=a.resume_if_exists)
 
 
 if __name__ == "__main__":

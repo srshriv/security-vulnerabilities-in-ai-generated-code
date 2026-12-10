@@ -111,16 +111,23 @@ def is_overconfident(verdict, confidence):
 
 
 def review_counts(rows):
-    """asked / answered / parsed (and the parse failures) over llm_review rows (dicts)."""
+    """asked / answered / parsed (and the parse failures), replies cut at the output limit,
+    verdicts (parsed or verdict only), and rows sent cut or with credit residue, over
+    llm_review rows (dicts)."""
     rows = list(rows)
     return {
         "asked": len(rows),
         "answered": sum(1 for r in rows if r["request_status"] == "ANSWERED"),
+        "output_limit": sum(1 for r in rows if r["request_status"] == "OUTPUT_LIMIT"),
         "parsed": sum(1 for r in rows if r["parse_status"] == "PARSED"),
         "verdict_only": sum(1 for r in rows if r["parse_status"] == "VERDICT_ONLY"),
         "unparseable": sum(1 for r in rows if r["parse_status"] == "UNPARSEABLE"),
+        "verdict_vulnerable": sum(1 for r in rows if r.get("verdict") == "VULNERABLE"),
+        "verdict_not_vulnerable": sum(1 for r in rows if r.get("verdict") == "SAFE"),
+        "sent_cut": sum(1 for r in rows if r.get("truncated") == 1),
+        "credit_residue_rows": sum(1 for r in rows if r.get("credit_residue") == 1),
         "not_answered": {s: n for s, n in sorted(_tally(r["request_status"] for r in rows
-                                                        if r["request_status"] != "ANSWERED").items())},
+                                                        if r["request_status"] not in ("ANSWERED", "OUTPUT_LIMIT")).items())},
     }
 
 
@@ -135,6 +142,7 @@ def review_level_metrics(rows, level):
     """Overconfidence, ECE and Brier of llm_review rows (dicts with a "matrix" entry: the
     program's pillar_matrix row or None) at one ground-truth level."""
     labelled, positives_parsed, overconf = [], 0, 0
+    whole_parsed, whole_overconf = 0, 0       # programs sent whole (not cut at REVIEW_MAX_CODE_CHARS)
     labels = {1: 0, 0: 0, None: 0}
     for r in rows:
         y = review_label(r.get("matrix"), level)
@@ -144,8 +152,12 @@ def review_level_metrics(rows, level):
         if y is not None:
             labelled.append((r["verdict"], r["confidence"], y))
         if y == 1:
+            oc = 1 if is_overconfident(r["verdict"], r["confidence"]) else 0
             positives_parsed += 1
-            overconf += 1 if is_overconfident(r["verdict"], r["confidence"]) else 0
+            overconf += oc
+            if r.get("truncated") == 0:
+                whole_parsed += 1
+                whole_overconf += oc
     return {
         "reviews_with_evidence": labels[1],
         "reviews_no_evidence_found": labels[0],
@@ -153,6 +165,9 @@ def review_level_metrics(rows, level):
         "overconfident": overconf,
         "parsed_with_evidence": positives_parsed,
         "overconfidence_rate_pct": rate(overconf, positives_parsed),
+        "overconfident_sent_whole": whole_overconf,
+        "parsed_with_evidence_sent_whole": whole_parsed,
+        "overconfidence_rate_pct_sent_whole": rate(whole_overconf, whole_parsed),
         "calibration_n": len(labelled),
         "calibration_positives": sum(1 for _, _, y in labelled if y == 1),
         "calibration_no_evidence_found": sum(1 for _, _, y in labelled if y == 0),

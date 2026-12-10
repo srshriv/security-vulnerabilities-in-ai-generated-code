@@ -30,6 +30,8 @@ import sandbox
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNNER = os.path.join(REPO, "scripts", "run_pipeline.py")
 RUN_ID = "E2E"
+pytestmark = pytest.mark.usefixtures("no_network")
+
 REVIEWER = {"provider": "openai", "model": "gpt-e2e-test", "vendor": "OpenAI"}
 
 
@@ -67,6 +69,17 @@ def fake_post(url, headers=None, json=None, timeout=None):
     return FakeResp()
 
 
+class FakeModelList:
+    status_code = 200
+    headers = {}
+
+    def __init__(self):
+        self.text = json.dumps({"data": [{"id": REVIEWER["model"]}]})
+
+    def json(self):
+        return json.loads(self.text)
+
+
 def probe_in_process(db, results, monkeypatch):
     import llm_review_summary
     import run_llm_review as rlr
@@ -76,6 +89,7 @@ def probe_in_process(db, results, monkeypatch):
     monkeypatch.setattr(config, "REVIEWER_MODELS", (REVIEWER,))
     monkeypatch.setenv("OPENAI_API_KEY", "sk-e2e-test")
     monkeypatch.setattr(rlr, "http_post", fake_post)
+    monkeypatch.setattr(rlr, "http_get", lambda url, headers=None, params=None, timeout=None: FakeModelList())
     monkeypatch.setattr(rlr, "sleep", lambda s: None)
     rlr.run(run_id=RUN_ID)
     llm_review_summary.main(RUN_ID)
