@@ -175,9 +175,11 @@ def check(image):
 
 
 def image_info(image):
-    """{"id", "base_image"} of a local image (base_image: the digest-pinned base recorded in
-    the label config.SANDBOX_BASE_IMAGE_LABEL, None without it), or None when it is absent."""
-    fmt = '{{.Id}}|{{index .Config.Labels "%s"}}' % config.SANDBOX_BASE_IMAGE_LABEL
+    """{"id", "base_image", "dev_packages"} of a local image (base_image: the digest-pinned base
+    recorded in the label config.SANDBOX_BASE_IMAGE_LABEL, None without it; dev_packages: the list
+    in config.SANDBOX_DEV_PACKAGES_LABEL, Phase 13 C, None without it), or None when it is absent."""
+    fmt = '{{.Id}}|{{index .Config.Labels "%s"}}|{{index .Config.Labels "%s"}}' % (
+        config.SANDBOX_BASE_IMAGE_LABEL, config.SANDBOX_DEV_PACKAGES_LABEL)
     try:
         r = subprocess.run([shutil.which("docker") or "docker", "image", "inspect", "--format", fmt, image],
                            capture_output=True, text=True, timeout=60)
@@ -185,8 +187,23 @@ def image_info(image):
         return None
     if r.returncode != 0 or "|" not in r.stdout:
         return None
-    image_id, base = r.stdout.strip().split("|", 1)
-    return {"id": image_id, "base_image": base if base and base != "<no value>" else None}
+    image_id, base, dev = (r.stdout.strip().split("|", 2) + [""])[:3]
+    clean = lambda v: v if v and v != "<no value>" else None  # noqa: E731
+    return {"id": image_id, "base_image": clean(base), "dev_packages": clean(dev) and clean(dev).split()}
+
+
+def dev_package_versions(image):
+    """{package: version} installed by the Phase 13 C layer (config.SANDBOX_DEV_PACKAGES_FILE), or
+    None when the image has no such file (built from an older Dockerfile) or cannot be run."""
+    try:
+        r = subprocess.run([shutil.which("docker") or "docker", "run", "--rm", "--network", "none",
+                            "--entrypoint", "cat", image, config.SANDBOX_DEV_PACKAGES_FILE],
+                           capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
 
 
 def require(image):

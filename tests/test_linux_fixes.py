@@ -55,7 +55,9 @@ def test_check_refuses_image_built_from_another_base(monkeypatch):
     monkeypatch.setattr(sandbox.shutil, "which", lambda name: "/usr/bin/docker")
     monkeypatch.setattr(sandbox.subprocess, "run", _inspect(f"sha256:abc|{config.FORMAL_BASE_IMAGE}\n"))
     assert sandbox.check(image) == (True, None)
-    assert sandbox.image_info(image) == {"id": "sha256:abc", "base_image": config.FORMAL_BASE_IMAGE}
+    # Phase 13 C added dev_packages (the image's dev-packages label; None here: no such label)
+    assert sandbox.image_info(image) == {"id": "sha256:abc", "base_image": config.FORMAL_BASE_IMAGE,
+                                         "dev_packages": None}
     monkeypatch.setattr(sandbox.subprocess, "run", _inspect("sha256:abc|<no value>\n"))
     ok, reason = sandbox.check(image)
     assert not ok and "no label" in reason and f"docker build -t {image} docker/formal" in reason

@@ -101,5 +101,17 @@ RUN command -v afl-clang-fast afl-fuzz afl-showmap clang llvm-profdata llvm-cov 
  && test "$(node --version)" = "v${NODE_VERSION}" \
  && python3 -m coverage --version | grep -q "version ${COVERAGE_VERSION}"
 
+# Phase 13 C: Ubuntu dev packages of ordinary user-space libraries that 5 or more corpus C files
+# include, whose headers are found without extra -I flags (config.C_DEV_PACKAGES; tests check
+# that the lists agree). They help compiling only: the build ladder links with config.C_LINK_LIBS.
+# The list is in the label org.vuln-study.dev-packages and the installed versions in
+# /opt/vuln-study-dev-packages.txt; the run manifests record both.
+ARG DEV_PACKAGES="libx11-dev libsdl2-dev libsdl1.2-dev libreadline-dev libgl-dev libglu1-mesa-dev freeglut3-dev libprotobuf-c-dev libcriterion-dev"
+LABEL org.vuln-study.dev-packages="${DEV_PACKAGES}"
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${DEV_PACKAGES} \
+ && dpkg-query -W -f='${Package}=${Version}\n' ${DEV_PACKAGES} >/opt/vuln-study-dev-packages.txt \
+ && rm -rf /var/lib/apt/lists/*
+
 USER 65534:65534
 WORKDIR /work

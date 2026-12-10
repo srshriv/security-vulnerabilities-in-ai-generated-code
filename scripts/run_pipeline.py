@@ -287,7 +287,12 @@ def image_versions(stages):
             info = sandbox.image_info(image) or {}
             out[image] = {"id": info.get("id"), "base_image": info.get("base_image"),
                           "base_image_expected": sandbox.IMAGE_BASES.get(image),
-                          "sanitizer_self_test": SELF_TESTS.get(stage)}
+                          "sanitizer_self_test": SELF_TESTS.get(stage),
+                          # Phase 13 C: the dev packages the image was built with, and their versions
+                          "dev_packages": info.get("dev_packages"),
+                          "dev_packages_expected": list(config.C_DEV_PACKAGES),
+                          "dev_package_versions": (sandbox.dev_package_versions(image)
+                                                   if info.get("dev_packages") else None)}
     if "formal" in stages:
         import run_cbmc_batch
         out[config.FORMAL_SANDBOX_IMAGE].update(run_cbmc_batch.preflight())

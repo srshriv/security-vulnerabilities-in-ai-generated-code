@@ -1273,6 +1273,17 @@ C_SENSITIVITY_TIERS = ("ALONE", "ALONE_GNU")
 C_BUILD_REASONS = ("MISSING_PROJECT_HEADER", "MISSING_THIRD_PARTY_HEADER", "OTHER_ERROR", "NO_RESULT")
 C_GNU_MACRO = "-D_GNU_SOURCE"
 C_LINK_LIBS = ("-lm",)
+# Phase 13 C: Ubuntu dev packages in all three sandbox images (docker/*/Dockerfile, ARG
+# DEV_PACKAGES; tests check the lists agree). Rule (user's): ordinary user-space libraries that
+# account for 5 or more C files each; no embedded SDKs, kernel headers or vendor HALs. Files per
+# package (headers_staging.db, files including the header at any depth, 861 files): X11 18,
+# readline 13, OpenGL/GLU/GLUT 12, SDL2 11, protobuf-c 10, SDL 1.2 6, Criterion 5. Left out with
+# 5+ files because their headers are not on the default include path (need pkg-config -I
+# flags, a compiler-option decision): MPI 9, glib 8, SDL.h spelled without SDL2/ 8, Python.h 5.
+C_DEV_PACKAGES = ("libx11-dev", "libsdl2-dev", "libsdl1.2-dev", "libreadline-dev", "libgl-dev",
+                  "libglu1-mesa-dev", "freeglut3-dev", "libprotobuf-c-dev", "libcriterion-dev")
+SANDBOX_DEV_PACKAGES_LABEL = "org.vuln-study.dev-packages"
+SANDBOX_DEV_PACKAGES_FILE = "/opt/vuln-study-dev-packages.txt"
 C_BUILD_TIMEOUT_SECONDS = 30            # one compile or link attempt
 C_BUILD_BATCH_SIZE = 50                 # programs per sandbox container in compile_check.py
 # Which tier each use of a C file needs, and the toolchain whose tier counts (user's rule):
