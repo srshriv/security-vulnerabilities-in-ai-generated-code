@@ -264,22 +264,56 @@ python3 scripts/build_analysis_set.py
 #    every sampled program of each reviewer model)
 python3 scripts/run_pipeline.py --stage all
 
-# 7 (alternative). Pillars on the Linux machine, LLM review and report on another machine:
-#    Linux:  python3 scripts/run_pipeline.py --stage static,formal,dynamic,matrix --run-id R
-#    copy corpus.db (unchanged) and the whole results/ folder to the other machine, then:
-#    python3 scripts/run_pipeline.py --continue-run R --stage probe,report
-#    The second part runs under the same run ID and is appended to results/R/manifest.json
-#    ("continuations": machine, host and image tool versions, git state, dates, database
-#    SHA-256, different_machine). It is refused unless run R finished OK without --limit and
-#    the database's SHA-256 equals the one R ended with. The run is then a full run.
+# 7 (alternative, Phase 13 E). In sittings: pillars on the Linux machine in two sittings,
+#    LLM review and report on the Mac, all under one run ID. Run each sitting inside tmux
+#    (a closed terminal then does not stop it) and under systemd-inhibit (no sleep):
+#    Linux, sitting 1:
+#      tmux new -s run
+#      systemd-inhibit --what=sleep:idle:handle-lid-switch --why="pipeline" \
+#        python3 scripts/run_pipeline.py --stage static,formal --run-id FINAL --jobs 4
+#    Linux, sitting 2 (same machine, database unchanged in between):
+#      systemd-inhibit --what=sleep:idle:handle-lid-switch --why="pipeline" \
+#        python3 scripts/run_pipeline.py --continue-run FINAL --stage dynamic,matrix --jobs 4
+#    copy corpus.db (unchanged) and the whole results/ folder to the Mac, then there:
+#      python3 scripts/run_pipeline.py --continue-run FINAL --stage probe,report
+#    Each part is appended to results/FINAL/manifest.json ("continuations": machine, host and
+#    image tool versions, git state, dates, database SHA-256, different_machine, jobs).
+#    A continuation is refused for a --limit/--sample run, for stages that are not the next
+#    ones, while another process is running the run (results/FINAL/.pipeline.lock), and when
+#    the database's SHA-256 is not the one the run ended with.
+#    If a stage fails, or the terminal closes / the machine is switched off during it (the
+#    manifest then still says RUNNING), fix the cause and give the same --continue-run
+#    command again: that stage is redone from its start (its result folders are renamed
+#    *.interrupted-<time> and kept; the dynamic stage's partial rows of this run are deleted;
+#    the LLM review continues its own run and keeps its answers), then the next stages run.
+#    If the machine sleeps during a static, formal or dynamic step, the step fails on wake-up
+#    ("suspended_seconds" in the manifest: in-sandbox time limits and AFL++ budgets run on wall
+#    time, so the results of that step are not kept); redo it the same way.
+#    The run is a full run when all its parts together ran every stage.
+#
+# Trial before the final run (Phase 13 D): N random programs per language (both batches,
+#    every tier; any batch or tier the sample misses is printed and saved as scope_gaps):
+#      python3 scripts/run_pipeline.py --stage static,formal,dynamic,matrix --sample 20 --seed 1 \
+#        --jobs 4 --run-id TRIAL
+#    The step times in results/TRIAL/manifest.json ("seconds") times (programs / 20) per
+#    language estimate the full run's stage times.
 ```
 
 Before step 7: set the final reviewer models in `scripts/config.py` (`REVIEWER_MODELS`,
 remove the `"placeholder"` key), put the API keys in place, add the calibration files
 (below) if they are to be part of the run, and run the pipeline once on the fixture
-database. If a run fails, fix the cause and start a new run with
-`python3 scripts/run_pipeline.py --stage all`; an interrupted LLM review can be continued
-with `python3 scripts/run_llm_review.py --resume RUN_ID`.
+database. If a run fails or is interrupted, fix the cause and continue it with
+`python3 scripts/run_pipeline.py --continue-run RUN_ID --stage <the stage that did not finish>,...`
+(the stage is redone, see 7 above); an interrupted LLM review alone can be continued with
+`python3 scripts/run_llm_review.py --resume RUN_ID`.
+
+Phase 13: rebuild all three images first (`docker build -t vuln-study-dynamic:latest
+docker/dynamic`, the same for `docker/formal` as `vuln-study-formal:latest` and
+`docker/static_c` as `vuln-study-static-c:latest`): they now hold nine user-space library dev
+packages (`config.C_DEV_PACKAGES`), so step 5 (`compile_check.py --recompute`) and step 6 must
+run again after the rebuild. `python3 scripts/build_failure_report.py --headers-db
+/path/to/headers_staging.db` lists the most frequent missing third-party headers and OTHER_ERROR
+messages of the files still at tier NONE (read only).
 
 After the run: check that `results/<run_id>/manifest.json` says `"full_run": true` and that
 `FINAL_RESULT.TXT` says `Full run: YES`. The numbers for the paper come only from `results/` of that run
@@ -570,6 +604,27 @@ transformers: they need model files or network access); the run manifest records
 freeze` and a run refuses an image that differs, `INPUT_ERROR`, `EXIT_NONZERO`, `NO_CRASH`; line coverage over all
 inputs. JavaScript has no dynamic step (`NOT_SUPPORTED`). `dynamic_results` holds one row
 per program per run; readers use the newest complete run.
+
+Function-level fuzzing (Phase 13 A): a C program in a linking tier without `main`
+(`NO_ENTRY_POINT`) has its functions fuzzed one by one (`c_fuzz_driver.py`). The driver
+`#include`s the unchanged program (static functions are reachable) and builds each argument from
+the fuzz bytes: integer and floating scalars; `char *` as a NUL-terminated string; a pointer
+followed by an integer length parameter as a buffer of exactly that length; a lone pointer to a
+scalar as one object. Struct, double, function, `FILE` and `void` pointers, struct values, arrays
+and varargs make the function `NOT_FUZZABLE` (reason stored). The program's 60 s are shared among
+at most 8 fuzzable functions, at least 15 s each. Rows: `dynamic_function_results` (per function,
+with its own line and region coverage); `dynamic_results.fn_*`. These results enter only the
+"whole program plus functions" view of the matrix (`dynamic_state_incl_functions`); a function
+crash with a sanitizer report confirms a CBMC finding (`function_fuzzing`) when CBMC found that
+function SAT. The program's own `exec_status` stays `NO_ENTRY_POINT`.
+
+Input route (Phase 13 B, `c_input_route.py`): `STDIN`, `ARGV_FILE` (argv[1] opened for reading:
+AFL++ `@@`, file `input.bin`) or `FIXED_FILE` (a relative literal name opened for reading and
+never written by the program: AFL++ `-f NAME`). Stored as `dynamic_results.input_route`. CBMC
+replay writes the trace's reads of that file to the file (a failed `fopen` in the trace: no file);
+KLEE runs `ARGV_FILE` programs with `A --sym-files 1 64` and replays the `A-data` object as
+file `A`; `FIXED_FILE` KLEE tests are `NOT_REPLAYED` (`FIXED_FILE: ...`). A trace that reads
+both stdin and the file is `STDIN_AND_FILE`; any other file stays `FILE_INPUT`.
 
 ### Matrix, metrics, report
 

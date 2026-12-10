@@ -684,6 +684,29 @@ of batch 1 that do not compile are exactly the rows the fetch could not do.
 | `fetch` again redoes only rows recorded `COMMIT_NOT_FOUND` by the Phase 12 fetch whose stored SHA is a blob SHA | `fetch_headers.fetch` |
 | Mocked GitHub: a tree per commit, blob SHAs in trees and contents JSON, commits of a path | `tests/fake_github.py`, `tests/test_p12b_resolve_commits.py` |
 
+## Phase 13: Function-level fuzzing and file input
+
+Evidence (user's real numbers, GCC 11, 1134 stage-1 C files): ALONE 275, ALONE_GNU 1, WITH_HEADERS 107,
+WITH_HEADERS_COMPILE_ONLY 235, NONE 516 (MISSING_PROJECT_HEADER 231, MISSING_THIRD_PARTY_HEADER 186,
+OTHER_ERROR 99). Trial: 4 of 6 CBMC counterexamples not replayable (FILE_INPUT 3, INPUT_UNKNOWN 1);
+the same programs reached 10-18% fuzzing coverage. Programs without `main` stopped at NO_ENTRY_POINT.
+
+| Part | Change | Where | Status |
+|------|--------|-------|--------|
+| A | Function-level AFL++ for linking-tier C programs without `main`: the driver includes the unchanged program, builds scalars, strings, length-bounded buffers and single objects from the fuzz bytes; every other parameter type makes the function NOT_FUZZABLE with the reason stored | `c_fuzz_driver.py`, `run_dynamic.analyse_functions` | Done `89903a4`, real AFL++ test passes on the Mac |
+| A | Budget: the program's 60 s shared by at most 8 fuzzable functions, 15 s floor (60-120 s of fuzzing per program plus 5-15 s of builds per function; about 150 programs: about 5 h, at most about 10 h, at --jobs 1) | `config.DYNAMIC_FN_*` | Done `89903a4` |
+| A | Per-function rows and coverage; results only in the whole-program-plus-functions view; a function crash with a sanitizer report confirms CBMC when that function is SAT | `dynamic_function_results`, `build_pillar_matrix` (`*_incl_functions`, `function_fuzzing`), `dynamic_summary.function_level` | Done `89903a4` |
+| B | Input route per program: STDIN, ARGV_FILE, FIXED_FILE (a name the program writes is not input); AFL++ `@@` / `-f NAME`; replays and the coverage replay use the route | `c_input_route.py`, `run_dynamic.route_commands`, `dynamic_results.input_route` | Done `1531e0d`, real AFL++ tests pass on the Mac |
+| B | CBMC replay writes the trace's reads of the route's file to the file (failed fopen: no file); new reason STDIN_AND_FILE; the CONFIRMED rule unchanged | `replay_inputs.stdin_bytes`, `c_functions.plan_replay`, `replay_cbmc` | Done `1531e0d`, real replay test passes in the dynamic image; formal image not on the Mac |
+| B | KLEE: ARGV_FILE programs run with `A --sym-files 1 64`; replay writes `A-data` to `A`; seeds take `A-data`; FIXED_FILE tests NOT_REPLAYED with reason | `klee_runner`, `replay_klee`, `klee_seed_prep` | Done `1531e0d`; KLEE itself not run on the Mac |
+| C | Nine Ubuntu dev packages (X11, SDL2, SDL 1.2, readline, GL/GLU/GLUT, protobuf-c, Criterion) in all three images; list in config, Dockerfiles, label and manifests | `config.C_DEV_PACKAGES`, `docker/*/Dockerfile`, `sandbox.image_info`, `run_pipeline.image_versions` | Done `5253a4a`; dynamic and static images rebuilt and checked on the Mac (arm64); formal image not built here |
+| C | Read-only report of top missing third-party headers and OTHER_ERROR messages and classes | `build_failure_report.py` | Done `5253a4a` |
+| C | OTHER_ERROR classes a compiler option would change (implicit function declaration, int conversion, incompatible function pointer: errors in clang 16) | none | **Waiting for the authors' decision**; nothing changed |
+| D | `--sample N --seed S` in run_pipeline and every scoped step: N random programs per language, reproducible; scope, batches, tiers and gaps in the manifest; `--limit` unchanged | `run_scope.py`, `run_pipeline.py` | Done `74aad5a` |
+| D | `--jobs N` (default 1, at most 6) becomes `--workers` of CBMC, KLEE, both replays and dynamic | `run_pipeline.steps_for`, `config.PIPELINE_MAX_JOBS` | Done `74aad5a` |
+| E | Sittings: static,formal then dynamic,matrix on Linux, probe,report on the Mac; the formal seed run is found from the run's own earlier stage; `stages_done` in the manifest | `run_pipeline.continue_run`, `run_stages` | Done `74aad5a`, tested with stub steps |
+| E | A failed or interrupted stage (lock free, manifest RUNNING) is redone by the same --continue-run command: output set aside, partial dynamic rows of the run deleted, review resumed; a step during which the machine slept fails its timed stage | `run_pipeline.set_aside`, `run_lock`, `suspend_clock` | Done `74aad5a`; sleep detection uses CLOCK_BOOTTIME, Linux only |
+
 ---
 
 ## Not fixable in code (authors must do these)
@@ -697,4 +720,6 @@ of batch 1 that do not compile are exactly the rows the fetch could not do.
 - **Not done.** Run collection v2 (Phase 10; order in `README.md`, "Collection v2") and check the report's CAPPED / SHORT / INCOMPLETE queries.
 - **Not done.** Phase 11 on Linux: rebuild the dynamic image and build `docker/static_c`, run `diagnose_kills.py` on prog_000084, prog_000096, prog_000111, run `compile_check.py --recompute`, and run `list_python_imports.py` on the real database, then choose the packages to install.
 - **Not done.** Phase 12: fetch headers on the Mac, pack, unpack and verify on Linux, `compile_check.py --recompute --header-store`, then a trial (commands in `README.md`, "C build ladder").
+- **Not done.** Phase 13 on Linux: rebuild the three images (dev packages), `compile_check.py --recompute`, `build_analysis_set.py`, a `--sample` trial, then the final run in sittings (commands in `README.md`, step 7).
+- **Not decided.** OTHER_ERROR: whether to add `-Wno-error=implicit-function-declaration`, `-Wno-error=int-conversion` and `-Wno-error=incompatible-function-pointer-types` for clang (Phase 13 C), and whether to add `-I`/`-l` flags (pkg-config) for MPI, glib/GTK, `SDL.h` and `Python.h`.
 - **Not decided.** How batch-2 rows enter stage 1 (`filter_stage1.py` needs `keyword_in_comment`, which nothing sets for batch 2).
