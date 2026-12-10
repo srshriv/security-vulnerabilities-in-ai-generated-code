@@ -135,13 +135,17 @@ CREATE TABLE IF NOT EXISTS selection_runs (
     corpus_db TEXT NOT NULL,
     corpus_raw_files INTEGER NOT NULL,
     corpus_max_id INTEGER,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    superseded_by INTEGER,   -- the later run that replaced this one (select_v2.py); import_v2.py refuses it
+    superseded_at TEXT
 );
 
 -- Every downloaded file that passed the content check for at least one phrase, per run.
 -- primary_phrase: the phrase the file is filed under (TOOL before GENERIC, then the
 -- earliest matched line, then the order of config.collection_phrases()); its group, tool
 -- and query. skip_reason (NULL = new file):
+--   PHRASE_NOT_IN_COMMENT   the primary phrase fails the stage-1 comment rule
+--                           (verify_comment_location.phrase_in_comment)
 --   IN_RAW_FILES_PATH       same repository and path as a raw_files row
 --   IN_RAW_FILES_CONTENT    same whitespace-normalised content hash as a raw_files row
 --   SAME_PATH_OTHER_COMMIT  another commit of the same repository and path is kept

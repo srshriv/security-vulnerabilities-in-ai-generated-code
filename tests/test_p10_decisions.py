@@ -138,9 +138,13 @@ def test_stage1_treats_both_batches_the_same(db, tmp_path, monkeypatch, capsys):
     add(st, "new/b", "y.c", content='const char *s = "Written by Claude";\nint b;\n' + "int pad2;\n" * 40)
     st.execute("UPDATE candidates SET licence='MIT', star_count=1, raw_url='u', content_sha256='h'")
     st.commit()
+    # a selection made without the stage-1 rule (like selection run 1, C): import still records
+    # keyword_in_comment = 0 and stage 1 rejects the file
+    monkeypatch.setattr(select_v2, "phrase_in_comment", lambda *a: 1)
     corpus = config.connect(str(db), read_only=True)
     select_v2.select(st, corpus, str(db), 1)
     corpus.close(); st.close()
+    monkeypatch.undo()
     inserted, _, fail = import_v2.run(str(db), sp, backup_of(db, tmp_path / "bk.sqlite3"))
     assert inserted == 2 and fail == {("C", "claude"): 1}
     monkeypatch.setattr(config, "CORPUS_DB", str(db))
