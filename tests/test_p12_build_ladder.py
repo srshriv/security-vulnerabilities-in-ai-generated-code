@@ -482,10 +482,9 @@ def test_every_tier_in_the_real_sandbox_with_mounted_headers(store):
         got = compile_check.c_ladder(progs, plans, ("gcc11", "clang16"), vols)
     t = {pid: {tc: r["tier"] for tc, r in by.items()} for pid, by in got.items()}
     assert t["alone"] == {"gcc11": "ALONE", "clang16": "ALONE"}
-    # memmem: GCC 11 accepts the implicit declaration. Phase 13 decision: Clang 16's last attempt at
-    # ALONE adds config.C_PERMISSIVE_FLAGS, which accepts it too (before: ALONE_GNU), recorded as permissive
-    assert t["gnu"] == {"gcc11": "ALONE", "clang16": "ALONE"}
-    assert got["gnu"]["clang16"]["permissive"] == 1 and got["gnu"]["gcc11"]["permissive"] == 0
+    assert t["gnu"] == {"gcc11": "ALONE", "clang16": "ALONE_GNU"}       # memmem: GCC 11 accepts, Clang 16 needs it
+    # the permissive options are the last resort: ALONE_GNU declares memmem correctly and wins
+    assert got["gnu"]["clang16"]["permissive"] == 0 and got["gnu"]["gcc11"]["permissive"] == 0
     assert got["alone"]["clang16"]["permissive"] == 0
     assert t["ok"] == {"gcc11": "WITH_HEADERS", "clang16": "WITH_HEADERS"}
     assert t["lib"] == {"gcc11": "WITH_HEADERS_COMPILE_ONLY", "clang16": "WITH_HEADERS_COMPILE_ONLY"}

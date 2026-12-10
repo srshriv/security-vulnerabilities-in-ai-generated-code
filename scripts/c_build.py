@@ -223,20 +223,17 @@ def header_mount(builds, image=None, use=None, store=None):
 def attempts(has_headers, sources, permissive=False):
     """Ordered attempts [(tier, source, gnu, headers, mode, permissive)] of the build ladder for one
     toolchain; sources: the source keys to try, in order ('orig', 'repaired'). permissive (a
-    toolchain in config.C_PERMISSIVE_TOOLCHAINS): each tier's attempts are repeated with
-    config.C_PERMISSIVE_FLAGS as the last attempts of that tier."""
+    toolchain in config.C_PERMISSIVE_TOOLCHAINS): only after every ordinary attempt of every tier
+    has failed, the whole ladder is walked again with config.C_PERMISSIVE_FLAGS (the very last
+    resort: an implicit declaration is assumed to return int, so a permissive build can crash
+    because of the build; a clean build at any tier wins over a permissive one at an earlier tier)."""
     steps = [("ALONE", False, False, "link"), ("ALONE_GNU", True, False, "link")]
     if has_headers:
         steps += [("WITH_HEADERS", False, True, "link"), ("WITH_HEADERS", True, True, "link")]
     steps += [("WITH_HEADERS_COMPILE_ONLY", False, has_headers, "compile"),
               ("WITH_HEADERS_COMPILE_ONLY", True, has_headers, "compile")]
-    out = []
-    for tier in dict.fromkeys(t for t, *_ in steps):
-        group = [(t, src, gnu, hdr, mode) for t, gnu, hdr, mode in steps if t == tier for src in sources]
-        out += [g + (False,) for g in group]
-        if permissive:
-            out += [g + (True,) for g in group]
-    return out
+    ordinary = [(tier, src, gnu, hdr, mode) for tier, gnu, hdr, mode in steps for src in sources]
+    return [a + (False,) for a in ordinary] + ([a + (True,) for a in ordinary] if permissive else [])
 
 
 LADDER_FUNCTIONS = r"""

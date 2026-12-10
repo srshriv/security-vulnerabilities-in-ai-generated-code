@@ -281,15 +281,15 @@ COMPILER_VERSIONS = {}
 def choose_source(by_tc):
     """'orig' or 'repaired' from {toolchain: {'orig': row, 'repaired': row}}: the repaired source
     (COMMON_HEADERS preamble) only when its tier is at least as good under every toolchain and
-    better under one (config.C_BUILD_TIERS order; at the same tier a result without
-    config.C_PERMISSIVE_FLAGS is better than one that needed them, Phase 13 decision); None when a
-    toolchain has no result."""
+    better under one (a result without config.C_PERMISSIVE_FLAGS is better than one that needed
+    them at any tier, then config.C_BUILD_TIERS order; Phase 13 decision); None when a toolchain
+    has no result."""
     rank = {t: k for k, t in enumerate(config.C_BUILD_TIERS)}
     better = False
     for rows in by_tc.values():
         if rows.get("orig") is None or rows.get("repaired") is None:
             return None
-        o, r = ((rank[rows[k]["tier"]], int(bool(rows[k].get("permissive")))) for k in ("orig", "repaired"))
+        o, r = ((int(bool(rows[k].get("permissive"))), rank[rows[k]["tier"]]) for k in ("orig", "repaired"))
         if r > o:
             return "orig"
         better = better or r < o

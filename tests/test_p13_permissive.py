@@ -1,4 +1,4 @@
-"""Phase 13 decision: clang 16's permissive options as the last attempt at each tier.
+"""Phase 13 decision: clang 16's permissive options as the very last resort, after every tier.
 
 -Wno-error=implicit-function-declaration, -Wno-error=int-conversion and
 -Wno-error=incompatible-function-pointer-types (config.C_PERMISSIVE_FLAGS), clang16 only. The
@@ -28,15 +28,13 @@ def test_the_options_and_toolchain_are_the_decided_ones():
     assert config.C_PERMISSIVE_TOOLCHAINS == ("clang16",)
 
 
-def test_permissive_attempts_close_each_tier():
-    steps = c_build.attempts(True, ("orig",), permissive=True)
-    assert [(a[0], a[5]) for a in steps] == [
-        ("ALONE", False), ("ALONE", True), ("ALONE_GNU", False), ("ALONE_GNU", True),
-        ("WITH_HEADERS", False), ("WITH_HEADERS", False), ("WITH_HEADERS", True), ("WITH_HEADERS", True),
-        ("WITH_HEADERS_COMPILE_ONLY", False), ("WITH_HEADERS_COMPILE_ONLY", False),
-        ("WITH_HEADERS_COMPILE_ONLY", True), ("WITH_HEADERS_COMPILE_ONLY", True)]
-    # the permissive copy of a tier repeats exactly its attempts
-    assert [a[:5] for a in steps if a[5]] == [a[:5] for a in c_build.attempts(True, ("orig",))]
+def test_permissive_attempts_come_after_every_ordinary_tier():
+    steps = c_build.attempts(True, ("orig", "repaired"), permissive=True)
+    plain = c_build.attempts(True, ("orig", "repaired"))
+    n = len(plain)
+    assert [a[:5] for a in steps[:n]] == [a[:5] for a in plain] and not any(a[5] for a in steps[:n])
+    assert [a[:5] for a in steps[n:]] == [a[:5] for a in plain] and all(a[5] for a in steps[n:])
+    assert [a[0] for a in steps[n:]][:2] == ["ALONE", "ALONE"] and steps[n - 1][0] == "WITH_HEADERS_COMPILE_ONLY"
     assert not any(a[5] for a in c_build.attempts(True, ("orig",)))           # other toolchains: unchanged
 
 
@@ -44,9 +42,11 @@ def test_ladder_script_adds_the_options_only_to_permissive_attempts():
     s = c_build.ladder_script("clang", [("p1", {"orig": "src/p1.c"}, None, ("orig",))], permissive=True)
     line = [ln for ln in s.splitlines() if ln.startswith("attempt p1_0")][0]
     parts = line.split(" || ")
-    assert parts[0] == "attempt p1_0 src/p1.c link"
-    assert parts[1] == "attempt p1_1 src/p1.c link " + " ".join(PERM)
-    assert parts[2] == "attempt p1_2 src/p1.c link -D_GNU_SOURCE"
+    assert parts[:4] == ["attempt p1_0 src/p1.c link", "attempt p1_1 src/p1.c link -D_GNU_SOURCE",
+                         "attempt p1_2 src/p1.c compile", "attempt p1_3 src/p1.c compile -D_GNU_SOURCE"]
+    assert parts[4] == "attempt p1_4 src/p1.c link " + " ".join(PERM)
+    assert parts[5] == "attempt p1_5 src/p1.c link -D_GNU_SOURCE " + " ".join(PERM)
+    assert all("Wno-error" not in p for p in parts[:4])
     assert "Wno-error" not in c_build.ladder_script("gcc", [("p1", {"orig": "src/p1.c"}, None, ("orig",))])
 
 
@@ -55,13 +55,17 @@ def files_for(rcs):
 
 
 def test_interpret_records_the_permissive_attempt():
-    row = c_build.interpret("k", files_for([1, 0]), False, ("orig",), permissive=True)
+    # without headers: ALONE, ALONE_GNU, COMPILE_ONLY x2, then the same four with the options
+    row = c_build.interpret("k", files_for([1, 1, 1, 1, 0]), False, ("orig",), permissive=True)
     assert row["tier"] == "ALONE" and row["permissive"] == 1 and row["gnu_source"] == 0
-    assert json.loads(row["attempts"])[1]["permissive"] is True
+    assert json.loads(row["attempts"])[4]["permissive"] is True
     row = c_build.interpret("k", files_for([0]), False, ("orig",), permissive=True)
     assert row["tier"] == "ALONE" and row["permissive"] == 0
-    row = c_build.interpret("k", files_for([1, 1, 0]), False, ("orig",), permissive=True)
+    row = c_build.interpret("k", files_for([1, 0]), False, ("orig",), permissive=True)
     assert row["tier"] == "ALONE_GNU" and row["permissive"] == 0
+    # a clean compile-only build wins over a permissive ALONE build
+    row = c_build.interpret("k", files_for([1, 1, 0]), False, ("orig",), permissive=True)
+    assert row["tier"] == "WITH_HEADERS_COMPILE_ONLY" and row["permissive"] == 0
     row = c_build.interpret("k", files_for([1] * 8), False, ("orig",), permissive=True)
     assert row["tier"] == "NONE" and row["permissive"] == 0
 
@@ -83,7 +87,9 @@ def test_source_choice_prefers_no_permissive_options_at_the_same_tier():
         return {"tier": tier, "permissive": perm}
     assert compile_check.choose_source({"gcc11": {"orig": r("ALONE"), "repaired": r("ALONE")},
                                         "clang16": {"orig": r("ALONE", 1), "repaired": r("ALONE")}}) == "repaired"
-    assert compile_check.choose_source({"clang16": {"orig": r("ALONE", 1), "repaired": r("ALONE_GNU")}}) == "orig"
+    # a clean build at any tier wins over a permissive one at an earlier tier
+    assert compile_check.choose_source({"clang16": {"orig": r("ALONE", 1), "repaired": r("ALONE_GNU")}}) == "repaired"
+    assert compile_check.choose_source({"clang16": {"orig": r("ALONE_GNU"), "repaired": r("ALONE", 1)}}) == "orig"
     assert compile_check.choose_source({"clang16": {"orig": r("ALONE"), "repaired": r("ALONE", 1)}}) == "orig"
 
 
