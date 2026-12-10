@@ -6,9 +6,10 @@ def require_tables(conn):
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     cols = {r[1] for r in conn.execute("PRAGMA table_info(dynamic_results)")}
     need = {"run_id", "language", "exec_status", "exec_method", "crash_stacks", "dynamic_cwes",
-            "line_coverage_pct", "coverage_status", "exec_details"}
-    if "dynamic_runs" not in tables or not need <= cols:
-        sys.exit("ERROR: dynamic tables/columns missing (dynamic_runs, dynamic_results.exec_status ...). "
+            "line_coverage_pct", "coverage_status", "exec_details", "fn_exec_status", "fn_counts"}
+    if "dynamic_runs" not in tables or "dynamic_function_results" not in tables or not need <= cols:
+        sys.exit("ERROR: dynamic tables/columns missing (dynamic_runs, dynamic_function_results, "
+                 "dynamic_results.exec_status / fn_exec_status ...). "
                  "Run scripts/migrate.py first.")
 
 

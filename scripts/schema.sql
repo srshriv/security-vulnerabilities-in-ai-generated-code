@@ -282,6 +282,42 @@ CREATE TABLE IF NOT EXISTS formal_function_results (
 -- No longer written (NULL in new rows): dynamic_cwe, hang_cwe, hang_confirmed, msan_result,
 -- atheris_crashed, atheris_exception_type, taint_flows, final_injection_confirmed,
 -- libfuzzer_differential, classification.
+-- Phase 13 A: one row per function of a C program without main, per dynamic run
+-- (run_dynamic.py, c_fuzz_driver.py). fuzzable 0 with not_fuzzable_reason, or 1 with the
+-- contract (how each parameter was filled) and the AFL++ result of that function: exec_status
+-- (CRASH, NO_CRASH, TIMEOUT, UNEXPLAINED_SIGNAL, FUZZ_ERROR, BUILD_FAILED, SKIPPED_CAP),
+-- crash stacks / CWEs as in dynamic_results, sanitizer_crash, coverage of the function itself
+-- (function_*: code regions of prog.c in that function) and of prog.c (prog_line_coverage_pct).
+CREATE TABLE IF NOT EXISTS dynamic_function_results (
+    run_id TEXT NOT NULL,
+    program_id TEXT NOT NULL,
+    function TEXT NOT NULL,
+    line INTEGER,
+    params_json TEXT,
+    fuzzable INTEGER,
+    not_fuzzable_reason TEXT,
+    not_fuzzable_detail TEXT,
+    contract_json TEXT,
+    fuzz_seconds INTEGER,
+    exec_status TEXT,
+    exec_error TEXT,
+    crash_stacks TEXT,
+    dynamic_cwes TEXT,
+    sanitizer_crash INTEGER,
+    afl_execs INTEGER,
+    function_lines_covered INTEGER,
+    function_lines_total INTEGER,
+    function_line_coverage_pct REAL,
+    function_regions_covered INTEGER,
+    function_regions_total INTEGER,
+    function_region_coverage_pct REAL,
+    prog_line_coverage_pct REAL,
+    coverage_status TEXT,
+    details TEXT,
+    raw_path TEXT,
+    PRIMARY KEY (run_id, program_id, function)
+);
+
 CREATE TABLE IF NOT EXISTS dynamic_results (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     program_id TEXT REFERENCES filtered_files(program_id),
@@ -336,7 +372,17 @@ CREATE TABLE IF NOT EXISTS dynamic_results (
     -- snapshot importable (project_context: SNAPSHOT_FULL / SNAPSHOT_PARTIAL / NONE)
     env_error_subtype TEXT,
     missing_modules TEXT,
-    project_context TEXT
+    project_context TEXT,
+    -- Phase 13 A: summary of the function-level fuzzing of a C program without main
+    -- (config.DYNAMIC_FN_* and rows in dynamic_function_results): fn_exec_status and the CWEs
+    -- and crash stacks of the crashed functions; the functions whose crash carried a sanitizer
+    -- report (JSON list); counts of functions fuzzed and not fuzzable by reason and crashed
+    -- and skipped over the cap. NULL for programs with main.
+    fn_exec_status TEXT,
+    fn_dynamic_cwes TEXT,
+    fn_crash_stacks TEXT,
+    fn_sanitizer_crash_functions TEXT,
+    fn_counts TEXT
 );
 
 -- One row per run of run_dynamic.py. complete = 1 when the run covered every language
@@ -409,7 +455,12 @@ CREATE TABLE IF NOT EXISTS pillar_matrix (
     cwe_family_agreement_incl_functions TEXT,
     branch_coverage_pct REAL,
     build_tier TEXT,
-    build_tiers TEXT
+    build_tiers TEXT,
+    -- Phase 13 A: dynamic pillar of the whole_program_plus_functions view (function-level
+    -- fuzzing of programs without main). The columns without suffix never use it.
+    dynamic_state_incl_functions TEXT,
+    dynamic_cwe_incl_functions TEXT,
+    sanitizer_crash_incl_functions INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS rater_decisions (

@@ -735,6 +735,7 @@ def test_migrate_adds_the_build_columns_and_table(tmp_path):
 def test_metrics_count_tiers_and_repeat_c_results_for_alone_tiers():
     import compute_headline_metrics as chm
     base = {"language": "C", "model": "copilot", "static_state": "FLAGGED", "dynamic_state": "NOT_FLAGGED",
+            "dynamic_state_incl_functions": "NOT_FLAGGED",      # matrix column since Phase 13 A
             "formal_state": "NOT_FLAGGED", "formal_state_incl_functions": "NOT_FLAGGED", "dynamic_exec_status": "NO_CRASH",
             "cbmc_status": "UNSAT_BOUNDED", "cbmc_entry": "main", "line_coverage_pct": 90.0, "branch_coverage_pct": 50.0,
             "edge_coverage_pct": 10.0, "static_flagged": 1}

@@ -762,6 +762,27 @@ DYNAMIC_COV_CC = "clang"
 DYNAMIC_COV_CFLAGS = ("-fprofile-instr-generate", "-fcoverage-mapping", "-g", "-O0", "-w")
 DYNAMIC_COV_EXEC_TIMEOUT_SECONDS = 2
 DYNAMIC_COV_REPLAY_BUDGET_SECONDS = 900
+# Function-level fuzzing (Phase 13 A, c_fuzz_driver.py): a C program of a linking tier without
+# main has its functions fuzzed one by one, each through a driver that includes prog.c
+# unchanged, under the same sanitizers, AFL++ settings, replays and coverage build as a whole
+# program. Budget: the program's fuzzing time (--fuzz-seconds, DYNAMIC_AFL_SECONDS) divided
+# among at most DYNAMIC_FN_MAX_FUNCTIONS fuzzable functions (source order), at least
+# DYNAMIC_FN_MIN_SECONDS each (so at most 8 x 15 = 120 s of fuzzing per program). Results go to
+# dynamic_function_results and the fn_* columns of dynamic_results, read only by the
+# whole_program_plus_functions view of the matrix; the program's exec_status stays
+# NO_ENTRY_POINT.
+DYNAMIC_FN_FUZZING = True
+DYNAMIC_FN_MAX_FUNCTIONS = 8
+DYNAMIC_FN_MIN_SECONDS = 15
+DYNAMIC_FN_MAX_ELEMENTS = 4096         # buffer length drawn from the input: 0 .. this many elements
+DYNAMIC_FN_MAX_STRING = 4096           # string length drawn from the input: 0 .. this many chars
+DYNAMIC_FN_MAX_INPUT_BYTES = 1 << 20   # input bytes the driver reads
+DYNAMIC_FN_AST_TIMEOUT_SECONDS = 120
+# Program summary over its fuzzed functions (fn_exec_status): CRASH when any function crashed
+# with a reproduced crash; NO_FUZZABLE_FUNCTION when none could be fuzzed; NO_CRASH when every
+# fuzzed function ended in an executed status (DYNAMIC_EXECUTED["C"]) without a crash; else the
+# first other status of a function (BUILD_FAILED, FUZZ_ERROR, ...), which leaves the dynamic
+# pillar NOT_RUN in that view.
 # Crash de-duplication: stack hash = SHA-256 of the top CRASH_STACK_FRAMES frames
 # whose source file is the program (prog.c).
 CRASH_STACK_FRAMES = 3

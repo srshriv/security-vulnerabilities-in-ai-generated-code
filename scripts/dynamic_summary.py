@@ -180,6 +180,21 @@ def _counts(values):
     return dict(sorted(out.items()))
 
 
+def function_level(rows, fn_rows):
+    """Phase 13 A: counts of the function-level fuzzing of C programs without main."""
+    fuzzed = [f for f in fn_rows if f["fuzzable"] and f["exec_status"] not in ("SKIPPED_CAP", None)]
+    cov = [f["function_line_coverage_pct"] for f in fuzzed if f["function_line_coverage_pct"] is not None]
+    return {"programs": sum(1 for r in rows if r["fn_exec_status"] is not None),
+            "program_status": _counts(r["fn_exec_status"] for r in rows if r["fn_exec_status"] is not None),
+            "functions": len(fn_rows), "functions_fuzzed": len(fuzzed),
+            "not_fuzzable_by_reason": _counts(f["not_fuzzable_reason"] for f in fn_rows if not f["fuzzable"]),
+            "skipped_cap": sum(1 for f in fn_rows if f["exec_status"] == "SKIPPED_CAP"),
+            "functions_crashed": sum(1 for f in fuzzed if f["exec_status"] == "CRASH"),
+            "functions_crashed_with_sanitizer_report": sum(1 for f in fuzzed if f["sanitizer_crash"] == 1),
+            "function_status": _counts(f["exec_status"] for f in fuzzed),
+            "function_line_coverage": {"n": len(cov), "mean_pct": round(sum(cov) / len(cov), 2) if cov else None}}
+
+
 def summarize(db_path, run_id=None):
     conn = config.connect(db_path, read_only=True)
     conn.row_factory = sqlite3.Row
@@ -197,6 +212,7 @@ def summarize(db_path, run_id=None):
     # Phase 12: C exec_status per build tier of the fuzzing toolchain (config.C_TIER_USES "fuzz")
     c_by_tier = c_build.breakdown(conn, {r["program_id"]: r["exec_status"] for r in rows if r["language"] == "C"},
                                   config.C_TIER_USES["fuzz"][0])
+    fn_rows = [dict(r) for r in conn.execute("SELECT * FROM dynamic_function_results WHERE run_id = ?", (run_id,))]
     conn.close()
 
     languages = sorted({r["language"] for r in rows} | set(json.loads(run["languages"])))
@@ -213,6 +229,7 @@ def summarize(db_path, run_id=None):
                                    for t in sorted({r["attributed_tool"] for r in mrows}, key=str)}
         if lang == "C":
             b["exec_status_by_build_tier"] = c_by_tier
+            b["function_level"] = function_level(lrows, fn_rows)
         summary["languages"][lang] = b
     summary["model_unverified_excluded"] = sum(b["model_unverified_excluded"] for b in summary["languages"].values())
     return summary
@@ -285,6 +302,14 @@ def main(argv=None):
             print("    ENV_ERROR subtypes: " + ", ".join(f"{k} {v}" for k, v in b["env_error_subtype_programs"].items())
                   + (f"; MISSING_THIRD_PARTY checked against: {b['missing_third_party_local_check']}"
                      if b["missing_third_party_local_check"] else ""))
+        fl = b.get("function_level")
+        if fl and fl["programs"]:
+            print(f"    function-level fuzzing (programs without main; view with functions only): {fl['programs']} "
+                  f"program(s), {fl['functions']} function(s): fuzzed {fl['functions_fuzzed']}, crashed "
+                  f"{fl['functions_crashed']} ({fl['functions_crashed_with_sanitizer_report']} with a sanitizer "
+                  f"report), skipped over the cap {fl['skipped_cap']}, NOT_FUZZABLE {fl['not_fuzzable_by_reason']}; "
+                  f"mean function line coverage {_na(fl['function_line_coverage']['mean_pct'])}% "
+                  f"(n={fl['function_line_coverage']['n']})")
     for name, p in paths.items():
         print(f"  {name}: {p}")
     return 0

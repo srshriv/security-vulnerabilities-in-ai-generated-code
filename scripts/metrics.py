@@ -64,7 +64,7 @@ def review_label(matrix_row, level):
         if matrix_row.get("classification" + sfx) == "CONFIRMED":
             return 1
         if (matrix_row.get("formal_state" + sfx) not in (None, "NOT_RUN", "NOT_APPLICABLE")
-                and matrix_row.get("dynamic_state") not in (None, "NOT_RUN", "NOT_APPLICABLE")):
+                and matrix_row.get("dynamic_state" + sfx) not in (None, "NOT_RUN", "NOT_APPLICABLE")):
             return 0
         return None
     raise ValueError(f"unknown ground-truth level {level!r}")

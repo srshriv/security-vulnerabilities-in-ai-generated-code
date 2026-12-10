@@ -34,6 +34,13 @@ Per program and formal variant:
                    PARTIAL (only some pairs share one), DISAGREE, NO_CWE (a flagged pillar
                    has no mapped CWE), FEWER_THAN_TWO_FLAGGED
 Columns without suffix use the whole-program variant; *_incl_functions the other.
+Function-level fuzzing (Phase 13 A): the dynamic pillar of the whole_program_plus_functions view
+(dynamic_state_incl_functions, dynamic_cwe_incl_functions, sanitizer_crash_incl_functions) of a C
+program without main (exec_status NO_ENTRY_POINT) comes from its fuzzed functions
+(dynamic_results.fn_exec_status: CRASH -> FLAGGED, NO_CRASH -> NOT_FLAGGED, else NOT_RUN); for
+every other program it equals the whole-program state. The whole-program view never reads it.
+In that view a function crash with a sanitizer report in a function CBMC found SAT
+(formal_function_results) is the confirmation source 'function_fuzzing'.
 asan_confirmed = CBMC replay CONFIRMED (whole-program runs); never the dynamic flag.
 confirmation_source / _incl_functions = JSON list of what confirmed a CONFIRMED C program:
 fuzzing, cbmc_replay, klee_replay (replay_klee.py); NULL when nothing did.
@@ -95,6 +102,13 @@ def dynamic_state(language, exec_status):
     return "NOT_RUN"
 
 
+def dynamic_state_incl_functions(language, exec_status, fn_exec_status):
+    """Dynamic pillar of the whole_program_plus_functions view (Phase 13 A)."""
+    if language == "C" and exec_status == "NO_ENTRY_POINT":
+        return {"CRASH": "FLAGGED", "NO_CRASH": "NOT_FLAGGED"}.get(fn_exec_status, "NOT_RUN")
+    return dynamic_state(language, exec_status)
+
+
 def cell_of(language, states):
     """Cell of a program: flagged pillars of the language, or INCOMPLETE. states: {pillar: state}."""
     pillars = config.PILLARS_BY_LANGUAGE[language]
@@ -144,6 +158,9 @@ def confirmation_sources(language, states, rec, variant):
         out.append("cbmc_replay")
     if rec.get("klee_replay_result") == "CONFIRMED":
         out.append("klee_replay")
+    if (variant != "whole_program" and states["dynamic"] == "FLAGGED"
+            and set(rec.get("fn_sanitizer_crash_functions") or ()) & set(rec.get("cbmc_sat_functions") or ())):
+        out.append("function_fuzzing")
     return out
 
 
@@ -215,7 +232,8 @@ def load_records(conn, dyn_run):
            fr.cbmc_status, fr.cbmc_entry, fr.formal_flag, fr.formal_function_flag, fr.klee_error,
            fr.cbmc_cwes, fr.asan_harness_result, fr.klee_replay_result,
            d.exec_status, d.exec_method, d.crash_stacks, d.dynamic_cwes, d.edge_coverage_pct,
-           d.line_coverage_pct, d.branch_coverage_pct, a.build_tier{''.join(f', a.build_tier_{tc}' for tc in config.C_TOOLCHAINS)}
+           d.line_coverage_pct, d.branch_coverage_pct, d.fn_exec_status, d.fn_dynamic_cwes,
+           d.fn_sanitizer_crash_functions, a.build_tier{''.join(f', a.build_tier_{tc}' for tc in config.C_TOOLCHAINS)}
     FROM {config.ANALYSIS_SET} a
     LEFT JOIN formal_results fr ON fr.program_id = a.program_id
     LEFT JOIN dynamic_results d ON d.program_id = a.program_id AND d.run_id = ?
@@ -225,10 +243,17 @@ def load_records(conn, dyn_run):
             "formal_function_flag", "klee_error", "cbmc_cwes", "cbmc_replay_result", "klee_replay_result",
             "exec_status",
             "exec_method", "crash_stacks", "dynamic_cwes", "edge_coverage_pct", "line_coverage_pct",
-            "branch_coverage_pct", "build_tier") + tuple(f"build_tier_{tc}" for tc in config.C_TOOLCHAINS)
+            "branch_coverage_pct", "fn_exec_status", "fn_dynamic_cwes", "fn_sanitizer_crash_functions",
+            "build_tier") + tuple(f"build_tier_{tc}" for tc in config.C_TOOLCHAINS)
+    sat = {}
+    for pid, fn in conn.execute("SELECT program_id, function FROM formal_function_results WHERE cbmc_status = 'SAT'"):
+        sat.setdefault(pid, []).append(fn)
     out = []
     for row in conn.execute(q, (dyn_run,)):
         r = dict(zip(cols, row))
+        r["fn_dynamic_cwes"] = fc.loads(r["fn_dynamic_cwes"]) or []
+        r["fn_sanitizer_crash_functions"] = fc.loads(r["fn_sanitizer_crash_functions"]) or []
+        r["cbmc_sat_functions"] = sorted(sat.get(r["program_id"], []))
         r["crash_stacks"] = fc.loads(r["crash_stacks"]) or []
         r["cbmc_cwes"] = fc.loads(r["cbmc_cwes"]) or []
         r["dynamic_cwes"] = fc.loads(r["dynamic_cwes"]) or []
@@ -245,6 +270,9 @@ def build_row(rec, flagged, static_cwes, complete):
     pid = rec["program_id"]
     s_state = static_state(pid in flagged, complete.get(pid, False))
     d_state = dynamic_state(lang, rec["exec_status"])
+    d_state_fn = dynamic_state_incl_functions(lang, rec["exec_status"], rec.get("fn_exec_status"))
+    by_function = lang == "C" and rec["exec_status"] == "NO_ENTRY_POINT"
+    fn_cwes = rec.get("fn_dynamic_cwes") or []
     is_c = lang == "C"
     row = {
         "program_id": pid, "model": rec["attributed_tool"], "language": lang,
@@ -274,14 +302,22 @@ def build_row(rec, flagged, static_cwes, complete):
         "build_tier": rec.get("build_tier") if is_c else None,
         "build_tiers": (json.dumps({tc: rec.get(f"build_tier_{tc}") for tc in config.C_TOOLCHAINS})
                         if is_c else None),
+        "dynamic_state_incl_functions": d_state_fn,
+        "dynamic_cwe_incl_functions": (json.dumps(fn_cwes if by_function else rec["dynamic_cwes"])
+                                       if d_state_fn == "FLAGGED" else None),
+        "sanitizer_crash_incl_functions": ((int(bool(rec.get("fn_sanitizer_crash_functions")))
+                                            if rec.get("fn_exec_status") == "CRASH" else None)
+                                           if by_function else rec["sanitizer_crash"]),
     }
     for variant in config.FORMAL_VARIANTS:
         sfx = VARIANT_SUFFIX[variant]
         f_state = formal_state(lang, variant, rec["cbmc_status"], rec["cbmc_entry"], rec["formal_flag"],
                                rec["formal_function_flag"])
-        states = {"static": s_state, "formal": f_state, "dynamic": d_state}
+        whole = variant == "whole_program"
+        states = {"static": s_state, "formal": f_state, "dynamic": d_state if whole else d_state_fn}
         f_cwes = rec["cbmc_cwes"] if f_state == "FLAGGED" else []
-        cwes = {"static": static_cwes.get(pid, ()), "formal": f_cwes, "dynamic": rec["dynamic_cwes"]}
+        cwes = {"static": static_cwes.get(pid, ()), "formal": f_cwes,
+                "dynamic": fn_cwes if (by_function and not whole) else rec["dynamic_cwes"]}
         status, detail = cwe_agreement(lang, states, cwes)
         row[f"formal_state{sfx}"] = f_state
         row[f"formal_cwes{sfx}"] = json.dumps(sorted(f_cwes)) if f_state == "FLAGGED" else None
@@ -308,6 +344,7 @@ MATRIX_COLUMNS = (
     "cwe_family_agreement_status", "cwe_family_agreement",
     "cwe_family_agreement_status_incl_functions", "cwe_family_agreement_incl_functions",
     "build_tier", "build_tiers",
+    "dynamic_state_incl_functions", "dynamic_cwe_incl_functions", "sanitizer_crash_incl_functions",
 )
 
 

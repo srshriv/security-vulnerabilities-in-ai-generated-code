@@ -82,9 +82,12 @@ import re
 import shlex
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from c_functions import functions_from_ast
 from datetime import datetime, timezone
 
 import c_build
+import c_fuzz_driver as fz
 import config
 import deduplicate_crashes as dd
 import dynamic_common as dc
@@ -112,7 +115,14 @@ COLUMNS = ("program_id", "run_id", "language", "compile_status", "exec_method", 
            "branches_covered", "branches_total", "branch_coverage_pct", "regions_covered", "regions_total",
            "region_coverage_pct", "functions_covered", "functions_total", "function_coverage_pct",
            "coverage_status",
-           "exec_details", "raw_path", "env_error_subtype", "missing_modules", "project_context")
+           "exec_details", "raw_path", "env_error_subtype", "missing_modules", "project_context",
+           "fn_exec_status", "fn_dynamic_cwes", "fn_crash_stacks", "fn_sanitizer_crash_functions", "fn_counts")
+FUNCTION_COLUMNS = ("run_id", "program_id", "function", "line", "params_json", "fuzzable", "not_fuzzable_reason",
+                    "not_fuzzable_detail", "contract_json", "fuzz_seconds", "exec_status", "exec_error",
+                    "crash_stacks", "dynamic_cwes", "sanitizer_crash", "afl_execs", "function_lines_covered",
+                    "function_lines_total", "function_line_coverage_pct", "function_regions_covered",
+                    "function_regions_total", "function_region_coverage_pct", "prog_line_coverage_pct",
+                    "coverage_status", "details", "raw_path")
 # Columns of earlier versions that are no longer written: always NULL in new rows
 # (several have DEFAULT 0 in schema.sql, which would read as "measured, negative").
 LEGACY_NULL = ("dynamic_cwe", "hang_cwe", "hang_confirmed", "msan_result", "atheris_crashed",
@@ -143,10 +153,12 @@ def c_wall_timeout(n_seeds, fuzz_seconds):
             + replays * (1 + config.SIGNAL_RERUNS) * (config.DYNAMIC_EXEC_TIMEOUT_SECONDS + 3))
 
 
-def c_driver(fuzz_seconds, flags=()):
+def c_driver(fuzz_seconds, flags=(), src="prog.c", require_main=True, full_export=False):
     """Shell script run in the sandbox for one C program (written here, not corpus code). flags:
     the clang16 build tier's -D _GNU_SOURCE and -I <project header directories> (Phase 12,
-    c_build.Build.flags("fuzz")), used by the AFL++ build and the coverage build."""
+    c_build.Build.flags("fuzz")), used by the AFL++ build and the coverage build. Function-level
+    fuzzing (Phase 13 A) runs the same steps on a driver (src driver.c, which includes prog.c),
+    without the main check, and also exports llvm-cov's per-function data (full_export)."""
     cc = q(config.DYNAMIC_C_CC)
     cflags = " ".join(q(f) for f in tuple(config.DYNAMIC_C_CFLAGS) + tuple(flags))
     libs = " ".join(q(f) for f in config.DYNAMIC_C_LIBS)
@@ -160,6 +172,11 @@ def c_driver(fuzz_seconds, flags=()):
     cov_cflags = " ".join(q(f) for f in tuple(config.DYNAMIC_COV_CFLAGS) + tuple(flags))
     cov_t = config.DYNAMIC_COV_EXEC_TIMEOUT_SECONDS
     cov_budget = config.DYNAMIC_COV_REPLAY_BUDGET_SECONDS
+    main_check = ("if nm prog.o | grep -Eq ' T main$'; then echo 1 >$R/has_main; else echo 0 >$R/has_main; exit 0; fi"
+                  if require_main else "echo 1 >$R/has_main")
+    full_export_cmd = (f"        timeout -k 5 {b} llvm-cov export -instr-profile=cov.profdata ./prog_cov "
+                       f">$R/llvm_cov_full.json 2>/dev/null\n" if full_export else "")
+    src = q(src)
     return f"""set -u
 R=res
 mkdir -p $R/replay $R/crashes $R/hangs
@@ -186,11 +203,11 @@ replay() {{
   fi
   cap $R/replay/.tmp $R/replay/$2.err
 }}
-timeout -k 5 {b} {cc} {cflags} -c prog.c -o prog.o >$R/.build 2>&1
+timeout -k 5 {b} {cc} {cflags} -c {src} -o prog.o >$R/.build 2>&1
 echo $? >$R/build_obj.rc
 cap $R/.build $R/build.log
 [ "$(cat $R/build_obj.rc)" = 0 ] || exit 0
-if nm prog.o | grep -Eq ' T main$'; then echo 1 >$R/has_main; else echo 0 >$R/has_main; exit 0; fi
+{main_check}
 timeout -k 5 {b} {cc} {cflags} prog.o -o prog {libs} >$R/.link 2>&1
 echo $? >$R/build.rc
 cap $R/.link $R/link.log
@@ -232,7 +249,7 @@ if ls afl/default/queue/id:* >/dev/null 2>&1; then
   echo $? >$R/showmap.rc
   tail -c 20000 $R/.showmap >$R/showmap.log; rm -f $R/.showmap
   # Source-based coverage on a third build: no sanitizers, no AFL++ instrumentation.
-  timeout -k 5 {b} {cov_cc} {cov_cflags} prog.c -o prog_cov {libs} >$R/.covbuild 2>&1
+  timeout -k 5 {b} {cov_cc} {cov_cflags} {src} -o prog_cov {libs} >$R/.covbuild 2>&1
   echo $? >$R/cov_build.rc
   cap $R/.covbuild $R/cov_build.log
   if [ "$(cat $R/cov_build.rc)" = 0 ]; then
@@ -258,7 +275,7 @@ if ls afl/default/queue/id:* >/dev/null 2>&1; then
         timeout -k 5 {b} llvm-cov export -summary-only -instr-profile=cov.profdata ./prog_cov >$R/llvm_cov.json 2>$R/.llvmcov
         echo $? >$R/llvm_cov.rc
         cap $R/.llvmcov $R/llvm_cov.log
-      fi
+{full_export_cmd}      fi
     fi
   fi
 fi
@@ -524,7 +541,137 @@ def analyse_c(pid, source, row, run_dir, fuzz_seconds, seed_run, image=None, bui
     sandbox.write_outputs(r, out_dir, prefix="res")
     row["raw_path"] = fc.rel_results(out_dir)
     files = {k[len("res/"):]: v for k, v in r.files.items() if k.startswith("res/")}
-    return apply_memory_c(interpret_c(files, row), r)
+    row = apply_memory_c(interpret_c(files, row), r)
+    if row["exec_status"] == "NO_ENTRY_POINT" and config.DYNAMIC_FN_FUZZING:
+        row = analyse_functions(pid, source, row, run_dir, fuzz_seconds, image=image, build=build)
+    return row
+
+
+# --------------------------------------------------------------------------- C functions (Phase 13 A)
+
+def list_functions(source, image=None, build=None):
+    """(functions, error): definitions in prog.c from clang's JSON AST, in the dynamic sandbox,
+    with the fuzz tier's flags."""
+    flags = build.flags("fuzz") if build is not None else []
+    r = sandbox.run(image or config.DYNAMIC_SANDBOX_IMAGE,
+                    ["clang", "-Xclang", "-ast-dump=json", "-fsyntax-only", "-w", *flags, "prog.c"],
+                    {"prog.c": source}, timeout=config.DYNAMIC_FN_AST_TIMEOUT_SECONDS,
+                    **({"volumes": build.volumes} if build is not None and build.volumes else {}))
+    if r.error or r.timed_out:
+        return None, f"function listing failed: {r.error or 'timed out'}"
+    try:
+        return functions_from_ast(r.stdout), None
+    except ValueError as e:
+        return None, f"function listing failed (clang exit {r.returncode}): {e}; {(r.stderr or '')[-1500:]}"
+
+
+def function_script(entries):
+    """Driver script: f<k>/fuzz.sh per fuzzed function (c_driver steps on f<k>/driver.c), its
+    res/ moved to res/f<k>/."""
+    lines = ["set -u", "mkdir -p res"]
+    for k in entries:
+        lines += [f"( cd f{k} && sh ./fuzz.sh )", f"mv f{k}/res res/f{k} 2>/dev/null || mkdir -p res/f{k}"]
+    return "\n".join(lines) + "\nexit 0\n"
+
+
+def fn_summary(fn_rows):
+    """(fn_exec_status, counts) of a program from its function rows (config.DYNAMIC_FN_*)."""
+    fuzzed = [f for f in fn_rows if f["fuzzable"] and f["exec_status"] != "SKIPPED_CAP"]
+    reasons = {}
+    for f in fn_rows:
+        if not f["fuzzable"]:
+            reasons[f["not_fuzzable_reason"]] = reasons.get(f["not_fuzzable_reason"], 0) + 1
+    counts = {"functions": len(fn_rows), "fuzzed": len(fuzzed), "not_fuzzable": dict(sorted(reasons.items())),
+              "skipped_cap": sum(1 for f in fn_rows if f["exec_status"] == "SKIPPED_CAP"),
+              "crashed": sum(1 for f in fuzzed if f["exec_status"] == "CRASH"),
+              "status_counts": {}}
+    for f in fuzzed:
+        counts["status_counts"][f["exec_status"]] = counts["status_counts"].get(f["exec_status"], 0) + 1
+    if counts["crashed"]:
+        return "CRASH", counts
+    if not fuzzed:
+        return "NO_FUZZABLE_FUNCTION", counts
+    other = [f["exec_status"] for f in fuzzed if f["exec_status"] not in config.DYNAMIC_EXECUTED["C"]]
+    return (other[0] if other else "NO_CRASH"), counts
+
+
+def analyse_functions(pid, source, row, run_dir, fuzz_seconds, image=None, build=None):
+    """Phase 13 A: fuzz the functions of a program without main (c_fuzz_driver). Fills the fn_*
+    columns of row and row["_functions"] (rows of dynamic_function_results); the program's
+    exec_status stays NO_ENTRY_POINT."""
+    fns, err = list_functions(source, image=image, build=build)
+    if fns is None:
+        row.update(fn_exec_status="FUNCTION_LIST_FAILED", fn_counts={"error": err[:2000]}, _functions=[])
+        return row
+    plans = [fz.plan_function(f) for f in fns]
+    chosen = dict(fz.schedule(plans, fuzz_seconds))
+    fn_rows = []
+    for i, (f, plan) in enumerate(zip(fns, plans)):
+        fn_rows.append({"run_id": row["run_id"], "program_id": pid, "function": f["name"], "line": f.get("line"),
+                        "params_json": f["params"], "fuzzable": int(plan["fuzzable"]),
+                        "not_fuzzable_reason": plan["reason"], "not_fuzzable_detail": plan["detail"],
+                        "contract_json": fz.contract(plan) if plan["fuzzable"] else None,
+                        "fuzz_seconds": chosen.get(i),
+                        "exec_status": (None if i in chosen else ("SKIPPED_CAP" if plan["fuzzable"] else
+                                                                  "NOT_FUZZABLE"))})
+    if chosen:
+        seeds, _ = load_seeds(None, pid)
+        files = {"prog.c": source}
+        wall = 30
+        for i, secs in chosen.items():
+            files[f"f{i}/driver.c"] = fz.harness(fns[i], plans[i])
+            files[f"f{i}/fuzz.sh"] = c_driver(secs, build.flags("fuzz") if build is not None else (),
+                                              src="driver.c", require_main=False, full_export=True)
+            for j, sd in enumerate(seeds):
+                files[f"f{i}/seeds/s{j:03d}"] = sd
+            wall += c_wall_timeout(len(seeds), secs)
+        r = sandbox.run_script(image or config.DYNAMIC_SANDBOX_IMAGE, function_script(sorted(chosen)), files,
+                               timeout=wall, outputs=("res",),
+                               **({"volumes": build.volumes} if build is not None and build.volumes else {}))
+        out_dir = os.path.join(run_dir, "c", pid, "functions")
+        if r.error or r.timed_out:
+            for i in chosen:
+                fn_rows[i].update(exec_status="SANDBOX_ERROR",
+                                  exec_error=f"sandbox: {r.error or 'driver exceeded its time limit'}")
+        else:
+            sandbox.write_outputs(r, out_dir, prefix="res")
+            for i in chosen:
+                pre = f"res/f{i}/"
+                ffiles = {k[len(pre):]: v for k, v in r.files.items() if k.startswith(pre)}
+                frow = interpret_c(ffiles, new_row(pid, "C", row["compile_status"], row["run_id"]))
+                cov = None
+                if "llvm_cov_full.json" in ffiles:
+                    try:
+                        cov = fz.function_coverage(json.loads(ffiles["llvm_cov_full.json"]), fns[i]["name"])
+                    except ValueError:
+                        cov = None
+                stacks = frow["crash_stacks"] or []
+                fn_rows[i].update(
+                    exec_status=frow["exec_status"], exec_error=frow["exec_error"], crash_stacks=stacks,
+                    dynamic_cwes=frow["dynamic_cwes"] or [],
+                    sanitizer_crash=(int(any(t and not t.startswith("signal:") for s in stacks
+                                             for t in s.get("error_types", []))) if stacks else None),
+                    afl_execs=frow["afl_execs"], prog_line_coverage_pct=frow["line_coverage_pct"],
+                    coverage_status=frow["coverage_status"] if cov or frow["coverage_status"] != "MEASURED"
+                    else "FUNCTION_NOT_IN_EXPORT",
+                    details=frow["exec_details"], raw_path=fc.rel_results(os.path.join(out_dir, f"f{i}")),
+                    **({"function_lines_covered": cov["lines_covered"], "function_lines_total": cov["lines_total"],
+                        "function_line_coverage_pct": cov["line_coverage_pct"],
+                        "function_regions_covered": cov["regions_covered"],
+                        "function_regions_total": cov["regions_total"],
+                        "function_region_coverage_pct": cov["region_coverage_pct"]} if cov else {}))
+        details = dict(row.get("exec_details") or {})
+        details["function_fuzzing_memory"] = r.memory
+        row["exec_details"] = details
+    status, counts = fn_summary(fn_rows)
+    crashed = [f for f in fn_rows if f["exec_status"] == "CRASH"]
+    row.update(fn_exec_status=status, fn_counts=counts,
+               fn_dynamic_cwes=sorted({c for f in crashed for c in f.get("dynamic_cwes") or []
+                                       if c != config.UNMAPPED_CWE}),
+               fn_crash_stacks={f["function"]: f["crash_stacks"] for f in crashed},
+               fn_sanitizer_crash_functions=sorted(f["function"] for f in crashed if f.get("sanitizer_crash") == 1),
+               _functions=fn_rows)
+    return row
 
 
 # C statuses that are a finished result: a memory kill during the driver never replaces them.
@@ -1042,8 +1189,17 @@ def plan_programs(db_path, languages, limit):
 def upsert(conn, row):
     data = dict(row)
     for k in ("outcome_counts", "exception_types", "crash_stacks", "dynamic_cwes", "unique_crash_hashes",
-              "exec_details", "missing_modules"):
-        data[k] = fc.dumps(data[k])
+              "exec_details", "missing_modules", "fn_dynamic_cwes", "fn_crash_stacks", "fn_sanitizer_crash_functions",
+              "fn_counts"):
+        data[k] = fc.dumps(data.get(k))
+    for k in COLUMNS:
+        data.setdefault(k, None)
+    for f in data.get("_functions") or []:
+        fr = {c: f.get(c) for c in FUNCTION_COLUMNS}
+        for k in ("params_json", "contract_json", "crash_stacks", "dynamic_cwes", "details"):
+            fr[k] = fc.dumps(fr[k])
+        conn.execute(f"INSERT OR REPLACE INTO dynamic_function_results ({', '.join(FUNCTION_COLUMNS)}) "
+                     f"VALUES ({', '.join('?' * len(FUNCTION_COLUMNS))})", [fr[c] for c in FUNCTION_COLUMNS])
     cols = list(COLUMNS) + list(LEGACY_NULL)
     values = [data[c] for c in COLUMNS] + [None] * len(LEGACY_NULL)
     updates = ", ".join(f"{c} = excluded.{c}" for c in cols if c not in ("run_id", "program_id"))

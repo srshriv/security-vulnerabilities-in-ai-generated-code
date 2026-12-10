@@ -102,7 +102,7 @@ def novel_static_fp(rows, variant, threshold=None):
     sfx = VARIANT_SUFFIX[variant]
     flagged = [r for r in rows if r["static_state"] == "FLAGGED"]
     hits = [r for r in flagged if is_cleared(r, variant, threshold)]
-    with_results = [r for r in flagged if r[f"formal_state{sfx}"] != "NOT_RUN" and r["dynamic_state"] != "NOT_RUN"]
+    with_results = [r for r in flagged if r[f"formal_state{sfx}"] != "NOT_RUN" and r[f"dynamic_state{sfx}"] != "NOT_RUN"]
     return {"numerator": len(hits),
             "denominator_static_flagged": len(flagged),
             "rate_pct": metrics.rate(len(hits), len(flagged)),
@@ -132,6 +132,10 @@ def language_block(rows, language):
                 out["pillar_states"][f"formal[{variant}]"] = _count(r[col] for r in rows)
         else:
             out["pillar_states"][p] = _count(r[f"{p}_state"] for r in rows)
+    if language == "C":
+        # Phase 13 A: the dynamic pillar of the view with functions (function-level fuzzing)
+        out["pillar_states"]["dynamic[whole_program_plus_functions]"] = _count(
+            r["dynamic_state_incl_functions"] for r in rows)
 
     if applicable(language, "dynamic"):
         cr = metrics.crash_rate([r["dynamic_exec_status"] for r in rows], language)
