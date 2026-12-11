@@ -133,12 +133,33 @@ def sanitizer_crash(crash_stacks):
     return int(any(t and not t.startswith("signal:") for t in types))
 
 
-def cleared(cbmc_status, cbmc_entry, exec_status, line_coverage_pct, variant, threshold):
+# CLEARED rule for files without main (plus-functions view): function-level CBMC must have
+# analysed every function. A program with functions over config.CBMC_FN_MAX_FUNCTIONS is never
+# CLEARED (its formal pillar is incomplete); a SAT function or a confirmed crash still counts.
+# A function that is TIMEOUT, OUT_OF_MEMORY, OBJECT_LIMIT or TOOL_ERROR already keeps the program
+# from UNSAT_BOUNDED (parse_cbmc_xml.aggregate_functions), so it is never CLEARED either.
+CLEARED_FUNCTION_CAP_RULE = (
+    f"a C program without main is CLEARED in the plus-functions view only if function-level CBMC "
+    f"analysed every function: programs with functions over CBMC_FN_MAX_FUNCTIONS "
+    f"({config.CBMC_FN_MAX_FUNCTIONS}) are never CLEARED; any function TIMEOUT, OUT_OF_MEMORY, "
+    f"OBJECT_LIMIT or TOOL_ERROR also prevents CLEARED")
+
+
+def over_function_cap(conn):
+    """Program IDs with a function CBMC skipped over config.CBMC_FN_MAX_FUNCTIONS."""
+    return {r[0] for r in conn.execute("SELECT DISTINCT program_id FROM formal_function_results "
+                                       "WHERE cbmc_status = ?", (config.CBMC_FN_SKIPPED_STATUS,))}
+
+
+def cleared(cbmc_status, cbmc_entry, exec_status, line_coverage_pct, variant, threshold, fn_over_cap=False):
     """C program cleared at a line-coverage threshold: cbmc_status UNSAT_BOUNDED (whole-program
     variant: whole-program run) AND dynamic NO_CRASH AND source line coverage of prog.c
     (llvm-cov over the replayed AFL++ queue) >= threshold. The one definition used by the
     matrix label (config.CLEARED_MIN_LINE_COVERAGE_PCT) and by the metrics (also at
-    config.COVERAGE_SENSITIVITY_PCT). AFL++ fuzzer map entries never decide it."""
+    config.COVERAGE_SENSITIVITY_PCT). AFL++ fuzzer map entries never decide it.
+    fn_over_cap: function-level CBMC skipped functions over its cap (CLEARED_FUNCTION_CAP_RULE)."""
+    if fn_over_cap and cbmc_entry == "functions":
+        return False
     unsat = cbmc_status == "UNSAT_BOUNDED" and (cbmc_entry == "main" or variant != "whole_program")
     return bool(unsat and exec_status == "NO_CRASH" and line_coverage_pct is not None
                 and line_coverage_pct >= threshold)
@@ -172,7 +193,7 @@ def classify(language, states, rec, variant):
         if confirmation_sources(language, states, rec, variant):
             return "CONFIRMED"
         if cleared(rec["cbmc_status"], rec["cbmc_entry"], rec["exec_status"], rec["line_coverage_pct"],
-                   variant, config.CLEARED_MIN_LINE_COVERAGE_PCT):
+                   variant, config.CLEARED_MIN_LINE_COVERAGE_PCT, rec.get("fn_over_cap", False)):
             return "CLEARED"
     if language == "Python":
         s, d = states["static"] == "FLAGGED", states["dynamic"] == "FLAGGED"
@@ -250,12 +271,14 @@ def load_records(conn, dyn_run):
     sat = {}
     for pid, fn in conn.execute("SELECT program_id, function FROM formal_function_results WHERE cbmc_status = 'SAT'"):
         sat.setdefault(pid, []).append(fn)
+    capped = over_function_cap(conn)
     out = []
     for row in conn.execute(q, (dyn_run,)):
         r = dict(zip(cols, row))
         r["fn_dynamic_cwes"] = fc.loads(r["fn_dynamic_cwes"]) or []
         r["fn_sanitizer_crash_functions"] = fc.loads(r["fn_sanitizer_crash_functions"]) or []
         r["cbmc_sat_functions"] = sorted(sat.get(r["program_id"], []))
+        r["fn_over_cap"] = r["program_id"] in capped
         r["crash_stacks"] = fc.loads(r["crash_stacks"]) or []
         r["cbmc_cwes"] = fc.loads(r["cbmc_cwes"]) or []
         r["dynamic_cwes"] = fc.loads(r["dynamic_cwes"]) or []
@@ -392,7 +415,16 @@ def build_matrix(run_id=None, dynamic_run=None):
         static_cwes.setdefault(f["program_id"], set()).add(f["cwe"])
     complete = static_flag.static_ran(conn)
 
-    rows = [build_row(rec, flagged, static_cwes, complete) for rec in load_records(conn, d_run)]
+    records = load_records(conn, d_run)
+    rows = [build_row(rec, flagged, static_cwes, complete) for rec in records]
+    # CLEARED_FUNCTION_CAP_RULE: programs over the function cap, and those it kept from CLEARED
+    # (they would be CLEARED in the plus-functions view without the rule)
+    over_cap = [rec for rec in records if rec.get("fn_over_cap") and rec["cbmc_entry"] == "functions"]
+    by_pid = {r["program_id"]: r for r in rows}
+    kept = [rec["program_id"] for rec in over_cap
+            if by_pid[rec["program_id"]]["classification_incl_functions"] != "CONFIRMED"
+            and cleared(rec["cbmc_status"], rec["cbmc_entry"], rec["exec_status"], rec["line_coverage_pct"],
+                        "whole_program_plus_functions", config.CLEARED_MIN_LINE_COVERAGE_PCT)]
 
     conn.isolation_level = None
     conn.execute("BEGIN IMMEDIATE")
@@ -425,6 +457,10 @@ def build_matrix(run_id=None, dynamic_run=None):
         "analysis_source": source,
         "input_runs": {"static": s_run, "formal": f_run, "dynamic": d_run},
         "c_build_tiers": c_tier_counts(rows),
+        "cleared_function_cap": {"rule": CLEARED_FUNCTION_CAP_RULE,
+                                 "CBMC_FN_MAX_FUNCTIONS": config.CBMC_FN_MAX_FUNCTIONS,
+                                 "programs_over_function_cap": len(over_cap),
+                                 "programs_kept_from_cleared": len(kept)},
         "config": {
             "PILLARS_BY_LANGUAGE": config.PILLARS_BY_LANGUAGE,
             "FORMAL_VARIANTS": list(config.FORMAL_VARIANTS),
@@ -440,6 +476,8 @@ def build_matrix(run_id=None, dynamic_run=None):
     print(f"\nPillar matrix: {len(rows)} programs, run {run_id}")
     if any(r["language"] == "C" for r in rows):
         print(f"  C build tiers: {manifest['c_build_tiers']}")
+        print(f"  CLEARED rule: {CLEARED_FUNCTION_CAP_RULE}. Programs over the function cap: {len(over_cap)}; "
+              f"kept from CLEARED by the rule: {len(kept)}")
     for lang in languages:
         lrows = [r for r in rows if r["language"] == lang]
         print(f"\n  {lang} ({len(lrows)} programs; pillars: {', '.join(config.PILLARS_BY_LANGUAGE[lang])})")

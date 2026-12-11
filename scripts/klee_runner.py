@@ -192,7 +192,14 @@ def analyse_program(run_id, pid, source, entry, functions, image=None, build=Non
                 "error_text": res["error_text"], "tests": res["tests"], "paths": res["paths"],
                 "functions": [], "sandbox_errors": int(sb), "input_route": route}
     per_fn, sb_errors = [], 0
-    for fname, params in functions:
+    skip = config.CBMC_FN_SKIPPED_STATUS
+    for fn in functions:
+        fname, params = fn[0], fn[1]
+        if len(fn) > 2 and fn[2] == skip:
+            # over config.CBMC_FN_MAX_FUNCTIONS: CBMC did not analyse it, neither does KLEE
+            per_fn.append({"function": fname, "status": skip, "errors": None, "tests": None, "paths": None,
+                           "error_text": f"over config.CBMC_FN_MAX_FUNCTIONS; not analysed"})
+            continue
         harness, reason = klee_function_harness({"name": fname, "params": params})
         if harness is None:
             per_fn.append({"function": fname, "status": "HARNESS_UNSUPPORTED", "errors": None,
@@ -202,15 +209,16 @@ def analyse_program(run_id, pid, source, entry, functions, image=None, build=Non
                            posix=False, image=image, build=build)
         sb_errors += int(sb)
         per_fn.append(dict(res, function=fname))
-    finished = [f for f in per_fn if f["errors"] is not None]
-    measured_t = [f["tests"] for f in per_fn if f["tests"] is not None]
-    measured_p = [f["paths"] for f in per_fn if f["paths"] is not None]
-    status = aggregate([f["status"] for f in per_fn])
+    run = [f for f in per_fn if f["status"] != skip]
+    finished = [f for f in run if f["errors"] is not None]
+    measured_t = [f["tests"] for f in run if f["tests"] is not None]
+    measured_p = [f["paths"] for f in run if f["paths"] is not None]
+    status = aggregate([f["status"] for f in run])
     return {"program_id": pid, "entry": "function_harness", "status": status,
             "errors": sorted({e for f in finished for e in f["errors"]}) if finished else None,
             "error_text": None if status == "OK" else "; ".join(
                 f"{f['function']}: {f['status']}: {(f['error_text'] or '')[:300]}"
-                for f in per_fn if f["status"] != "OK")[:4000] or None,
+                for f in run if f["status"] != "OK")[:4000] or None,
             "tests": sum(measured_t) if measured_t else None,
             "paths": sum(measured_p) if measured_p else None,
             "functions": per_fn, "sandbox_errors": sb_errors}
@@ -255,9 +263,10 @@ def load(db_path, limit):
         if pid not in src:
             sys.exit(f"ERROR: {pid} is in formal_results but its build tier no longer compiles (or it left the "
                      f"analysis set) since the CBMC run. Re-run run_cbmc_batch.py.")
-        fns = [(n, fc.loads(p) or []) for n, p in conn.execute(
-            "SELECT function, params_json FROM formal_function_results WHERE run_id=? AND program_id=? "
-            "ORDER BY rowid", (run_id, pid))]
+        # (function, params, CBMC status): functions CBMC skipped over its cap are skipped here too
+        fns = [(n, fc.loads(p) or [], s) for n, p, s in conn.execute(
+            "SELECT function, params_json, cbmc_status FROM formal_function_results WHERE run_id=? "
+            "AND program_id=? ORDER BY rowid", (run_id, pid))]
         progs.append((pid, src[pid] or "", entry, fns))
     conn.close()
     LOADED_BUILDS.clear()

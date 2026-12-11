@@ -209,3 +209,75 @@ def test_cap_end_to_end_in_formal_summary(formal_db, results_dir, monkeypatch):
             cap["programs_over_cap"]) == (2, 1, 1, 1)
     counts = s["whole_program_plus_functions"]["cbmc"]["function_status_counts"]
     assert counts.get("SKIPPED_CAP") == 1 and "TOOL_ERROR" not in counts
+
+
+# ---------------------------------------------------------------- CLEARED rule and KLEE cap
+
+import build_pillar_matrix as bpm  # noqa: E402
+import compute_headline_metrics as chm  # noqa: E402
+import klee_runner  # noqa: E402
+
+PLUS = "whole_program_plus_functions"
+
+
+def rec(**kw):
+    base = {"language": "C", "cbmc_status": "UNSAT_BOUNDED", "cbmc_entry": "functions", "exec_status": "NO_CRASH",
+            "line_coverage_pct": 100.0, "sanitizer_crash": None, "cbmc_replay_result": None,
+            "klee_replay_result": None, "fn_sanitizer_crash_functions": [], "cbmc_sat_functions": [],
+            "fn_over_cap": False}
+    return dict(base, **kw)
+
+
+STATES = {"static": "NOT_FLAGGED", "formal": "NOT_FLAGGED", "dynamic": "NOT_FLAGGED"}
+
+
+def test_program_over_the_cap_is_never_cleared():
+    assert bpm.classify("C", STATES, rec(), PLUS) == "CLEARED"
+    assert bpm.classify("C", STATES, rec(fn_over_cap=True), PLUS) != "CLEARED"
+    # a program with main is not affected; the whole-program view never clears function files anyway
+    assert bpm.classify("C", STATES, rec(cbmc_entry="main", fn_over_cap=True), PLUS) == "CLEARED"
+    assert bpm.classify("C", STATES, rec(), "whole_program") != "CLEARED"
+    # a confirmed crash still counts
+    crash = rec(fn_over_cap=True, sanitizer_crash=1)
+    assert bpm.classify("C", dict(STATES, dynamic="FLAGGED"), crash, PLUS) == "CONFIRMED"
+    # the headline metrics use the same rule
+    row = {"cbmc_status": "UNSAT_BOUNDED", "cbmc_entry": "functions", "dynamic_exec_status": "NO_CRASH",
+           "line_coverage_pct": 100.0}
+    assert chm.is_cleared(row, PLUS, 50) and not chm.is_cleared(dict(row, fn_over_cap=True), PLUS, 50)
+    assert "never CLEARED" in bpm.CLEARED_FUNCTION_CAP_RULE
+
+
+@pytest.mark.parametrize("bad", ["TIMEOUT", config.OUT_OF_MEMORY, "TOOL_ERROR", "OBJECT_LIMIT"])
+def test_a_failed_function_keeps_the_program_from_cleared(bad):
+    r = lambda s: {"status": s, "unwinding_complete": 1}          # noqa: E731
+    status, _ = parse_cbmc_xml.aggregate_functions([("a", r("UNSAT_BOUNDED")), ("b", r(bad)), ("c", r("UNSAT_BOUNDED"))])
+    assert status == bad
+    assert bpm.classify("C", STATES, rec(cbmc_status=status), PLUS) != "CLEARED"
+
+
+def test_klee_runs_only_the_functions_cbmc_analysed(monkeypatch):
+    ran = []
+
+    def fake_klee(source, out_dir, posix, image=None, build=None, route="STDIN"):
+        ran.append(out_dir)
+        return {"status": "OK", "errors": [], "error_text": None, "tests": 2, "paths": 3}, False
+    monkeypatch.setattr(klee_runner, "run_klee", fake_klee)
+    fns = [("f0", [], "UNSAT_BOUNDED"), ("f1", [], "SAT"), ("f2", [], "SKIPPED_CAP"), ("f3", [], "SKIPPED_CAP")]
+    res = klee_runner.analyse_program("R1", "p", "int f0(void){return 0;}", "functions", fns)
+    status = {f["function"]: f["status"] for f in res["functions"]}
+    assert len(ran) == 2 and status == {"f0": "OK", "f1": "OK", "f2": "SKIPPED_CAP", "f3": "SKIPPED_CAP"}
+    assert res["status"] == "OK" and res["error_text"] is None and res["tests"] == 4   # skipped: not an error
+
+
+def test_cap_rule_end_to_end(formal_db, results_dir, monkeypatch):
+    monkeypatch.setattr(config, "CBMC_FN_MAX_FUNCTIONS", 1)
+    assert run_cbmc_batch.main(["--db", str(formal_db), "--run-id", "R1"]) == 0
+    conn = config.connect(str(formal_db), read_only=True)
+    assert bpm.over_function_cap(conn) == {"prog_000002"}
+    conn.close()
+    _, progs = klee_runner.load(str(formal_db), None)
+    fns = {pid: f for pid, _, _, f in progs}
+    assert fns["prog_000002"] == [("write_at", fns["prog_000002"][0][1], "SAT"),
+                                  ("add_small", fns["prog_000002"][1][1], "SKIPPED_CAP")]
+    s = formal_summary.compute(config.connect(str(formal_db), read_only=True))
+    assert "never CLEARED" in s["function_cap"]["cleared_rule"]

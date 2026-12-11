@@ -172,6 +172,11 @@ def compute(conn):
         "functions_analysed": sum(n - (k or 0) for _, n, k in per_prog),
         "functions_skipped": sum(k or 0 for _, _, k in per_prog),
         "programs_over_cap": sum(1 for _, _, k in per_prog if k),
+        "cleared_rule": "a program over the cap is never CLEARED in the plus-functions view (formal pillar "
+                        "incomplete); a SAT function or a confirmed crash still counts. A function that is "
+                        "TIMEOUT, OUT_OF_MEMORY, OBJECT_LIMIT or TOOL_ERROR also prevents CLEARED.",
+        "klee": "KLEE runs only the functions CBMC analysed; the others get klee_status "
+                f"{config.CBMC_FN_SKIPPED_STATUS}",
     }
     return {
         "run_id": run_id,
@@ -200,7 +205,8 @@ def print_summary(s):
     fc_ = s["function_cap"]
     print(f"Function-level CBMC (cap {fc_['CBMC_FN_MAX_FUNCTIONS']} per file): {fc_['programs_analysed_per_function']} "
           f"programs; functions listed {fc_['functions_listed']}, analysed {fc_['functions_analysed']}, skipped over "
-          f"the cap {fc_['functions_skipped']} ({fc_['programs_over_cap']} programs over the cap)")
+          f"the cap {fc_['functions_skipped']} ({fc_['programs_over_cap']} programs over the cap, never CLEARED in the "
+          f"plus-functions view; KLEE skips the same functions)")
     for view in VIEWS:
         v = s[view]
         print(f"\n--- {view}: {v['programs']} programs ({v['denominator']}) ---")

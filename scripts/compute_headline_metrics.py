@@ -63,7 +63,7 @@ import config
 import metrics
 import model_verification
 import run_manifest
-from build_pillar_matrix import VARIANT_SUFFIX, cleared
+from build_pillar_matrix import VARIANT_SUFFIX, cleared, over_function_cap
 from config import RESULTS_DIR, connect
 
 NA = "NOT_APPLICABLE"
@@ -87,7 +87,7 @@ def ratio(num, den):
 
 def is_cleared(r, variant, threshold):
     return cleared(r["cbmc_status"], r["cbmc_entry"], r["dynamic_exec_status"], r["line_coverage_pct"],
-                   variant, threshold)
+                   variant, threshold, r.get("fn_over_cap", False))
 
 
 def cleared_ratio(rows, variant, threshold):
@@ -274,6 +274,9 @@ def compute_headline_metrics():
     if not rows:
         conn.close()
         raise SystemExit("ERROR: pillar_matrix is empty. Run build_pillar_matrix.py first.")
+    capped = over_function_cap(conn)            # never CLEARED in the plus-functions view
+    for r in rows:
+        r["fn_over_cap"] = r["program_id"] in capped
     unverified = model_verification.unverified_ids(conn)
     languages = compute(rows, unverified)
     n_unverified = sum(b["model_unverified_excluded"] for b in languages.values())
