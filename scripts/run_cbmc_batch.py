@@ -10,7 +10,8 @@ Steps
   2. For each C program of the analysis set whose build tier compiles (Phase 12,
      config.C_TIER_USES "cbmc": ALONE, ALONE_GNU, WITH_HEADERS, WITH_HEADERS_COMPILE_ONLY of the
      gcc11 toolchain), in the sandbox:
-       cbmc prog.c --xml-ui --trace --unwind N --unwinding-assertions <config.CBMC_CHECKS> [flags]
+       cbmc prog.c --xml-ui --trace --unwind N --unwinding-assertions --object-bits B
+            <config.CBMC_CHECKS> [flags]       (B = config.CBMC_OBJECT_BITS)
      where flags are the tier's -D _GNU_SOURCE and -I <project header directories> (headers
      mounted read-only, c_build.header_mount); the clang function listing (step 3) uses the
      clang13 tier's flags.
@@ -75,7 +76,8 @@ def cbmc_flags(flags):
 
 def cbmc_command(src="prog.c", function=None, flags=()):
     cmd = ["cbmc", src, "--xml-ui", "--trace", "--unwind", str(config.CBMC_UNWIND),
-           "--unwinding-assertions", *config.CBMC_CHECKS, *cbmc_flags(flags)]
+           "--unwinding-assertions", "--object-bits", str(config.CBMC_OBJECT_BITS), *config.CBMC_CHECKS,
+           *cbmc_flags(flags)]
     if function:
         cmd += ["--function", function]
     return cmd
@@ -375,7 +377,8 @@ def main(argv=None):
             config.C_TIER_USES[use][0]).items()} for use in ("cbmc", "function_list")},
         "programs_with_headers": sum(1 for b in in_scope if b.needs_mount("cbmc")),
         "config": {"CBMC_UNWIND": config.CBMC_UNWIND, "CBMC_TIMEOUT_SECONDS": config.CBMC_TIMEOUT_SECONDS,
-                   "CBMC_CHECKS": config.CBMC_CHECKS, "command": cbmc_command(),
+                   "CBMC_CHECKS": config.CBMC_CHECKS, "CBMC_OBJECT_BITS": config.CBMC_OBJECT_BITS,
+                   "command": cbmc_command(),
                    "SANDBOX_LIMITS": config.SANDBOX_LIMITS, "SANDBOX_USER": config.SANDBOX_USER},
     }
     with open(os.path.join(run_dir, "manifest.json"), "w") as f:

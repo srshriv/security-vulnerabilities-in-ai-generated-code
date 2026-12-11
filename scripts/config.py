@@ -402,6 +402,9 @@ def klee_tests_dir(run_id, program_id, function=None):
 #   OUT_OF_MEMORY   CBMC did not finish and the container's memory-kill counter rose during
 #                   the run (sandbox Result.oom_kills > 0, cgroup memory.events): killed at
 #                   SANDBOX_LIMITS["memory"] (Phase 11.2)
+#   OBJECT_LIMIT    CBMC stopped with "too many addressed objects": the program has more
+#                   objects whose address is taken than --object-bits allows
+#                   (2^CBMC_OBJECT_BITS); counted apart from TOOL_ERROR (error text kept)
 #   TOOL_ERROR      any other CBMC failure (error text kept)
 # Every run also stores cbmc_exit_code, cbmc_stderr_tail (last CBMC_STDERR_TAIL_CHARS),
 # cbmc_elapsed_seconds (the command's own wall time), cbmc_oom_kills and
@@ -416,10 +419,14 @@ def klee_tests_dir(run_id, program_id, function=None):
 CBMC_UNWIND = 10
 CBMC_TIMEOUT_SECONDS = 30              # per CBMC invocation (per function for files without main)
 CBMC_CHECKS = ("--bounds-check", "--pointer-check", "--signed-overflow-check", "--div-by-zero-check")
+# --object-bits of every CBMC call (whole program and per function). CBMC's default is 8 (at
+# most 256 addressed objects); trial 5 hit that limit on one large file (184 of its 363
+# functions and its own row). A pointer has 64 bits: object bits + offset bits.
+CBMC_OBJECT_BITS = 16
 CBMC_STATUSES = ("SAT", "ASSERTION_ONLY", "UNSAT_BOUNDED", "PARSE_ERROR", "NO_ENTRY_POINT", "TIMEOUT", "OUT_OF_MEMORY",
-                 "TOOL_ERROR", "NOT_RUN")
+                 "OBJECT_LIMIT", "TOOL_ERROR", "NOT_RUN")
 # CBMC statuses that are CBMC's own answer: a memory kill during the run never replaces them.
-CBMC_FINISHED_STATUSES = ("SAT", "ASSERTION_ONLY", "UNSAT_BOUNDED", "PARSE_ERROR", "NO_ENTRY_POINT")
+CBMC_FINISHED_STATUSES = ("SAT", "ASSERTION_ONLY", "UNSAT_BOUNDED", "PARSE_ERROR", "NO_ENTRY_POINT", "OBJECT_LIMIT")
 CBMC_STDERR_TAIL_CHARS = 4000
 # Status of a run that did not finish while the container's memory-kill counter rose
 # (every pillar script; sandbox.Result.oom_kills).
@@ -458,6 +465,13 @@ KLEE_BOUND_OPTIONS = (f"--max-memory={KLEE_MAX_MEMORY_MB}", "--only-output-state
 #   NOT_CONFIRMED  the program ran to completion without a sanitizer report
 #   HARNESS_ERROR  the counterexample cannot be replayed or the build failed (reason kept)
 #   TIMEOUT        the run exceeded REPLAY_TIMEOUT_SECONDS
+# Categories of a HARNESS_ERROR reason (not_confirmed_reason starts "CODE: ...", or for a
+# function-level replay "<function>: CODE: ..."); formal_summary.py counts programs per
+# category. Codes of c_functions.plan_replay, then of replay_cbmc.py / sandbox.py.
+REPLAY_HARNESS_ERROR_CODES = ("NO_TRACE", "FILE_INPUT", "LIBRARY_MODEL", "STDIN_UNCONVERTIBLE", "STDIN_AND_FILE",
+                              "ARGV_UNKNOWN", "INPUT_UNKNOWN", "NO_SIGNATURE", "PARAMETER_UNSUPPORTED",
+                              "PARAMETER_UNKNOWN", "NOT_LINKABLE", "BUILD_FAILED", "NO_BODY_NOT_LIBRARY",
+                              "SANDBOX", "WORK_DIR_FULL")
 REPLAY_CC = "gcc"
 REPLAY_CFLAGS = ("-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                  "-fno-omit-frame-pointer", "-g", "-O0", "-w")

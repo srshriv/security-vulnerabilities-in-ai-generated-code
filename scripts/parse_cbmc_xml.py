@@ -14,6 +14,7 @@ classify(xml_text, stderr_text, returncode, timed_out) returns a dict:
                          UNSAT_BOUNDED  no other property fails within the unwind bound
                          NO_ENTRY_POINT CBMC reports "the program has no entry point"
                          PARSE_ERROR    preprocessing / parsing / conversion failed
+                         OBJECT_LIMIT   "too many addressed objects" (raise config.CBMC_OBJECT_BITS)
                          TOOL_ERROR     anything else (usage error, crash, unreadable output)
   failed_properties    ids of failing properties, unwinding assertions excluded (user
                        assertions included: they are stored, but do not make a program SAT)
@@ -48,6 +49,8 @@ _PARSE_PATTERNS = re.compile(
     r"PARSING ERROR|CONVERSION ERROR|preprocessing failed|fatal error|syntax error|"
     r"No such file or directory|\berror:", re.IGNORECASE)
 _NO_ENTRY = re.compile(r"no entry point", re.IGNORECASE)
+# CBMC 5.95: "too many addressed objects: maximum number of objects is set to 2^n=256 (with n=8)"
+_OBJECT_LIMIT = re.compile(r"too many addressed objects", re.IGNORECASE)
 _NO_BODY = re.compile(r"no body for (?:function|callee) [`'\"]?([A-Za-z_][A-Za-z0-9_]*)")
 
 
@@ -254,6 +257,8 @@ def classify(xml_text, stderr_text="", returncode=None, timed_out=False):
     text = err or ""
     if _NO_ENTRY.search(text):
         res["status"] = "NO_ENTRY_POINT"
+    elif _OBJECT_LIMIT.search(text):
+        res["status"] = "OBJECT_LIMIT"
     elif _PARSE_PATTERNS.search(text):
         res["status"] = "PARSE_ERROR"
     else:
@@ -268,8 +273,8 @@ def aggregate_functions(results):
 
     SAT if any function is SAT; UNSAT_BOUNDED only if every function is;
     ASSERTION_ONLY if every function is UNSAT_BOUNDED or ASSERTION_ONLY and one is
-    ASSERTION_ONLY; otherwise the first of PARSE_ERROR, TIMEOUT, OUT_OF_MEMORY, TOOL_ERROR,
-    NO_ENTRY_POINT present.
+    ASSERTION_ONLY; otherwise the first of PARSE_ERROR, TIMEOUT, OUT_OF_MEMORY, OBJECT_LIMIT,
+    TOOL_ERROR, NO_ENTRY_POINT present.
     No functions -> NO_ENTRY_POINT. Returns (status, unwinding_complete).
     """
     if not results:
@@ -283,7 +288,7 @@ def aggregate_functions(results):
     if all(s in ("UNSAT_BOUNDED", "ASSERTION_ONLY") for s in statuses):
         flags = [r["unwinding_complete"] for _, r in results]
         return "ASSERTION_ONLY", (None if None in flags else min(flags))
-    for s in ("PARSE_ERROR", "TIMEOUT", config.OUT_OF_MEMORY, "TOOL_ERROR", "NO_ENTRY_POINT"):
+    for s in ("PARSE_ERROR", "TIMEOUT", config.OUT_OF_MEMORY, "OBJECT_LIMIT", "TOOL_ERROR", "NO_ENTRY_POINT"):
         if s in statuses:
             return s, None
     return "TOOL_ERROR", None

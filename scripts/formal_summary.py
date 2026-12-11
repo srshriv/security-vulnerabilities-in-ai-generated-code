@@ -16,6 +16,7 @@ results/formal_summary.json (read by generate_final_result_doc.py).
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 from collections import Counter
@@ -23,6 +24,21 @@ from collections import Counter
 import c_build
 import config
 import formal_common as fc
+
+# "CODE: ...", "<function>: CODE: ..." and several of these joined by "; " (function-level replay)
+_REASON_CODE = re.compile(r"(?:^|; )(?:[A-Za-z_][A-Za-z0-9_]*: )?([A-Z][A-Z0-9_]+):")
+
+
+def harness_error_categories(reason):
+    """Categories (config.REPLAY_HARNESS_ERROR_CODES) of one HARNESS_ERROR reason, each once,
+    never a function name. A program whose functions failed for different reasons has several;
+    "no SAT function" is NO_SAT_FUNCTION; a reason without a known code is OTHER."""
+    text = reason or ""
+    found = sorted({m.group(1) for m in _REASON_CODE.finditer(text)
+                    if m.group(1) in config.REPLAY_HARNESS_ERROR_CODES})
+    if found:
+        return found
+    return ["NO_SAT_FUNCTION"] if text.strip() == "no SAT function" else ["OTHER"]
 
 
 def _adapted(details_json):
@@ -67,8 +83,8 @@ def _section(rows, fn_rows, view):
     err_kinds = Counter(k for r in klee_done for k in set(fc.loads(r["klee_error"]) or []))
     tests = [r["klee_test_cases"] for r in analysed if r["klee_test_cases"] is not None]
     paths = [r["klee_paths_explored"] for r in analysed if r["klee_paths_explored"] is not None]
-    reasons = Counter((r["not_confirmed_reason"] or "").split(":")[0][:120]
-                      for r in sat if r["asan_harness_result"] == "HARNESS_ERROR")
+    reasons = Counter(c for r in sat if r["asan_harness_result"] == "HARNESS_ERROR"
+                      for c in harness_error_categories(r["not_confirmed_reason"]))
     adapted = [r for r in sat if _adapted(r["replay_details"])]
     fn_adapted = [r for r in fn_rows if r[0] == "SAT" and _adapted(r[3])]
     return {
@@ -104,6 +120,9 @@ def _section(rows, fn_rows, view):
             "denominator": "SAT programs of this view",
             "result_counts": _counts(r["asan_harness_result"] for r in sat),
             "harness_error_reasons": dict(reasons.most_common()),
+            "harness_error_reasons_note": "SAT programs per reason category (config.REPLAY_HARNESS_ERROR_CODES); "
+                                          "a program whose functions failed for different reasons counts once "
+                                          "under each",
             "function_result_counts": _counts(r[2] for r in fn_rows if r[0] == "SAT"),
             "adapted_input": {
                 "denominator": "SAT programs (functions) of this view whose replay stdin holds a scanf %s "
