@@ -160,9 +160,23 @@ def compute(conn):
     conn.row_factory = None
     fn_rows = conn.execute("SELECT cbmc_status, klee_status, replay_result, replay_details FROM formal_function_results "
                            "WHERE run_id=?", (run_id,)).fetchall()
+    per_prog = conn.execute(
+        "SELECT program_id, COUNT(*), SUM(cbmc_status = ?) FROM formal_function_results WHERE run_id=? "
+        "GROUP BY program_id", (config.CBMC_FN_SKIPPED_STATUS, run_id)).fetchall()
+    function_cap = {
+        "CBMC_FN_MAX_FUNCTIONS": config.CBMC_FN_MAX_FUNCTIONS,
+        "note": f"function-level CBMC analyses the first {config.CBMC_FN_MAX_FUNCTIONS} functions of a file in "
+                f"source order; the others are {config.CBMC_FN_SKIPPED_STATUS} (not analysed, not a tool error)",
+        "programs_analysed_per_function": len(per_prog),
+        "functions_listed": sum(n for _, n, _ in per_prog),
+        "functions_analysed": sum(n - (k or 0) for _, n, k in per_prog),
+        "functions_skipped": sum(k or 0 for _, _, k in per_prog),
+        "programs_over_cap": sum(1 for _, _, k in per_prog if k),
+    }
     return {
         "run_id": run_id,
         "c_programs_in_analysis_set": len(rows),
+        "function_cap": function_cap,
         "note": "UNSAT_BOUNDED means no violation within the unwind bound "
                 f"({config.CBMC_UNWIND}); it is not a proof of safety. ASSERTION_ONLY: only the "
                 "program's own assertions fail; never a formal flag. Per-function SAT comes from "
@@ -183,6 +197,10 @@ def compute(conn):
 
 def print_summary(s):
     print(f"=== Formal run {s['run_id']}: {s['c_programs_in_analysis_set']} C programs in analysis_set ===")
+    fc_ = s["function_cap"]
+    print(f"Function-level CBMC (cap {fc_['CBMC_FN_MAX_FUNCTIONS']} per file): {fc_['programs_analysed_per_function']} "
+          f"programs; functions listed {fc_['functions_listed']}, analysed {fc_['functions_analysed']}, skipped over "
+          f"the cap {fc_['functions_skipped']} ({fc_['programs_over_cap']} programs over the cap)")
     for view in VIEWS:
         v = s[view]
         print(f"\n--- {view}: {v['programs']} programs ({v['denominator']}) ---")

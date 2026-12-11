@@ -223,7 +223,9 @@ CREATE TABLE IF NOT EXISTS formal_results (
     klee_replay_details TEXT
 );
 
--- Files without main: one row per defined function per formal run.
+-- Files without main: one row per defined function per formal run (functions defined in the
+-- file itself, not in headers). Functions over config.CBMC_FN_MAX_FUNCTIONS (source order) have
+-- cbmc_status config.CBMC_FN_SKIPPED_STATUS and no other cbmc_* value (not analysed).
 -- params_json: [{name, type, desugared}] from the clang AST. cbmc_* as in formal_results;
 -- klee_* for the function harness; replay_result / replay_reason as asan_harness_result.
 CREATE TABLE IF NOT EXISTS formal_function_results (

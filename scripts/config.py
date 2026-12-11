@@ -423,6 +423,14 @@ CBMC_CHECKS = ("--bounds-check", "--pointer-check", "--signed-overflow-check", "
 # most 256 addressed objects); trial 5 hit that limit on one large file (184 of its 363
 # functions and its own row). A pointer has 64 bits: object bits + offset bits.
 CBMC_OBJECT_BITS = 16
+# Function-level CBMC (files without main): at most CBMC_FN_MAX_FUNCTIONS functions per file,
+# the first in source order (c_functions.functions_from_ast: functions defined in the file
+# itself). Trial 5 rerun: one 363-function file ran 42 minutes for 239 functions and did not
+# finish. Each function over the cap gets a formal_function_results row with cbmc_status
+# CBMC_FN_SKIPPED_STATUS (not a TOOL_ERROR, never analysed); the program's status comes from
+# the analysed functions. formal_summary counts functions listed / analysed / skipped.
+CBMC_FN_MAX_FUNCTIONS = 50
+CBMC_FN_SKIPPED_STATUS = "SKIPPED_CAP"
 CBMC_STATUSES = ("SAT", "ASSERTION_ONLY", "UNSAT_BOUNDED", "PARSE_ERROR", "NO_ENTRY_POINT", "TIMEOUT", "OUT_OF_MEMORY",
                  "OBJECT_LIMIT", "TOOL_ERROR", "NOT_RUN")
 # CBMC statuses that are CBMC's own answer: a memory kill during the run never replaces them.

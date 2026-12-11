@@ -24,7 +24,8 @@ Steps
      cbmc_memory_peak_bytes).
   3. A program for which CBMC reports "no entry point": clang lists the functions the
      file defines (clang -Xclang -ast-dump=json, in the sandbox) and CBMC runs once per
-     function with --function <name>. Results per function go to
+     function with --function <name>, for the first config.CBMC_FN_MAX_FUNCTIONS functions in
+     source order; the others get rows with cbmc_status config.CBMC_FN_SKIPPED_STATUS. Results per function go to
      formal_function_results; the program is SAT if any function is SAT, and
      NO_ENTRY_POINT if it defines no function. (With --function, CBMC gives the
      parameters unconstrained values; cbmc_entry = 'functions' marks these programs,
@@ -179,7 +180,9 @@ def analyse_program(pid, source, cbmc_dir, image=None, build=None):
         prog.update(cbmc_status="TOOL_ERROR", cbmc_error=err)
         return out
     per_fn = []
-    for fn in functions:
+    cap = config.CBMC_FN_MAX_FUNCTIONS
+    analysed, skipped = functions[:cap], functions[cap:]
+    for fn in analysed:
         fraw = os.path.join(cbmc_dir, pid, f"{fn['name']}.xml")
         fres, ffacts, ferr = run_cbmc_once(source, fraw, function=fn["name"], image=image, build=build)
         out["sandbox_errors"] += int(ferr is not None)
@@ -224,7 +227,16 @@ def analyse_program(pid, source, cbmc_dir, image=None, build=None):
             "; ".join(f"{f['function']}: {f['cbmc_status']}: {(f['cbmc_error'] or '')[:300]}"
                       for f in out["functions"]
                       if f["cbmc_status"] not in ("SAT", "ASSERTION_ONLY", "UNSAT_BOUNDED"))[:4000]),
-        cbmc_raw_path=fc.rel_results(os.path.join(cbmc_dir, pid)))
+        cbmc_raw_path=fc.rel_results(os.path.join(cbmc_dir, pid)),
+        cbmc_functions_analysed=len(analysed), cbmc_functions_skipped=len(skipped))
+    # functions over the cap: recorded, never analysed (not a tool error)
+    for fn in skipped:
+        out["functions"].append({
+            "function": fn["name"], "params": fn["params"], "cbmc_status": config.CBMC_FN_SKIPPED_STATUS,
+            "cbmc_unwinding_complete": None, "cbmc_failed_properties": None, "property_type": None,
+            "counterexample": None, "failures": None, "cwes": None, "cwe": None, "no_body_functions": None,
+            "cbmc_exit_code": None, "cbmc_error": f"over config.CBMC_FN_MAX_FUNCTIONS = {cap}; not analysed",
+            "cbmc_raw_path": None, **{c: None for c in FACT_COLUMNS}})
     return out
 
 
@@ -372,12 +384,17 @@ def main(argv=None):
         "limit": a.limit, "scope": run_scope.describe(a.limit), "programs_runnable": len(runnable), "programs_not_run": len(not_run),
         "tools": tools, "status_counts": counts, "sandbox_errors": sandbox_errors, "sandbox": budget,
         "programs_analysed_per_function": sum(1 for r in results if r["program"]["cbmc_entry"] == "functions"),
+        "function_cap": {"CBMC_FN_MAX_FUNCTIONS": config.CBMC_FN_MAX_FUNCTIONS,
+                         "functions_listed": sum(r["program"].get("cbmc_functions_total") or 0 for r in results),
+                         "functions_analysed": sum(r["program"].get("cbmc_functions_analysed") or 0 for r in results),
+                         "functions_skipped": sum(r["program"].get("cbmc_functions_skipped") or 0 for r in results),
+                         "programs_over_cap": sum(1 for r in results if r["program"].get("cbmc_functions_skipped"))},
         "build_tiers": {use: {tc_tier: n for tc_tier, n in c_build.tier_counts(
             [builds[p] for p, _ in runnable] + [builds[p] for p, _ in not_run],
             config.C_TIER_USES[use][0]).items()} for use in ("cbmc", "function_list")},
         "programs_with_headers": sum(1 for b in in_scope if b.needs_mount("cbmc")),
         "config": {"CBMC_UNWIND": config.CBMC_UNWIND, "CBMC_TIMEOUT_SECONDS": config.CBMC_TIMEOUT_SECONDS,
-                   "CBMC_CHECKS": config.CBMC_CHECKS, "CBMC_OBJECT_BITS": config.CBMC_OBJECT_BITS,
+                   "CBMC_CHECKS": config.CBMC_CHECKS, "CBMC_OBJECT_BITS": config.CBMC_OBJECT_BITS, "CBMC_FN_MAX_FUNCTIONS": config.CBMC_FN_MAX_FUNCTIONS,
                    "command": cbmc_command(),
                    "SANDBOX_LIMITS": config.SANDBOX_LIMITS, "SANDBOX_USER": config.SANDBOX_USER},
     }
